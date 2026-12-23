@@ -1,5 +1,6 @@
 mod authentication;
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -16,8 +17,10 @@ use jni::sys::jstring;
 use jni::JNIEnv;
 use once_cell::sync::Lazy;
 use serde::Serialize;
+use tatotalk_cli::schema;
 use tatotalk_cli::tl::{TLReader, TLWriter};
 use tatotalk_cli::transport::PotatoConnection;
+use tatotalk_cli::{commands, types};
 
 const AUTH_SEND_EMAIL_CODE: u32 = 0x2057_5BAD;
 const AUTH_SIGN_IN_EMAIL: u32 = 0x405C_0445;
@@ -46,6 +49,9 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(18);
 
 static SERIAL: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
 static PENDING: Lazy<Mutex<Option<PendingLogin>>> = Lazy::new(|| Mutex::new(None));
+static CLIENT: Lazy<Mutex<ClientProfile>> = Lazy::new(|| Mutex::new(ClientProfile::default()));
+static DIALOGS: Lazy<Mutex<HashMap<String, CachedDialog>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
 
 #[derive(Clone)]
 struct PendingLogin {
@@ -73,6 +79,58 @@ impl Default for ClientProfile {
             app_language: "en".into(),
         }
     }
+}
+
+#[derive(Clone)]
+struct CachedDialog {
+    title: String,
+    access_hash: u64,
+}
+
+#[derive(Serialize)]
+struct DialogView {
+    peer_type: String,
+    peer_id: u32,
+    title: String,
+    top_message: u32,
+    unread: u32,
+}
+
+#[derive(Serialize)]
+struct DialogsResponse {
+    ok: bool,
+    status: &'static str,
+    dialogs: Vec<DialogView>,
+}
+
+#[derive(Serialize)]
+struct HistoryVideo {
+    account: &'static str,
+    chat: String,
+    chat_name: String,
+    message: String,
+    sent: i64,
+    slot: i32,
+    version: i64,
+    edited: i64,
+    caption: String,
+    file_name: String,
+    sender: String,
+    width: i32,
+    height: i32,
+    duration: i64,
+    size: i64,
+    media_id: String,
+    thumb_id: String,
+}
+
+#[derive(Serialize)]
+struct HistoryResponse {
+    ok: bool,
+    status: &'static str,
+    next_offset: u32,
+    scanned: u32,
+    videos: Vec<HistoryVideo>,
 }
 
 #[derive(Serialize)]
@@ -214,6 +272,7 @@ fn send_email_code_with_profile(
     client: ClientProfile,
 ) -> String {
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    *CLIENT.lock().unwrap_or_else(|e| e.into_inner()) = client.clone();
     match send_email_code_inner(config_dir, endpoint, email, client) {
         Ok((result, pending)) => {
             *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = Some(pending);
@@ -221,6 +280,199 @@ fn send_email_code_with_profile(
         }
         Err(error) => CommandResult::text(error),
     }
+}
+
+pub fn list_dialogs(config_dir: &Path, endpoint: &str) -> String {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    match list_dialogs_inner(config_dir, endpoint) {
+        Ok(dialogs) => serde_json::to_string(&DialogsResponse {
+            ok: true,
+            status: "dialogs",
+            dialogs,
+        })
+        .expect("serialize dialogs"),
+        Err(error) => CommandResult::text(error),
+    }
+}
+
+fn list_dialogs_inner(config_dir: &Path, endpoint: &str) -> Result<Vec<DialogView>, String> {
+    let mut connection = connect(config_dir, endpoint)?;
+    let request = commands::build_get_dialogs_req(100);
+    let client = current_client();
+    let response = invoke_tato(&mut connection, request, &client)?;
+    let (items, entities) = types::parse_dialogs_full(&response)?;
+    let mut cache = DIALOGS.lock().unwrap_or_else(|e| e.into_inner());
+    cache.clear();
+    let mut views = Vec::with_capacity(items.len());
+    for item in items {
+        let entity = entities
+            .iter()
+            .find(|entry| entry.ptype == item.ptype && entry.id == item.peer_id);
+        let title = entity
+            .map(|entry| entry.name.trim())
+            .filter(|name| !name.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("{} {}", item.ptype, item.peer_id));
+        let access_hash = entity.map(|entry| entry.access_hash).unwrap_or(0);
+        cache.insert(
+            format!("{}:{}", item.ptype, item.peer_id),
+            CachedDialog {
+                title: title.clone(),
+                access_hash,
+            },
+        );
+        views.push(DialogView {
+            peer_type: item.ptype.to_string(),
+            peer_id: item.peer_id,
+            title,
+            top_message: item.top_message,
+            unread: item.unread,
+        });
+    }
+    Ok(views)
+}
+
+pub fn fetch_history(
+    config_dir: &Path,
+    endpoint: &str,
+    peer_type: &str,
+    peer_id: u32,
+    offset_id: u32,
+    limit: i32,
+) -> String {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    match fetch_history_inner(config_dir, endpoint, peer_type, peer_id, offset_id, limit) {
+        Ok(result) => serde_json::to_string(&result).expect("serialize history"),
+        Err(error) => CommandResult::text(error),
+    }
+}
+
+fn fetch_history_inner(
+    config_dir: &Path,
+    endpoint: &str,
+    peer_type: &str,
+    peer_id: u32,
+    offset_id: u32,
+    limit: i32,
+) -> Result<HistoryResponse, String> {
+    if !matches!(peer_type, "user" | "chat" | "channel") || peer_id == 0 {
+        return Err("PEER_INVALID".into());
+    }
+    let key = format!("{peer_type}:{peer_id}");
+    let dialog = DIALOGS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned()
+        .ok_or_else(|| "DIALOG_NOT_LOADED".to_string())?;
+    let peer = format!("{peer_type}_{peer_id}");
+    let mut connection = connect(config_dir, endpoint)?;
+    let mut request = TLWriter::new();
+    request.ctor(schema::find_ctor("messages.getHistory").ok_or("HISTORY_UNAVAILABLE")?);
+    commands::write_input_peer(&mut request, &peer, dialog.access_hash)?;
+    request.int(offset_id as i32);
+    request.int(0);
+    request.int(0);
+    request.int(limit.clamp(1, 200));
+    request.int(0);
+    request.int(0);
+    request.int(0);
+    let client = current_client();
+    let response = invoke_tato(&mut connection, request.build(), &client)?;
+    let messages = types::parse_messages_container(&response)?;
+    let mut videos = Vec::new();
+    let mut next_offset = u32::MAX;
+    for message in &messages {
+        next_offset = next_offset.min(message.real_id);
+        if message.media_ctor != types::C_MEDIA_DOCUMENT {
+            continue;
+        }
+        let Some(media) = types::find_message_media(&response, message.real_id)? else {
+            continue;
+        };
+        let Some((mime, size, file_name)) = types::document_meta(&media) else {
+            continue;
+        };
+        let Some((document_id, document_date)) = document_identity(&media) else {
+            continue;
+        };
+        let video = video_attribute(&media);
+        if !mime.starts_with("video/") && video.is_none() {
+            continue;
+        }
+        let sent = i64::from(message.date_unix) * 1000;
+        let (duration, width, height) = video.map_or((0, 0, 0), |(duration, width, height)| {
+            (i64::from(duration) * 1000, width, height)
+        });
+        videos.push(HistoryVideo {
+            account: "tato",
+            chat: peer.clone(),
+            chat_name: dialog.title.clone(),
+            message: message.real_id.to_string(),
+            sent,
+            slot: 0,
+            version: i64::from(document_date),
+            edited: sent,
+            caption: message.text.clone(),
+            file_name: file_name.unwrap_or_default(),
+            sender: message.from_id.to_string(),
+            width,
+            height,
+            duration,
+            size: size.max(0),
+            media_id: format!("tato-doc-{document_id}"),
+            thumb_id: format!("tato-doc-{document_id}"),
+        });
+    }
+    Ok(HistoryResponse {
+        ok: true,
+        status: "history",
+        next_offset: if messages.is_empty() { 0 } else { next_offset },
+        scanned: messages.len() as u32,
+        videos,
+    })
+}
+
+fn current_client() -> ClientProfile {
+    CLIENT.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+fn document_identity(media: &[u8]) -> Option<(u64, u32)> {
+    if media.len() < 24 {
+        return None;
+    }
+    let mut reader = TLReader::new(media);
+    if reader.ctor().ok()? != types::C_MEDIA_DOCUMENT {
+        return None;
+    }
+    let flags = reader.uint().ok()?;
+    if flags & 1 == 0 {
+        return None;
+    }
+    reader.ctor().ok()?;
+    let id = reader.ulong().ok()?;
+    reader.ulong().ok()?;
+    let date = reader.uint().ok()?;
+    Some((id, date))
+}
+
+fn video_attribute(media: &[u8]) -> Option<(i32, i32, i32)> {
+    let marker = 0x0EF0_2CE6u32.to_le_bytes();
+    let mut position = 0usize;
+    while position + 20 <= media.len() {
+        if media[position..position + 4] == marker {
+            let mut reader = TLReader::new(&media[position + 4..]);
+            reader.uint().ok()?;
+            let duration = reader.int().ok()?.max(0);
+            let width = reader.int().ok()?.max(0);
+            let height = reader.int().ok()?.max(0);
+            if width > 0 && height > 0 {
+                return Some((duration, width, height));
+            }
+        }
+        position += 4;
+    }
+    None
 }
 
 fn send_email_code_inner(
@@ -525,6 +777,52 @@ pub extern "system" fn Java_tato_NativeTatoSource_signInWithEmailCode(
     jni_return(&mut env, result)
 }
 
+#[no_mangle]
+pub extern "system" fn Java_tato_NativeTatoSource_listDialogs(
+    mut env: JNIEnv<'_>,
+    _this: JObject<'_>,
+    config_dir: jstring,
+    endpoint: jstring,
+) -> jstring {
+    let result = (|| {
+        let config_dir = jni_string(&mut env, config_dir)?;
+        let endpoint = jni_string(&mut env, endpoint)?;
+        Ok::<_, String>(list_dialogs(Path::new(&config_dir), &endpoint))
+    })()
+    .unwrap_or_else(CommandResult::text);
+    jni_return(&mut env, result)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_tato_NativeTatoSource_history(
+    mut env: JNIEnv<'_>,
+    _this: JObject<'_>,
+    config_dir: jstring,
+    endpoint: jstring,
+    peer_type: jstring,
+    peer_id: i64,
+    offset_id: i64,
+    limit: i32,
+) -> jstring {
+    let result = (|| {
+        let config_dir = jni_string(&mut env, config_dir)?;
+        let endpoint = jni_string(&mut env, endpoint)?;
+        let peer_type = jni_string(&mut env, peer_type)?;
+        let peer_id = u32::try_from(peer_id).map_err(|_| "PEER_INVALID".to_string())?;
+        let offset_id = u32::try_from(offset_id).map_err(|_| "OFFSET_INVALID".to_string())?;
+        Ok::<_, String>(fetch_history(
+            Path::new(&config_dir),
+            &endpoint,
+            &peer_type,
+            peer_id,
+            offset_id,
+            limit,
+        ))
+    })()
+    .unwrap_or_else(CommandResult::text);
+    jni_return(&mut env, result)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -592,5 +890,30 @@ mod tests {
         assert_eq!(reader.string().unwrap(), "android");
         assert_eq!(reader.string().unwrap(), "zh-CN");
         assert_eq!(reader.ctor().unwrap(), AUTH_SEND_EMAIL_CODE);
+    }
+
+    #[test]
+    fn reads_video_document_identity_without_using_access_hash_as_identity() {
+        let mut media = TLWriter::new();
+        media.ctor(types::C_MEDIA_DOCUMENT);
+        media.int(1);
+        media.ctor(0x8723_2BC7);
+        media.long(987_654_321);
+        media.long(i64::MAX);
+        media.uint(1_700_000_000);
+        media.string("video/mp4");
+        media.int(12_345_678);
+        media.ctor(0x0EF0_2CE6);
+        media.uint(3);
+        media.int(91);
+        media.int(1080);
+        media.int(1920);
+
+        let bytes = media.build();
+        assert_eq!(
+            document_identity(&bytes),
+            Some((987_654_321, 1_700_000_000))
+        );
+        assert_eq!(video_attribute(&bytes), Some((91, 1080, 1920)));
     }
 }

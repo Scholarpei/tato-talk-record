@@ -145,7 +145,8 @@ fun RecordRoot(vm: LibraryViewModel) {
     }
     when (sheet) {
         "source" -> SourceSheet(vm, { sheet = "tato-login" }) { sheet = "" }
-        "tato-login" -> TatoLoginSheet { sheet = "" }
+        "tato-login" -> TatoLoginSheet({ sheet = "tato-source" }) { sheet = "" }
+        "tato-source" -> TatoSourceSheet(vm) { sheet = "" }
         "sync" -> SyncSheet(vm) { sheet = "" }
         "settings" -> PlaybackSettings(vm) { sheet = "" }
         "similar" -> SimilarSheet(vm) { sheet = "" }

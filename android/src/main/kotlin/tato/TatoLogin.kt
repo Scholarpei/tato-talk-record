@@ -47,7 +47,7 @@ data class NativeSourceResult(
     val delivery: String
 )
 
-private class NativeTatoSource {
+internal class NativeTatoSource {
     private val loaded by lazy {
         System.loadLibrary("tatorecord_source")
     }
@@ -63,6 +63,15 @@ private class NativeTatoSource {
         appLanguage: String
     ): String
     private external fun signInWithEmailCode(code: String): String
+    private external fun listDialogs(configDir: String, endpoint: String): String
+    private external fun history(
+        configDir: String,
+        endpoint: String,
+        peerType: String,
+        peerId: Long,
+        offsetId: Long,
+        limit: Int
+    ): String
 
     fun establish(configDir: File) = call {
         establishSession(configDir.path, ENDPOINT)
@@ -82,6 +91,16 @@ private class NativeTatoSource {
 
     fun verify(code: String) = call {
         signInWithEmailCode(code)
+    }
+
+    fun dialogs(configDir: File): String {
+        loaded
+        return listDialogs(configDir.path, ENDPOINT)
+    }
+
+    fun history(configDir: File, dialog: TatoDialog, offsetId: Long, limit: Int): String {
+        loaded
+        return history(configDir.path, ENDPOINT, dialog.peerType, dialog.peerId, offsetId, limit)
     }
 
     private fun call(block: () -> String): NativeSourceResult {
@@ -248,7 +267,7 @@ class TatoLoginViewModel(application: Application) : AndroidViewModel(applicatio
 }
 
 @Composable
-fun TatoLoginSheet(close: () -> Unit) {
+fun TatoLoginSheet(openSource: () -> Unit, close: () -> Unit) {
     val vm = androidx.lifecycle.viewmodel.compose.viewModel<TatoLoginViewModel>()
     LaunchedEffect(Unit) { vm.refresh() }
     Panel("Tato 邮箱登录", close) {
@@ -260,6 +279,9 @@ fun TatoLoginSheet(close: () -> Unit) {
             Description("登录材料保存在应用私有目录。后续阶段会从这里读取真实对话、视频条目和缩略图。")
             if (vm.notice.isNotBlank()) Text(vm.notice, color = Aqua)
             Spacer(Modifier.height(8.dp))
+            Button(onClick = openSource, modifier = Modifier.fillMaxWidth()) {
+                Text("选择对话并读取视频")
+            }
             TextButton(onClick = { vm.forget() }) { Text("退出并删除本机会话") }
             return@Panel
         }
