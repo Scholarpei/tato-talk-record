@@ -105,7 +105,7 @@ private suspend fun makeStrip(app: RecordApp, video: Video, file: File, ticket: 
         for (index in 0 until FRAMES) {
             currentCoroutineContext().ensureActive()
             ticket.checkActive()
-            val bitmap = retriever.getScaledFrameAtTime(index * step * 1000, MediaMetadataRetriever.OPTION_CLOSEST,
+            val bitmap = retriever.frame(index * step * 1000, MediaMetadataRetriever.OPTION_CLOSEST,
                 width, height) ?: return null
             canvas.drawBitmap(bitmap, null, Rect(0, index * height, width, (index + 1) * height), null)
             if (index in listOf(2, 6, 10, 13)) {
@@ -128,6 +128,16 @@ private suspend fun makeStrip(app: RecordApp, video: Video, file: File, ticket: 
         retriever.release()
         temp.delete()
     }
+}
+
+internal fun MediaMetadataRetriever.frame(us: Long, option: Int, width: Int, height: Int): Bitmap? {
+    if (android.os.Build.VERSION.SDK_INT >= 27) return getScaledFrameAtTime(us, option, width, height)
+    val full = getFrameAtTime(us, option) ?: return null
+    val ratio = minOf(width.toDouble() / full.width, height.toDouble() / full.height, 1.0)
+    val small = Bitmap.createScaledBitmap(full, (full.width * ratio).toInt().coerceAtLeast(1),
+        (full.height * ratio).toInt().coerceAtLeast(1), true)
+    if (small !== full) full.recycle()
+    return small
 }
 
 private fun trimPreviews(dir: File) {

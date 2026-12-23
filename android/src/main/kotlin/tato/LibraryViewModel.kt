@@ -31,6 +31,9 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         private set
     var dialogs by mutableStateOf<List<Dialog>>(emptyList())
     var groups by mutableStateOf<List<Folder>>(emptyList())
+    var collections by mutableStateOf<List<FavoriteList>>(emptyList())
+    var saving by mutableStateOf<List<Card>?>(null)
+    var manageLists by mutableStateOf(false)
     var preview by mutableStateOf<ImportPreview?>(null)
     var incoming by mutableStateOf<Incoming?>(null)
     var busy by mutableStateOf("")
@@ -91,18 +94,19 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         loading = true
         task = viewModelScope.launch {
             try {
-                val (page, allDialogs, folders) = withContext(Dispatchers.IO) {
-                    Triple(library.page(next), library.dialogs(), library.folders())
-                }
+                val page = withContext(Dispatchers.IO) { library.page(next) }
                 cards.clear()
                 cards.addAll(page.items)
-                dialogs = allDialogs
-                groups = folders
                 boundary = page.next
                 loaded = true
                 if (resetPosition) refreshId++
+                loading = false
+                val extra = withContext(Dispatchers.IO) { Triple(library.dialogs(), library.folders(), library.lists()) }
+                dialogs = extra.first
+                groups = extra.second
+                collections = extra.third
             } finally {
-                if (isActive) loading = false
+                if (isActive && task == coroutineContext[Job]) loading = false
             }
         }
     }
@@ -311,6 +315,37 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
                 if (card.video.fileId == event.file) {
                     cards[i] = card.copy(watched = watched, position = event.position, completed = event.completed)
                 }
+            }
+        }
+    }
+
+    fun bookmark(card: Card) {
+        if (card.favorite) saving = listOf(card)
+        else updateLists(listOf(card), mapOf(DEFAULT_LIST to true))
+    }
+
+    fun updateLists(selected: List<Card>, edits: Map<String, Boolean>) {
+        val targets = selected.distinctBy { it.groupId }
+        viewModelScope.launch {
+            try {
+                val states = withContext(Dispatchers.IO) {
+                    library.changeLists(targets.map { it.video.fileId }, edits)
+                    app.enqueueSync()
+                    targets.associate { it.groupId to library.savedIn(it.video.fileId).isNotEmpty() }
+                }
+                for (index in cards.indices) {
+                    val old = cards[index]
+                    val saved = states[old.groupId] ?: continue
+                    cards[index] = old.copy(favorite = saved)
+                }
+                collections = withContext(Dispatchers.IO) { library.lists() }
+                saving = null
+                if (playback == null && (query.filter == Filter.FAVORITE || query.listId.isNotBlank())) reload()
+                notice(if (edits == mapOf(DEFAULT_LIST to true)) "已加入默认收藏" else "收藏夹已更新")
+            } catch (_: IllegalArgumentException) {
+                notice("收藏夹已更改，请重新选择")
+                saving = null
+                reload()
             }
         }
     }

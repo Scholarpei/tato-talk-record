@@ -25,6 +25,13 @@ import java.util.UUID
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
+@Composable
+internal fun <T> backgroundValue(initial: T, vararg keys: Any?, fetch: () -> T): State<T> {
+    val result = remember(*keys) { mutableStateOf(initial) }
+    LaunchedEffect(*keys) { result.value = withContext(Dispatchers.IO) { fetch() } }
+    return result
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun Panel(title: String, close: () -> Unit, content: @Composable ColumnScope.() -> Unit) {
@@ -181,8 +188,8 @@ fun DialogsScreen(vm: LibraryViewModel, open: (Browse) -> Unit, add: () -> Unit)
 @Composable
 fun CardActions(vm: LibraryViewModel, card: Card, close: () -> Unit, choose: (() -> Unit)?) {
     val context = LocalContext.current
-    val sources by produceState<List<Video>>(emptyList(), card.groupId) {
-        value = withContext(Dispatchers.IO) { vm.library.sources(card.video.fileId) }
+    val sources by backgroundValue<List<Video>>(emptyList(), card.groupId) {
+        vm.library.sources(card.video.fileId)
     }
     var tags by remember { mutableStateOf(card.tags) }
     fun perform(action: Action, value: Boolean = true, text: String = "") {
@@ -196,7 +203,10 @@ fun CardActions(vm: LibraryViewModel, card: Card, close: () -> Unit, choose: (()
         Option(Icons.Outlined.DoneAll, if (card.watched) "标为未看" else "标为已看") {
             perform(if (card.watched) Action.RESET else Action.WATCH)
         }
-        Option(Icons.Outlined.BookmarkBorder, if (card.favorite) "取消收藏" else "收藏") { perform(Action.FAVORITE, !card.favorite) }
+        Option(Icons.Outlined.BookmarkBorder, if (card.favorite) "编辑收藏夹" else "收藏到…") {
+            close()
+            vm.saving = listOf(card)
+        }
         Option(Icons.Outlined.Schedule, if (card.later) "移出稍后看" else "稍后看") { perform(Action.LATER, !card.later) }
         if (choose != null) {
             Option(Icons.Outlined.VisibilityOff, "不感兴趣") { perform(Action.DISLIKE) }
@@ -255,14 +265,12 @@ fun FilterSheet(vm: LibraryViewModel, close: () -> Unit) {
 @Composable
 fun SettingsScreen(vm: LibraryViewModel, browse: (Browse) -> Unit, open: (String) -> Unit) {
     var revision by remember { mutableIntStateOf(0) }
-    val stats by produceState("", revision, vm.status) {
-        value = withContext(Dispatchers.IO) {
-            val media = vm.app.media
-            val short = vm.app.previewDir.listFiles().orEmpty().sumOf { it.length() }
-            "片段 " + media.cache.size() / 1048576 + " MiB · 动态封面 " + short / 1048576 + " MiB" +
-                "\n本次网络读取 " + media.cache.received.get() / 1048576 + " MiB · 缓存命中 " +
-                media.cache.reused.get() / 1048576 + " MiB"
-        }
+    val stats by backgroundValue("", revision, vm.status) {
+        val media = vm.app.media
+        val short = vm.app.previewDir.listFiles().orEmpty().sumOf { it.length() }
+        "片段 " + media.cache.size() / 1048576 + " MiB · 动态封面 " + short / 1048576 + " MiB" +
+            "\n本次网络读取 " + media.cache.received.get() / 1048576 + " MiB · 缓存命中 " +
+            media.cache.reused.get() / 1048576 + " MiB"
     }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 16.dp)) {
         Heading("我的")
@@ -319,11 +327,9 @@ fun SyncSheet(vm: LibraryViewModel, close: () -> Unit) {
     var code by remember { mutableStateOf("") }
     var key by remember { mutableStateOf("") }
     var reveal by remember { mutableStateOf(false) }
-    val info by produceState("", vm.paired, vm.status) {
-        value = withContext(Dispatchers.IO) {
-            "本地版本 " + vm.library.cursor() + " · 待同步 " + vm.library.backlog() +
-                "\n" + vm.library.setting("syncError").orEmpty()
-        }
+    val info by backgroundValue("", vm.paired, vm.status) {
+        "本地版本 " + vm.library.cursor() + " · 待同步 " + vm.library.backlog() +
+            "\n" + vm.library.setting("syncError").orEmpty()
     }
     Panel("数据与同步", close) {
         Description(info)

@@ -58,6 +58,16 @@ class SyncTest {
                     repeat(140) { i -> a.act(listOf(items[i].video.fileId), Action.WATCH) }
                     assertEquals(143L, phone.sync())
                     assertEquals(143L, win.sync())
+                    val night = a.saveList("Night", include = listOf(items.first().video.fileId))
+                    val travel = b.saveList("Travel", include = listOf(items.first().video.fileId))
+                    phone.sync()
+                    win.sync()
+                    phone.sync()
+                    assertEquals(setOf(night, travel), b.savedIn(items.first().video.fileId))
+                    assertEquals(1, a.page(Browse(Filter.FAVORITE)).items.size)
+                    a.changeLists(listOf(items.first().video.fileId), mapOf(night to false, travel to false))
+                    phone.sync()
+                    win.sync()
                     assertEquals(10, b.page(Browse(Filter.FRESH)).items.size)
                     assertFalse(b.page().items.first().playable)
                     val video = items[3].video

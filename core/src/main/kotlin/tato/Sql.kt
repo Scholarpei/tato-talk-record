@@ -7,6 +7,23 @@ import androidx.sqlite.driver.bundled.BundledSQLiteDriver
 internal class Sql(path: String) : AutoCloseable {
     private val connection: SQLiteConnection = BundledSQLiteDriver().open(path)
     private var inTransaction = false
+    private val statements = linkedMapOf<String, SQLiteStatement>()
+
+    private inline fun <T> prepared(sql: String, args: Array<out Any?>, read: (SQLiteStatement) -> T): T {
+        val statement = statements.remove(sql) ?: connection.prepare(sql)
+        try {
+            bind(statement, args)
+            val result = read(statement)
+            statement.reset()
+            statement.clearBindings()
+            if (statements.size >= 48) statements.remove(statements.keys.first())?.close()
+            statements.put(sql, statement)?.close()
+            return result
+        } catch (error: Throwable) {
+            statement.close()
+            throw error
+        }
+    }
 
     private fun bind(statement: SQLiteStatement, params: Array<out Any?>) {
         params.forEachIndexed { index, value ->
@@ -22,16 +39,12 @@ internal class Sql(path: String) : AutoCloseable {
     }
 
     fun exec(sql: String, vararg args: Any?) {
-        connection.prepare(sql).use { statement ->
-            bind(statement, args)
-            statement.step()
-        }
+        prepared(sql, args) { it.step() }
     }
 
     fun <T> rows(sql: String, vararg args: Any?, read: SQLiteStatement.() -> T): List<T> {
-        connection.prepare(sql).use { statement ->
-            bind(statement, args)
-            return buildList {
+        return prepared(sql, args) { statement ->
+            buildList {
                 while (statement.step()) add(statement.read())
             }
         }
@@ -69,14 +82,31 @@ internal class Sql(path: String) : AutoCloseable {
         exec("PRAGMA journal_mode=WAL")
         exec("PRAGMA foreign_keys=ON")
         val version = number("PRAGMA user_version").toInt()
-        require(version in 0..1) { "请更新客户端后再打开此版本的目录" }
-        if (version == 0) transaction {
-            for (statement in schema) exec(statement)
-            exec("PRAGMA user_version=1")
+        require(version in 0..3) { "请更新客户端后再打开此版本的目录" }
+        if (version < 2) transaction {
+            if (version == 0) for (statement in schema) exec(statement)
+            exec("CREATE TABLE lists(id TEXT PRIMARY KEY,title TEXT NOT NULL,deleted INTEGER NOT NULL)")
+            exec("INSERT INTO lists VALUES('default','默认收藏',0)")
+            exec("CREATE TABLE saves(file TEXT NOT NULL,list TEXT NOT NULL,PRIMARY KEY(file,list))")
+            exec("CREATE INDEX by_list ON saves(list,file)")
+            exec("INSERT INTO saves SELECT file,'default' FROM state WHERE favorite=1")
+            exec("""CREATE VIEW saved AS
+                SELECT f.cluster AS cluster,s.list AS list FROM saves s
+                JOIN lists l ON s.list=l.id JOIN files f ON s.file=f.id WHERE l.deleted=0""")
+            exec("PRAGMA user_version=2")
+        }
+        if (version < 3) transaction {
+            exec("CREATE INDEX IF NOT EXISTS file_order ON clips(file,active,sent,id)")
+            exec("DROP INDEX IF EXISTS clips_file")
+            exec("PRAGMA user_version=3")
         }
     }
 
-    override fun close() = connection.close()
+    override fun close() {
+        statements.values.forEach { it.close() }
+        statements.clear()
+        connection.close()
+    }
 }
 
 private val schema = listOf(

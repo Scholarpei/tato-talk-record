@@ -70,7 +70,7 @@ fun localVideo(context: Context, uri: Uri): Item? {
                     width = previousHeight
                 }
                 duration = reader.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0
-                val frame = reader.getScaledFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 480, 480)
+                val frame = reader.frame(0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 480, 480)
                 if (frame != null) {
                     poster.parentFile?.mkdirs()
                     poster.outputStream().use { frame.compress(Bitmap.CompressFormat.JPEG, 86, it) }

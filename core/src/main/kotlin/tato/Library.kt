@@ -197,6 +197,63 @@ class Library(path: String) : AutoCloseable {
     }
 
     @Synchronized
+    fun lists(): List<FavoriteList> = db.rows(
+        """SELECT l.id,l.title,COUNT(DISTINCT s.cluster) FROM lists l LEFT JOIN saved s ON s.list=l.id
+           WHERE l.deleted=0 GROUP BY l.id ORDER BY l.id='default' DESC,l.title COLLATE NOCASE,l.id"""
+    ) { FavoriteList(getText(0), getText(1), count = getInt(2)) }
+
+    @Synchronized
+    fun savedIn(file: String): Set<String> = db.rows(
+        "SELECT DISTINCT list FROM saved WHERE cluster=?", db.clusterOf(file)
+    ) { getText(0) }.toSet()
+
+    private fun replayList(id: String) {
+        require(id != DEFAULT_LIST && id.isNotBlank())
+        val changes = db.rows("SELECT data FROM log WHERE type='list' AND entity=? $REPLAY_ORDER", id) {
+            format.decodeFromString<FavoriteList>(getText(0))
+        }
+        val latest = changes.last()
+        db.exec("INSERT OR REPLACE INTO lists VALUES(?,?,?)", id, latest.title, changes.any { it.deleted })
+    }
+
+    @Synchronized
+    fun saveList(title: String, id: String? = null, include: Collection<String> = emptyList()): String = db.transaction {
+        val name = title.trim()
+        require(name.length in 1..50 && name.none(Char::isISOControl)) { "名称请填写 1 至 50 个字符" }
+        val all = lists()
+        require(id == null || (id != DEFAULT_LIST && all.any { it.id == id })) { "收藏夹已被删除" }
+        require(all.none { it.id != id && it.title.equals(name, ignoreCase = true) }) { "已有同名收藏夹" }
+        val key = id ?: newId()
+        add("list", format.encodeToString(FavoriteList(key, name)), key)
+        replayList(key)
+        if (include.isNotEmpty()) changeLists(include, mapOf(key to true))
+        key
+    }
+
+    @Synchronized
+    fun changeLists(files: Collection<String>, edits: Map<String, Boolean>) = db.transaction {
+        val active = lists().map { it.id }.toSet()
+        require(active.containsAll(edits.keys)) { "收藏夹已被删除，请刷新" }
+        for ((listId, target) in edits) {
+            val affected = files.distinctBy(db::clusterOf).filter { (listId in savedIn(it)) != target }
+            if (affected.isNotEmpty()) act(affected, Action.FAVORITE, target, listId)
+        }
+    }
+
+    @Synchronized
+    fun deleteList(id: String) = db.transaction {
+        require(id != DEFAULT_LIST) { "保留默认收藏夹" }
+        val list = lists().find { it.id == id } ?: return@transaction
+        val unique = db.rows(
+            """SELECT DISTINCT cluster FROM saved WHERE list=?
+               AND cluster NOT IN (SELECT cluster FROM saved WHERE list<>?)""", id, id
+        ) { getText(0) }
+        if (unique.isNotEmpty()) act(unique, Action.FAVORITE, true, DEFAULT_LIST)
+        add("list", format.encodeToString(list.copy(deleted = true, count = 0)), id)
+        replayList(id)
+    }
+
+    @Synchronized
     fun conflicts() = db.rows("SELECT id,file,description FROM conflicts") {
         Triple(getText(0), getText(1), getText(2))
     }
@@ -248,6 +305,7 @@ class Library(path: String) : AutoCloseable {
                 "catalog" -> ""
                 "event", "link" -> format.decodeFromString<Event>(change.data).file
                 "folder" -> format.decodeFromString<Folder>(change.data).id
+                "list" -> format.decodeFromString<FavoriteList>(change.data).id
                 "fingerprint" -> format.decodeFromString<Fingerprint>(change.data).file
                 else -> error("未知增量类型，请升级客户端")
             }
@@ -266,6 +324,7 @@ class Library(path: String) : AutoCloseable {
                 "event" -> touched.add(entity)
                 "link" -> regroup = true
                 "folder" -> updateFolder(entity)
+                "list" -> replayList(entity)
                 "fingerprint" -> applyFingerprint(format.decodeFromString(change.data))
             }
             last = seq

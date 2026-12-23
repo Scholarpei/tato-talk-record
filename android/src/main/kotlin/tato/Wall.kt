@@ -52,7 +52,8 @@ fun Wall(vm: LibraryViewModel, saved: Boolean, covered: Boolean, open: (String) 
     val chosen = remember { mutableStateMapOf<String, Card>() }
     var active by remember { mutableStateOf(emptySet<Int>()) }
     var menuMode by remember { mutableStateOf(false) }
-    val inFront = !covered && chosen.isEmpty() && menu == null && !filterSheet && !sourceMenu
+    val inFront = !covered && chosen.isEmpty() && menu == null && !filterSheet && !sourceMenu &&
+        vm.saving == null && !vm.manageLists
     val isScrolling = grid.isScrollInProgress
     val first by remember { derivedStateOf { grid.firstVisibleItemIndex } }
     LaunchedEffect(vm.refreshId) {
@@ -99,7 +100,7 @@ fun Wall(vm: LibraryViewModel, saved: Boolean, covered: Boolean, open: (String) 
                 Text("已选 " + chosen.values.distinctBy { it.groupId }.size + " 个内容", Modifier.weight(1f))
                 Tool(Icons.Outlined.DoneAll, "标为已看") { vm.act(chosen.values.toList(), Action.WATCH); chosen.clear() }
                 Tool(Icons.Outlined.VisibilityOff, "不感兴趣") { vm.act(chosen.values.toList(), Action.DISLIKE); chosen.clear() }
-                Tool(Icons.Outlined.BookmarkAdd, "收藏") { vm.act(chosen.values.toList(), Action.FAVORITE); chosen.clear() }
+                Tool(Icons.Outlined.BookmarkAdd, "收藏到…") { vm.saving = chosen.values.toList(); chosen.clear() }
             } else {
                 if (searching) {
                     OutlinedTextField(search, { search = it }, singleLine = true,
@@ -109,12 +110,12 @@ fun Wall(vm: LibraryViewModel, saved: Boolean, covered: Boolean, open: (String) 
                         } })
                 } else {
                     val label = when {
-                        saved -> "收藏"
+                        saved -> "我的收藏"
                         query.dialogs.isEmpty() -> "全部对话"
                         query.originalMessages -> vm.dialogs.find { it.id in query.dialogs }?.title ?: "当前对话"
                         else -> vm.groups.find { it.dialogs == query.dialogs }?.title ?: "分组"
                     }
-                    Row(Modifier.weight(1f).clickable { sourceMenu = true }, verticalAlignment = Alignment.CenterVertically) {
+                    Row(Modifier.weight(1f).clickable { if (saved) vm.manageLists = true else sourceMenu = true }, verticalAlignment = Alignment.CenterVertically) {
                         Text(label, fontSize = 21.sp, fontWeight = FontWeight.Bold, maxLines = 1,
                             overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
                         Icon(Icons.Outlined.ExpandMore, "切换对话", tint = Hint)
@@ -128,7 +129,8 @@ fun Wall(vm: LibraryViewModel, saved: Boolean, covered: Boolean, open: (String) 
                     }
                 }
                 Tool(Icons.Outlined.Tune, "筛选") { filterSheet = true }
-                Tool(Icons.Outlined.Add, "添加来源", Aqua) { open("source") }
+                if (saved) Tool(Icons.Outlined.CreateNewFolder, "管理收藏夹", Aqua) { vm.manageLists = true }
+                else Tool(Icons.Outlined.Add, "添加来源", Aqua) { open("source") }
             }
         }
 
@@ -137,7 +139,7 @@ fun Wall(vm: LibraryViewModel, saved: Boolean, covered: Boolean, open: (String) 
         Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp),
             horizontalArrangement = Arrangement.spacedBy(20.dp)) {
             filters.forEach { f ->
-                Column(Modifier.clickable { vm.reload(query.copy(filter = f), true) }.padding(top = 6.dp),
+                    Column(Modifier.clickable { vm.reload(query.copy(filter = f, listId = ""), true) }.padding(top = 6.dp),
                     horizontalAlignment = Alignment.CenterHorizontally) {
                     Text(f.label, color = if (f == query.filter) Aqua else Hint,
                         fontWeight = if (f == query.filter) FontWeight.Bold else FontWeight.Normal)
@@ -147,6 +149,7 @@ fun Wall(vm: LibraryViewModel, saved: Boolean, covered: Boolean, open: (String) 
             }
         }
         HorizontalDivider(color = Layer)
+        if (saved && query.filter == Filter.FAVORITE) FavoriteTabs(vm)
         Row(Modifier.fillMaxWidth().heightIn(min = 45.dp).padding(start = 14.dp, end = 4.dp),
             verticalAlignment = Alignment.CenterVertically) {
             val whenSent = cards.getOrNull(first)?.video?.sent ?: 0L
@@ -172,17 +175,26 @@ fun Wall(vm: LibraryViewModel, saved: Boolean, covered: Boolean, open: (String) 
         if (!vm.loaded || vm.loading && cards.isEmpty()) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
         } else if (cards.isEmpty()) {
-            val initial = vm.dialogs.isEmpty()
+            val initial = vm.dialogs.isEmpty() && !saved
             Column(Modifier.fillMaxSize().padding(horizontal = 28.dp),
                 horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
                 Icon(if (initial) Icons.Outlined.VideoLibrary else Icons.Outlined.FilterAltOff, null,
                     Modifier.size(52.dp), tint = Aqua)
                 Spacer(Modifier.height(18.dp))
-                Heading(if (initial) "添加你的第一组视频" else "没有匹配的视频")
-                Text(if (initial) "从聊天导出目录、系统分享或机器人开始。" else "可以更换日期、对话或观看状态。",
+                Heading(when {
+                    initial -> "添加你的第一组视频"
+                    saved && query.listId.isNotBlank() -> "这个收藏夹还没有匹配的视频"
+                    saved -> "还没有收藏"
+                    else -> "没有匹配的视频"
+                })
+                Text(when {
+                    initial -> "从聊天导出目录、系统分享或机器人开始。"
+                    saved -> "播放时点收藏，或长按视频选择收藏夹。"
+                    else -> "可以更换日期、对话或观看状态。"
+                },
                     color = Hint, modifier = Modifier.padding(vertical = 12.dp), fontSize = 14.sp)
-                Button(onClick = { if (initial) open("source") else vm.reload(Browse(), true) }) {
-                    Text(if (initial) "选择来源" else "清除筛选")
+                Button(onClick = { if (saved) vm.manageLists = true else if (initial) open("source") else vm.reload(Browse(), true) }) {
+                    Text(if (saved) "管理收藏夹" else if (initial) "选择来源" else "清除筛选")
                 }
                 if (initial) TextButton(onClick = { open("sync") }) { Text("从同步服务器恢复") }
             }
@@ -219,7 +231,7 @@ fun Wall(vm: LibraryViewModel, saved: Boolean, covered: Boolean, open: (String) 
                                     if (selected) chosen.remove(card.video.rowId) else chosen[card.video.rowId] = card
                                 } else vm.playback = QueueState(index, false)
                             },
-                            onDoubleClick = { vm.act(listOf(card), Action.FAVORITE, !card.favorite) },
+                            onDoubleClick = { vm.bookmark(card) },
                             onLongClick = { menu = card }
                         )) { menu = card }
                 }
@@ -239,8 +251,8 @@ fun Wall(vm: LibraryViewModel, saved: Boolean, covered: Boolean, open: (String) 
 private fun VideoCard(vm: LibraryViewModel, card: Card, animate: Boolean, selected: Boolean,
                       modifier: Modifier, sources: () -> Unit) {
     val video = card.video
-    val poster by produceState<String?>(null, video.rowId, vm.botAccount) {
-        value = withContext(Dispatchers.IO) { runCatching { vm.app.media.address(video, true) }.getOrNull() }
+    val poster by backgroundValue<String?>(null, video.rowId, vm.botAccount) {
+        runCatching { vm.app.media.address(video, true) }.getOrNull()
     }
     val border = if (selected) Modifier.border(3.dp, Aqua) else Modifier
     Box(modifier.fillMaxWidth().aspectRatio(video.ratio).clip(RoundedCornerShape(4.dp)).then(border).background(Layer)) {

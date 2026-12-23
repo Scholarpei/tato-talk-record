@@ -111,7 +111,8 @@ data class Browse(
     val maxDuration: Long = Long.MAX_VALUE,
     val oldest: Boolean = false,
     val availableOnly: Boolean = false,
-    val tag: String = ""
+    val tag: String = "",
+    val listId: String = ""
 )
 
 data class Dialog(val id: String, val title: String, val total: Int, val fresh: Int)
@@ -141,6 +142,11 @@ data class Event(
 
 @Serializable
 data class Folder(val id: String, val title: String, val dialogs: Set<String>, val deleted: Boolean = false)
+
+const val DEFAULT_LIST = "default"
+
+@Serializable
+data class FavoriteList(val id: String, val title: String, val deleted: Boolean = false, val count: Int = 0)
 
 @Serializable
 data class Change(

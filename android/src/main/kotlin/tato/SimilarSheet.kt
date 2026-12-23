@@ -14,8 +14,8 @@ import kotlinx.coroutines.withContext
 fun SimilarSheet(vm: LibraryViewModel, close: () -> Unit) {
     var revision by remember { mutableIntStateOf(0) }
     var ask by remember { mutableStateOf<Pair<Candidate, Boolean>?>(null) }
-    val matches by produceState<List<Candidate>?>(null, revision) {
-        value = withContext(Dispatchers.IO) { vm.library.candidates() }
+    val matches by backgroundValue<List<Candidate>?>(null, revision) {
+        vm.library.candidates()
     }
     Panel("相似视频", close) {
         Description("合并后共享已看、收藏和稍后看，各个文件保留自己的播放位置。")

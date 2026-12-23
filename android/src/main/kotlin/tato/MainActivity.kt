@@ -50,7 +50,7 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        model.share(intent)
+        if (intent.action == Intent.ACTION_SEND || intent.action == Intent.ACTION_SEND_MULTIPLE) model.share(intent)
     }
 
     override fun onStop() {
@@ -149,6 +149,7 @@ fun RecordRoot(vm: LibraryViewModel) {
         "settings" -> PlaybackSettings(vm) { sheet = "" }
         "similar" -> SimilarSheet(vm) { sheet = "" }
     }
+    if (vm.saving != null || vm.manageLists) FavoriteSheet(vm)
     vm.incoming?.let { incoming ->
         AlertDialog(
             onDismissRequest = { vm.incoming = null },

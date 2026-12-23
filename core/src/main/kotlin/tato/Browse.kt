@@ -22,18 +22,24 @@ internal fun Sql.selectCards(query: Browse, cursor: PageKey?, count: Int): CardP
         args.add(query.minDuration)
         args.add(query.maxDuration)
     }
-    if (query.tag.isNotBlank()) {
-        predicates.add("instr(','||s.tags||',',?)>0")
-        args.add("," + query.tag.trim() + ",")
-    }
     for (term in query.text.trim().lowercase().split(Regex("\\s+")).filter { it.isNotEmpty() }.take(20)) {
         predicates.add("instr(c.haystack,?)>0")
         args.add(term)
     }
+    val sourceConditions = predicates.joinToString(" AND ")
+    val sourceArgs = args.toList()
+    if (query.tag.isNotBlank()) {
+        predicates.add("instr(','||s.tags||',',?)>0")
+        args.add("," + query.tag.trim() + ",")
+    }
+    if (query.listId.isNotBlank()) {
+        predicates.add("f.cluster IN (SELECT cluster FROM saved WHERE list=?)")
+        args.add(query.listId)
+    }
     predicates.add(when (query.filter) {
         Filter.FRESH -> "COALESCE(s.watched,0)=0"
         Filter.SEEN -> "s.watched=1"
-        Filter.FAVORITE -> "s.favorite=1"
+        Filter.FAVORITE -> "f.cluster IN (SELECT cluster FROM saved)"
         Filter.LATER -> "s.later=1"
         Filter.SKIPPED -> "s.disliked=1"
         Filter.HISTORY -> "s.played>0"
@@ -44,7 +50,20 @@ internal fun Sql.selectCards(query: Browse, cursor: PageKey?, count: Int): CardP
     val direction = if (query.oldest) "ASC" else "DESC"
     val comparator = if (query.oldest) ">" else "<"
     val aggregate = if (query.oldest) "MIN" else "MAX"
-    val winner = if (query.originalMessages) {
+    val byPlayback = history || query.filter == Filter.RESUME
+    val groupPlayback = byPlayback && !query.originalMessages
+    if (!byPlayback && !query.originalMessages) {
+        // Scan the ordered date index only until the requested page is full.
+        // A later page must still check competing origins outside its own cursor.
+        val better = if (query.oldest) "<" else ">"
+        predicates.add("""NOT EXISTS (
+            SELECT 1 FROM files alt JOIN clips other ON other.file=alt.id
+            WHERE alt.cluster=f.cluster AND ${sourceConditions.replace("c.", "other.")}
+              AND (other.sent,other.id) $better (c.sent,c.id)
+        )""")
+        args.addAll(sourceArgs)
+    }
+    val winner = if (!groupPlayback) {
         "SELECT c.id,$time AS stamp"
     } else {
         // One max/min aggregate with a unique key picks a stable matching representative in SQLite.
@@ -56,7 +75,7 @@ internal fun Sql.selectCards(query: Browse, cursor: PageKey?, count: Int): CardP
         "WHERE (stamp,id) $comparator (?,?)"
     } else ""
     args.add(count + 1)
-    val groupBy = if (query.originalMessages) "" else "GROUP BY f.cluster"
+    val groupBy = if (groupPlayback) "GROUP BY f.cluster" else ""
     val resumeJoin = if (query.filter == Filter.RESUME) "JOIN state p ON p.file=c.file" else ""
     val sql = """
         WITH matches AS (
@@ -67,7 +86,7 @@ internal fun Sql.selectCards(query: Browse, cursor: PageKey?, count: Int): CardP
         ), window AS (
             SELECT id,stamp FROM matches $after ORDER BY stamp $direction,id $direction LIMIT ?
         )
-        SELECT c.video,COALESCE(s.watched,0),COALESCE(s.disliked,0),COALESCE(s.favorite,0),
+        SELECT c.video,COALESCE(s.watched,0),COALESCE(s.disliked,0),f.cluster IN (SELECT cluster FROM saved),
             COALESCE(s.later,0),COALESCE(p.position,0),COALESCE(p.completed,0),
             (SELECT COUNT(*) FROM files m JOIN clips x ON m.id=x.file WHERE m.cluster=f.cluster AND x.active=1),
             COALESCE(s.tags,''),f.cluster,w.stamp,

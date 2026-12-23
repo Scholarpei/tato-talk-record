@@ -208,7 +208,7 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
         Box(Modifier.fillMaxSize().pointerInput(video.rowId, card.favorite) {
             detectTapGestures(
                 onTap = { toggle() },
-                onDoubleTap = { vm.act(listOf(card), Action.FAVORITE, !card.favorite) },
+                onDoubleTap = { vm.bookmark(card) },
                 onLongPress = { player.setPlaybackSpeed(2f) },
                 onPress = { tryAwaitRelease(); player.setPlaybackSpeed(speed) }
             )
@@ -249,7 +249,7 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
                         style = MaterialTheme.typography.bodySmall, color = Hint, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 }
                 Tool(if (card.favorite) Icons.Outlined.Bookmark else Icons.Outlined.BookmarkBorder, "收藏",
-                    if (card.favorite) Aqua else Ink) { vm.act(listOf(card), Action.FAVORITE, !card.favorite) }
+                    if (card.favorite) Aqua else Ink) { vm.saving = listOf(card) }
                 FilledTonalButton(enabled = !changing, onClick = {
                     if (changing) return@FilledTonalButton
                     changing = true

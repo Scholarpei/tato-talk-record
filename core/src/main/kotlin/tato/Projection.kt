@@ -15,7 +15,7 @@ internal fun Sql.refreshFile(file: String) {
     var epoch = ""
     var watched = false
     var disliked = false
-    var favorite = false
+    val favoriteLists = mutableSetOf<String>()
     var later = false
     var position = 0L
     var completed = false
@@ -28,7 +28,10 @@ internal fun Sql.refreshFile(file: String) {
     exec("DELETE FROM conflicts WHERE file=?", file)
     for ((id, device, event) in events) {
         when (event.action) {
-            Action.FAVORITE -> favorite = event.value
+            Action.FAVORITE -> {
+                val list = event.text.ifBlank { DEFAULT_LIST }
+                if (event.value) favoriteLists.add(list) else favoriteLists.remove(list)
+            }
             Action.LATER -> later = event.value
             Action.TAGS -> tags = event.text
             Action.RESET -> {
@@ -74,9 +77,11 @@ internal fun Sql.refreshFile(file: String) {
             Action.UNDO_DISLIKE, Action.MERGE, Action.SEPARATE -> Unit
         }
     }
+    exec("DELETE FROM saves WHERE file=?", file)
+    for (list in favoriteLists) exec("INSERT INTO saves VALUES(?,?)", file, list)
     exec(
         "INSERT OR REPLACE INTO state VALUES(?,?,?,?,?,?,?,?,?,?)",
-        file, epoch, watched, disliked, favorite, later, position, completed, played, tags
+        file, epoch, watched, disliked, DEFAULT_LIST in favoriteLists, later, position, completed, played, tags
     )
     refreshCluster(clusterOf(file))
 }

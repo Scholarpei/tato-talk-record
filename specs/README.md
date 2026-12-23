@@ -37,6 +37,7 @@
 | 02 | [视频身份与跨群共享](02-identity.md) | 多来源、版本、合并与拆分共用数据模型 |
 | 03 | [历史索引、日期与搜索](03-catalog.md) | 选群、增量回填、日期跳转、覆盖范围和失效处理 |
 | 04 | [观看、跳过、收藏与重置](04-watch.md) | 两端可复用的状态转换和冲突样例 |
+| 04a | [多收藏夹](04a-favorite-lists.md) | 新建、改名、多选、移除、默认收藏迁移与跨端同步 |
 | 05 | [Android 瀑布墙与对话](05-android-wall.md) | 从选群到未看墙、筛选、返回定位的完整路径 |
 | 06 | [播放器和优先预取](06-player.md) | 当前优先、连续切换、单击不感兴趣、恢复与缓存 |
 | 07 | [B 智能预览与 D 动态墙](07-previews.md) | 两种模式可切换，滚动和正式播放时释放资源 |
@@ -52,8 +53,8 @@
 
 | 位置 | 职责 | 选择 |
 | --- | --- | --- |
-| Android | 本地查询、直接读媒体、缓存、播放、离线操作 | Kotlin、Jetpack Compose、Room、Media3、Coil、WorkManager |
-| Windows | 桌面布局、文件与缓存、播放、后台更新 | Tauri + React、libmpv 为首选，先验证原生播放互通 |
+| Android | 本地查询、直接读媒体、缓存、播放、离线操作 | Kotlin、Jetpack Compose、AndroidX SQLite、Media3、Coil、WorkManager |
+| Windows | 桌面布局、文件与缓存、播放、后台更新 | Kotlin、Compose Desktop、AndroidX SQLite、libmpv |
 | 两端共用 | 数据格式、状态转换、去重证据、测试向量 | 版本化契约优先。确需共享底层处理时再引入 Rust 组件 |
 | VPS | 设备授权、目录与状态增量、索引任务协调、定期导出 | Rust、Axum、SQLite、Docker Compose |
 | GitHub | 有保留周期的加密恢复点 | 独立私有仓库的 Release 附件 |
