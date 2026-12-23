@@ -20,9 +20,9 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 
 const val BLOCK = 256 * 1024
-private const val FORMAT = 0x54415433
+private const val FORMAT = 0x54415434
 
-data class Chunk(val start: Long, val total: Long, val bytes: ByteArray)
+data class Chunk(val start: Long, val total: Long, val bytes: ByteArray, val validator: String = "")
 
 class SequentialOnly : IOException("此来源只支持顺序播放")
 class SourceChanged : IOException("媒体已更换，请刷新目录")
@@ -107,13 +107,17 @@ class RangeCache(
                 if (magic != FORMAT || size !in 1..BLOCK || size.toLong() != minOf(BLOCK.toLong(), length - start)) {
                     throw IOException("缓存头无效")
                 }
+                val etag = input.readUTF()
                 val checksum = input.readLong()
                 val data = ByteArray(size)
                 input.readFully(data)
                 if (java.util.zip.CRC32().apply { update(data) }.value != checksum) throw IOException("缓存块损坏")
+                val id = file.name.substringBefore('-')
+                val previous = validators.putIfAbsent(id, etag)
+                if (previous != null && previous != etag) throw IOException("缓存版本变化")
                 file.setLastModified(System.currentTimeMillis())
                 reused.addAndGet(size.toLong())
-                Chunk(start, length, data)
+                Chunk(start, length, data, etag)
             }
         } catch (_: IOException) {
             val size = file.length()
@@ -130,6 +134,7 @@ class RangeCache(
                 it.writeInt(FORMAT)
                 it.writeLong(chunk.total)
                 it.writeInt(chunk.bytes.size)
+                it.writeUTF(chunk.validator)
                 it.writeLong(java.util.zip.CRC32().apply { update(chunk.bytes) }.value)
                 it.write(chunk.bytes)
             }
@@ -209,7 +214,7 @@ class RangeCache(
     private fun download(video: Video, url: String, start: Long, amount: Long, task: Transfer): Chunk {
         val builder = Request.Builder().url(url).header("Accept-Encoding", "identity")
             .header("Range", "bytes=$start-" + (start + amount - 1))
-        validators[video.fileId]?.let { builder.header("If-Range", it) }
+        validators[video.fileId]?.takeIf { it.isNotBlank() }?.let { builder.header("If-Range", it) }
         val call = http.newCall(builder.build())
         synchronized(inflight) {
             if (task.readers == 0) throw InterruptedIOException()
@@ -230,6 +235,7 @@ class RangeCache(
                 }
                 size = last - first + 1
             } else if (response.code == 200) {
+                if (builder.build().header("If-Range") != null) throw SourceChanged()
                 if (start != 0L || body.contentLength() !in 1..amount) throw SequentialOnly()
                 total = body.contentLength()
                 size = total
@@ -237,15 +243,14 @@ class RangeCache(
                 throw IOException("媒体来源 HTTP " + response.code)
             }
             if (video.size > 0 && video.size != total) throw SourceChanged()
-            val etag = response.header("ETag")
-            if (etag != null && etag.startsWith('"')) {
-                val previous = validators.putIfAbsent(video.fileId, etag)
-                if (previous != null && previous != etag) throw SourceChanged()
-            }
+            val etag = response.header("ETag")?.takeIf { it.startsWith('"') }
+                ?: response.header("Last-Modified").orEmpty()
+            val previous = validators.putIfAbsent(video.fileId, etag)
+            if (previous != null && previous != etag) throw SourceChanged()
             if (body.contentLength() >= 0 && body.contentLength() != size) throw IOException("视频块长度不符")
             val bytes = body.source().readByteArray(size)
             received.addAndGet(size)
-            return Chunk(start, total, bytes)
+            return Chunk(start, total, bytes, etag)
         }
     }
 

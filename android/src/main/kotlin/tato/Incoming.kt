@@ -81,7 +81,8 @@ fun localVideo(context: Context, uri: Uri): Item? {
             }
         }
     }
-    val v = Video("share", "device", "本机分享", id, System.currentTimeMillis(),
+    val localId = (context.applicationContext as RecordApp).library.deviceMessage(uri.toString())
+    val v = Video("share", "device", "本机分享", localId, System.currentTimeMillis(),
         fileName = label, size = size, width = width, height = height, duration = duration)
     return Item(v, uri.toString(), if (poster.isFile) poster.path else "")
 }

@@ -48,6 +48,9 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     var status by mutableStateOf("")
     var playback by mutableStateOf<QueueState?>(null)
     var refreshId by mutableIntStateOf(0)
+    var anchor by mutableStateOf<PageKey?>(null)
+    var wallReady by mutableStateOf(false)
+    private var refreshDetails: Job? = null
     val notices = Channel<Notice>(Channel.UNLIMITED)
     val messages = notices.receiveAsFlow()
     private var boundary: PageKey? = null
@@ -65,7 +68,8 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
                 paired = app.pairing() != null
                 app.enqueueSync()
             }
-            reload()
+            val saved = withContext(Dispatchers.IO) { library.lastView() }
+            reload(saved, restore = true)
         }
     }
 
@@ -87,24 +91,45 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         save("preview", next.name)
     }
 
-    fun reload(next: Browse = query, resetPosition: Boolean = false) {
+    fun rememberPosition(first: Int) {
+        if (!wallReady || loading || query.filter in setOf(Filter.HISTORY, Filter.RESUME, Filter.FAVORITE, Filter.LATER)) return
+        val visible = cards.getOrNull(first) ?: return
+        val view = query
+        val marker = if (first > 0 || anchor != null) PageKey(visible.video.sent, visible.video.rowId) else null
+        viewModelScope.launch(Dispatchers.IO) { library.rememberView(view, marker) }
+    }
+
+    fun reload(next: Browse = query, resetPosition: Boolean = false, restore: Boolean = false) {
         task?.cancel()
+        refreshDetails?.cancel()
+        wallReady = false
         query = next
         boundary = null
         loading = true
         task = viewModelScope.launch {
             try {
-                val page = withContext(Dispatchers.IO) { library.page(next) }
+                val (page, marker) = withContext(Dispatchers.IO) {
+                    val marker = if (restore) library.savedAnchor(next) else null
+                    // Include the anchor itself and resume in the existing ordering.
+                    val before = marker?.inclusiveBoundary(next.oldest)
+                    val partial = library.page(next, before)
+                    if (marker != null && partial.items.isEmpty()) library.page(next) to null
+                    else partial to marker
+                }
+                anchor = marker
                 cards.clear()
                 cards.addAll(page.items)
                 boundary = page.next
                 loaded = true
-                if (resetPosition) refreshId++
+                if (resetPosition || restore) refreshId++
                 loading = false
-                val extra = withContext(Dispatchers.IO) { Triple(library.dialogs(), library.folders(), library.lists()) }
-                dialogs = extra.first
-                groups = extra.second
-                collections = extra.third
+                wallReady = true
+                refreshDetails = viewModelScope.launch {
+                    val extra = withContext(Dispatchers.IO) { Triple(library.dialogs(), library.folders(), library.lists()) }
+                    dialogs = extra.first
+                    groups = extra.second
+                    collections = extra.third
+                }
             } finally {
                 if (isActive && task == coroutineContext[Job]) loading = false
             }
@@ -127,11 +152,11 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun date(day: LocalDate?) {
+    fun date(day: LocalDate?, end: LocalDate? = day) {
         val zone = ZoneId.systemDefault()
         reload(query.copy(
             since = day?.atStartOfDay(zone)?.toInstant()?.toEpochMilli() ?: 0L,
-            until = day?.plusDays(1)?.atStartOfDay(zone)?.toInstant()?.toEpochMilli() ?: Long.MAX_VALUE
+            until = end?.plusDays(1)?.atStartOfDay(zone)?.toInstant()?.toEpochMilli() ?: Long.MAX_VALUE
         ), true)
     }
 
@@ -233,7 +258,8 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         notice("已断开机器人")
     }
 
-    fun sync(base: String = "", code: String = "", key: String = "", backup: Boolean = false) {
+    fun sync(base: String = "", code: String = "", key: String = "", backup: Boolean = false,
+             reconcile: Boolean = false) {
         launchTask(if (backup) "正在提交备份" else "正在同步") {
             val result = withContext(Dispatchers.IO) {
                 val credentials = if (base.isNotBlank()) {
@@ -247,9 +273,12 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
                 if (backup) {
                     client.backup()
                     "备份请求已提交"
+                } else if (client.needsReconciliation() && !reconcile) {
+                    "检测到服务器恢复，请进入数据与同步核对"
                 } else {
-                    val version = client.sync()
+                    val version = if (reconcile) client.reconcile() else client.sync()
                     library.set("lastSync", System.currentTimeMillis().toString())
+                    library.set("syncError", "")
                     "已同步至版本 " + version
                 }
             }

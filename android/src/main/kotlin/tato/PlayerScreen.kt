@@ -126,7 +126,7 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
         seek = null
         duration = video.duration
         if (index + 12 >= vm.cards.size) vm.more()
-        val target = withContext(Dispatchers.IO) { media.locate(video) }
+        val target = withContext(Dispatchers.IO) { runCatching { media.locate(video) }.getOrNull() }
         if (target == null) {
             waiting = false
             help = if (video.unavailable) "原消息已失效，可查看其他来源" else "此设备缺少该视频的播放来源"
@@ -180,7 +180,9 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
                 }
                 val plan = PlaybackBudget.next(player.bufferedPosition - time, player.isPlaying,
                     seek != null, duration > 0 && player.bufferedPosition >= duration, vm.app.metered)
-                media.preload(vm.cards.drop(index + 1).take(3).map { it.video }, plan)
+                val upcoming = vm.cards.asSequence().drop(index + 1).filterNot { it.disliked }
+                    .take(3).map { it.video }.toList()
+                media.preload(upcoming, plan)
             }
         } finally {
             player.removeListener(listener)

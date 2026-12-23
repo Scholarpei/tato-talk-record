@@ -30,10 +30,10 @@ private val generating = mutableSetOf<String>()
 @Composable
 fun LoopPreview(vm: LibraryViewModel, video: Video, animate: Boolean) {
     val app = vm.app
-    var strip by remember(video.fileId) { mutableStateOf<Bitmap?>(null) }
-    var frame by remember(video.fileId) { mutableIntStateOf(0) }
+    var strip by remember(video) { mutableStateOf<Bitmap?>(null) }
+    var frame by remember(video) { mutableIntStateOf(0) }
     val owner = LocalLifecycleOwner.current
-    LaunchedEffect(animate, video.fileId, vm.previewNetwork, owner) {
+    LaunchedEffect(animate, video, vm.previewNetwork, owner) {
         if (!animate) {
             strip = null
             frame = 0
@@ -42,7 +42,7 @@ fun LoopPreview(vm: LibraryViewModel, video: Video, animate: Boolean) {
         owner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             val online = vm.previewNetwork == "all" || (vm.previewNetwork == "wifi" && !app.metered)
             strip = withContext(Dispatchers.IO) {
-                val target = File(app.previewDir, "v1-" + video.fileId + ".jpg")
+                val target = File(app.previewDir, "v2-" + video.fileId + "-" + video.width + "x" + video.height + ".jpg")
                 if (target.isFile) {
                     target.setLastModified(System.currentTimeMillis())
                     BitmapFactory.decodeFile(target.path)?.let { return@withContext it }

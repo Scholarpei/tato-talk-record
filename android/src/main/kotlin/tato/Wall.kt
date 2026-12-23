@@ -1,8 +1,5 @@
 package tato
 
-import android.app.DatePickerDialog
-import android.content.Intent
-import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.*
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -21,7 +18,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.*
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -39,13 +35,13 @@ fun dateLabel(time: Long): String = if (time == 0L) "未知日期" else
 @OptIn(ExperimentalFoundationApi::class, ExperimentalMaterial3Api::class)
 @Composable
 fun Wall(vm: LibraryViewModel, saved: Boolean, covered: Boolean, open: (String) -> Unit) {
-    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val grid = rememberLazyStaggeredGridState()
     val query = vm.query
     val cards = vm.cards
     var menu by remember { mutableStateOf<Card?>(null) }
     var filterSheet by remember { mutableStateOf(false) }
+    var calendar by remember { mutableStateOf(false) }
     var sourceMenu by remember { mutableStateOf(false) }
     var searching by remember { mutableStateOf(false) }
     var search by remember { mutableStateOf(query.text) }
@@ -53,11 +49,20 @@ fun Wall(vm: LibraryViewModel, saved: Boolean, covered: Boolean, open: (String) 
     var active by remember { mutableStateOf(emptySet<Int>()) }
     var menuMode by remember { mutableStateOf(false) }
     val inFront = !covered && chosen.isEmpty() && menu == null && !filterSheet && !sourceMenu &&
-        vm.saving == null && !vm.manageLists
+        vm.saving == null && !vm.manageLists && !calendar
     val isScrolling = grid.isScrollInProgress
     val first by remember { derivedStateOf { grid.firstVisibleItemIndex } }
     LaunchedEffect(vm.refreshId) {
-        if (vm.refreshId > 0 && cards.isNotEmpty()) grid.scrollToItem(0)
+        if (vm.refreshId > 0 && cards.isNotEmpty()) {
+            val index = cards.indexOfFirst { it.video.rowId == vm.anchor?.id }.coerceAtLeast(0)
+            grid.scrollToItem(index)
+        }
+    }
+    LaunchedEffect(first, vm.wallReady, isScrolling, query) {
+        if (!saved && !isScrolling && vm.wallReady) {
+            delay(650)
+            vm.rememberPosition(first)
+        }
     }
     LaunchedEffect(query.text) { if (!searching) search = query.text }
     LaunchedEffect(search) {
@@ -122,10 +127,7 @@ fun Wall(vm: LibraryViewModel, saved: Boolean, covered: Boolean, open: (String) 
                     }
                     Tool(Icons.Outlined.Search, "搜索") { searching = true }
                     Tool(Icons.Outlined.CalendarMonth, "日期", if (query.since > 0) Aqua else Ink) {
-                        val day = if (query.since == 0L) LocalDate.now()
-                            else Instant.ofEpochMilli(query.since).atZone(ZoneId.systemDefault()).toLocalDate()
-                        DatePickerDialog(context, { _, year, month, date -> vm.date(LocalDate.of(year, month + 1, date)) },
-                            day.year, day.monthValue - 1, day.dayOfMonth).show()
+                        calendar = true
                     }
                 }
                 Tool(Icons.Outlined.Tune, "筛选") { filterSheet = true }
@@ -153,8 +155,17 @@ fun Wall(vm: LibraryViewModel, saved: Boolean, covered: Boolean, open: (String) 
         Row(Modifier.fillMaxWidth().heightIn(min = 45.dp).padding(start = 14.dp, end = 4.dp),
             verticalAlignment = Alignment.CenterVertically) {
             val whenSent = cards.getOrNull(first)?.video?.sent ?: 0L
-            Text(if (query.since > 0) dateLabel(query.since) + " ×" else if (whenSent == 0L) "视频库" else dateLabel(whenSent),
-                Modifier.weight(1f).clickable(enabled = query.since > 0) { vm.date(null) },
+            val dateText = when {
+                vm.anchor != null -> "↑ 回到开头"
+                query.since > 0 && dateLabel(query.since) != dateLabel(query.until - 1) -> "日期范围 ×"
+                query.since > 0 -> dateLabel(query.since) + " ×"
+                whenSent == 0L -> "视频库"
+                else -> dateLabel(whenSent)
+            }
+            Text(dateText,
+                Modifier.weight(1f).clickable(enabled = query.since > 0 || vm.anchor != null) {
+                    if (vm.anchor != null) vm.reload(query, true) else vm.date(null)
+                },
                 color = Hint, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Box {
                 TextButton(onClick = { menuMode = true }) {
@@ -242,6 +253,7 @@ fun Wall(vm: LibraryViewModel, saved: Boolean, covered: Boolean, open: (String) 
         DialogsScreen(vm, { vm.reload(it, true); sourceMenu = false }) { sourceMenu = false; open("source") }
     }
     if (filterSheet) FilterSheet(vm) { filterSheet = false }
+    if (calendar) CalendarSheet(vm) { calendar = false }
     menu?.let { current ->
         CardActions(vm, current, { menu = null }) { chosen[current.video.rowId] = current }
     }
@@ -251,8 +263,13 @@ fun Wall(vm: LibraryViewModel, saved: Boolean, covered: Boolean, open: (String) 
 private fun VideoCard(vm: LibraryViewModel, card: Card, animate: Boolean, selected: Boolean,
                       modifier: Modifier, sources: () -> Unit) {
     val video = card.video
-    val poster by backgroundValue<String?>(null, video.rowId, vm.botAccount) {
-        runCatching { vm.app.media.address(video, true) }.getOrNull()
+    val poster by backgroundValue<Any?>(null, video, vm.botAccount, vm.refreshId) {
+        val address = runCatching { vm.app.media.address(video, true) }.getOrNull()
+        when {
+            address == null -> null
+            address.startsWith("https://") -> address
+            else -> java.io.File(address).takeIf { it.isFile }
+        }
     }
     val border = if (selected) Modifier.border(3.dp, Aqua) else Modifier
     Box(modifier.fillMaxWidth().aspectRatio(video.ratio).clip(RoundedCornerShape(4.dp)).then(border).background(Layer)) {

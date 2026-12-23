@@ -65,7 +65,7 @@ class DesktopLibrary(val store: DesktopStore, val scope: CoroutineScope) {
         }
     }
 
-    fun pick(window: Frame, title: String, use: (File) -> Unit) {
+    fun pick(window: Frame?, title: String, use: (File) -> Unit) {
         val picker = FileDialog(window, title, FileDialog.LOAD)
         picker.isVisible = true
         val file = picker.files.firstOrNull()
@@ -75,7 +75,7 @@ class DesktopLibrary(val store: DesktopStore, val scope: CoroutineScope) {
 
     fun file(file: File, account: String = "personal") {
         if (file.extension.lowercase() in setOf("mp4", "webm", "avi", "mov", "mkv", "m4v")) {
-            val video = Video("share", "device", "本机分享", digest(file.absolutePath), file.lastModified(),
+            val video = Video("share", "device", "本机分享", library.deviceMessage(file.absolutePath), file.lastModified(),
                 size = file.length(), fileName = file.name)
             library.ingest(listOf(Item(video, file.absolutePath)))
             load(Browse())

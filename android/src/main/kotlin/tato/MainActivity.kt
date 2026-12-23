@@ -93,7 +93,7 @@ fun RecordRoot(vm: LibraryViewModel) {
     }
 
     fun goWall(query: Browse) {
-        vm.reload(query, true)
+        vm.reload(query, true, restore = true)
         section = Section.WALL
     }
 

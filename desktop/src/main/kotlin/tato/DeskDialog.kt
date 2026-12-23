@@ -78,6 +78,7 @@ fun DeskDialog(vm: DesktopLibrary, frame: Frame) {
 private fun Settings(vm: DesktopLibrary, frame: Frame) {
     var path by remember { mutableStateOf(vm.store.mpvPath()?.absolutePath) }
     var seconds by remember { mutableStateOf(vm.library.setting("seconds") ?: "5") }
+    var lanes by remember { mutableIntStateOf(vm.store.bridge.parallelism) }
     Text(path ?: "选择本机已安装的 64 位 libmpv-2.dll，之后即可播放。", color = Muted)
     Button(onClick = {
         vm.pick(frame, "选择已安装的 libmpv-2.dll") { file ->
@@ -87,6 +88,14 @@ private fun Settings(vm: DesktopLibrary, frame: Frame) {
             } else vm.status = "请选择 libmpv-2.dll"
         }
     }) { Text("选择播放器组件") }
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text("分块并发")
+        for (n in listOf(1, 2, 4)) FilterChip(lanes == n, {
+            lanes = n
+            vm.store.bridge.parallelism = n
+            vm.library.set("lanes", n.toString())
+        }, label = { Text(n.toString() + " 路") })
+    }
     OutlinedTextField(seconds, { seconds = it.filter(Char::isDigit).take(3) }, label = { Text("自动标为已看的秒数") })
     Button(enabled = (seconds.toIntOrNull() ?: 0) in 1..300,
         onClick = { vm.library.set("seconds", seconds); vm.status = "已保存" }) { Text("保存门槛") }
@@ -143,8 +152,24 @@ private fun SyncPanel(vm: DesktopLibrary) {
     var show by remember { mutableStateOf(false) }
     Text("目录版本 " + vm.library.cursor() + " · 待同步 " + vm.library.backlog(), color = Muted)
     if (paired != null) {
+        val client = remember(paired) { SyncClient(vm.library, paired!!) }
+        var server by remember { mutableStateOf<ServerStatus?>(null) }
+        var confirm by remember { mutableStateOf(false) }
+        LaunchedEffect(vm.status) {
+            server = withContext(Dispatchers.IO) { runCatching { client.status() }.getOrNull() }
+        }
         Text(paired!!.base)
-        Button(onClick = { vm.synchronize(true) }) { Text("立即同步") }
+        Text(server?.backupLabel ?: "等待服务器状态", color = Muted)
+        if (client.needsReconciliation()) {
+            Text("服务器恢复点 " + paired!!.restoredHead + "，校验后保存本机副本并补传本地变化。")
+            Button(onClick = {
+                if (!confirm) confirm = true else vm.work("正在核对版本") {
+                    val version = withContext(Dispatchers.IO) { client.reconcile() }
+                    vm.load()
+                    "已同步至版本 " + version
+                }
+            }) { Text(if (confirm) "确认并开始核对" else "核对恢复点") }
+        } else Button(onClick = { vm.synchronize(true) }) { Text("立即同步") }
         if (paired!!.admin) TextButton(onClick = {
             val credentials = paired ?: return@TextButton
             vm.work("正在提交") {

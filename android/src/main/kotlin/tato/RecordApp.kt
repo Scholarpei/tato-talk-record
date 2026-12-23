@@ -64,7 +64,7 @@ class RecordApp : Application() {
             secrets.read(account)?.let { TatoBot(it) }
         }
     }
-    val bridge by lazy { Bridge(media.cache) }
+    val bridge by lazy { Bridge(media.cache).apply { parallelism = library.setting("lanes")?.toIntOrNull() ?: 1 } }
     val previewDir by lazy { File(cacheDir, "preview").also { it.mkdirs() } }
     val metered get() = getSystemService(ConnectivityManager::class.java).isActiveNetworkMetered
 

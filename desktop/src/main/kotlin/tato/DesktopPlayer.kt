@@ -76,7 +76,9 @@ fun DesktopPlayer(vm: DesktopLibrary) {
                 if (session.elapsed - lastSaved > 5000 || (session.reached && !seen)) save()
                 val preload = PlaybackBudget.next(native.ms("demuxer-cache-duration"), playing, seek != null,
                     native.get("demuxer-cache-state/eof") == "yes")
-                vm.store.media.preload(vm.cards.drop(vm.playerIndex + 1).take(3).map { it.video }, preload)
+                val upcoming = vm.cards.asSequence().drop(vm.playerIndex + 1).filterNot { it.disliked }
+                    .take(3).map { it.video }.toList()
+                vm.store.media.preload(upcoming, preload)
                 if (native.get("eof-reached") == "yes") {
                     save(true)
                     playing = false

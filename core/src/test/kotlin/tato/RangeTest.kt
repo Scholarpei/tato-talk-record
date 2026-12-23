@@ -83,6 +83,46 @@ class RangeTest {
         }
     }
 
+    @Test fun parallelPipelinesReturnOrderedBytesAndStopAtRequestedEnd() {
+        Bridge(cache).use { bridge ->
+            for (lanes in listOf(1, 2, 4)) {
+                bridge.parallelism = lanes
+                cache.clear()
+                val before = server.requestCount
+                bridge.lease(video, server.url("/clip").toString()).use { lease ->
+                    val end = BLOCK * 7 + 421
+                    val request = Request.Builder().url(lease.url).header("Range", "bytes=271-" + end).build()
+                    network.newCall(request).execute().use { response ->
+                        assertEquals(206, response.code)
+                        val bytes = response.body!!.bytes()
+                        assertEquals(end - 270, bytes.size)
+                        assertTrue(bytes.indices.all { bytes[it] == ((it + 271) % 251).toByte() })
+                        assertEquals(8, server.requestCount - before)
+                    }
+                }
+            }
+        }
+    }
+
+    @Test fun persistedBlocksCannotMixWithAChangedEntity() {
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val first = parseRange(request.getHeader("Range")).start
+                return MockResponse().setResponseCode(206)
+                    .setHeader("ETag", if (first == 0L) "\"v1\"" else "\"v2\"")
+                    .setHeader("Content-Range", "bytes " + first + "-" + (first + BLOCK - 1) + "/" + length)
+                    .setBody(Buffer().write(ByteArray(BLOCK)))
+            }
+        }
+        val url = server.url("/file").toString()
+        cache.read(video, url, 0)
+        RangeCache(dir).use { reopened ->
+            reopened.read(video, url, 0)
+            assertFailsWith<SourceChanged> { reopened.read(video, url, BLOCK.toLong()) }
+            assertEquals(2, server.requestCount)
+        }
+    }
+
     @Test fun badRangeAndUnboundedPreviewNeverBecomeValidBlocks() {
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse =

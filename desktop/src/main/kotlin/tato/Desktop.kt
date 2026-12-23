@@ -139,7 +139,7 @@ private val sidebar = listOf(
 )
 
 @Composable
-private fun Navigation(vm: DesktopLibrary, window: Frame) {
+private fun Navigation(vm: DesktopLibrary, window: Frame?) {
     Column(Modifier.width(218.dp).fillMaxHeight().background(Side).padding(12.dp)) {
         Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
             Icon(Icons.Outlined.VideoLibrary, null, Modifier.size(32.dp), tint = Cyan)
@@ -147,14 +147,14 @@ private fun Navigation(vm: DesktopLibrary, window: Frame) {
             Text("映迹", fontSize = 24.sp, fontWeight = FontWeight.Bold)
         }
         Spacer(Modifier.height(14.dp))
-        for ((filter, icon) in sidebar) {
-            val selected = vm.filter.dialogs.isEmpty() && vm.filter.filter == filter && vm.filter.listId.isEmpty()
-            DeskButton(icon, if (filter == Filter.ALL) "全部视频" else filter.label, selected) {
-                vm.load(Browse(filter))
-            }
-        }
-        HorizontalDivider(Modifier.padding(vertical = 16.dp), color = Panel)
         LazyColumn(Modifier.weight(1f)) {
+            items(sidebar) { (filter, icon) ->
+                val selected = vm.filter.dialogs.isEmpty() && vm.filter.filter == filter && vm.filter.listId.isEmpty()
+                DeskButton(icon, if (filter == Filter.ALL) "全部视频" else filter.label, selected) {
+                    vm.load(Browse(filter))
+                }
+            }
+            item { HorizontalDivider(Modifier.padding(vertical = 10.dp), color = Panel) }
             item {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("收藏夹", Modifier.weight(1f).padding(start = 14.dp), color = Muted, fontSize = 12.sp)
@@ -183,15 +183,17 @@ private fun Navigation(vm: DesktopLibrary, window: Frame) {
         DeskButton(Icons.Outlined.Add, "导入目录或视频") {
             vm.pick(window, "选择 JSON、JSONL 或视频文件") { vm.file(it) }
         }
-        DeskButton(Icons.Outlined.SmartToy, "Tato 机器人") { vm.prompt = "bot" }
-        DeskButton(Icons.Outlined.CloudSync, "同步与备份") { vm.prompt = "sync" }
-        DeskButton(Icons.Outlined.Settings, "播放器和缓存") { vm.prompt = "mpv" }
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+            DeskIcon(Icons.Outlined.SmartToy, "Tato 机器人") { vm.prompt = "bot" }
+            DeskIcon(Icons.Outlined.CloudSync, "同步与备份") { vm.prompt = "sync" }
+            DeskIcon(Icons.Outlined.Settings, "播放器和缓存") { vm.prompt = "mpv" }
+        }
     }
 }
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun DesktopWall(vm: DesktopLibrary, window: Frame, focus: FocusRequester, editing: (Boolean) -> Unit) {
+internal fun DesktopWall(vm: DesktopLibrary, window: Frame?, focus: FocusRequester, editing: (Boolean) -> Unit) {
     val grid = rememberLazyStaggeredGridState()
     val query = vm.filter
     var search by remember { mutableStateOf("") }

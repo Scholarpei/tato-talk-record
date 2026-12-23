@@ -7,6 +7,8 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.Future
+import java.util.concurrent.ExecutionException
 import kotlin.concurrent.thread
 import okhttp3.Request
 
@@ -17,6 +19,12 @@ import okhttp3.Request
 class Bridge(private val cache: RangeCache) : Closeable {
     private val server = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
     private val clients = Executors.newFixedThreadPool(6)
+    private val segments = Executors.newFixedThreadPool(4)
+    @Volatile var parallelism: Int = 1
+        set(value) {
+            require(value == 1 || value == 2 || value == 4)
+            field = value
+        }
     private val open = ConcurrentHashMap<String, Lease>()
 
     inner class Lease internal constructor(
@@ -77,6 +85,7 @@ class Bridge(private val cache: RangeCache) : Closeable {
         val span = try { parseRange(range) } catch (_: IOException) { return header("416 Invalid Range") }
         if (lease.video.size > 0 && span.start >= lease.video.size) return header("416 Range Not Satisfiable")
         lease.sockets.add(socket)
+        val pending = ArrayDeque<Future<Chunk>>()
         try {
             lease.ticket.checkActive()
             var chunk = try {
@@ -88,6 +97,7 @@ class Bridge(private val cache: RangeCache) : Closeable {
                 return header("502 Source Unavailable")
             }
             val total = chunk.total
+            val validator = chunk.validator
             val end = minOf(span.end ?: total - 1, total - 1)
             if (span.start > end) return header("416 Range Not Satisfiable")
             val type = if (lease.video.fileName.endsWith(".webm", true)) "video/webm" else "video/mp4"
@@ -97,16 +107,41 @@ class Bridge(private val cache: RangeCache) : Closeable {
             else header("206 Partial Content", extra + "Content-Range: bytes " + span.start + "-$end/$total\r\n")
             if (fields[0] == "HEAD") return
             var cursor = span.start
+            var upcoming = chunk.start + chunk.bytes.size
             while (cursor <= end) {
                 lease.ticket.checkActive()
+                // Only pipeline an established ranged stream. A preview never expands its budget.
+                val lanes = if (lease.allowSequential) parallelism else 1
+                while (lanes > 1 && upcoming <= end && pending.size < lanes) {
+                    val offset = upcoming
+                    pending.addLast(segments.submit<Chunk> {
+                        cache.read(lease.video, lease.source, offset, lease.ticket)
+                    })
+                    upcoming += minOf(BLOCK.toLong(), total - offset)
+                }
                 val innerOffset = (cursor - chunk.start).toInt()
                 val length = minOf((chunk.bytes.size - innerOffset).toLong(), end - cursor + 1).toInt()
-                if (length <= 0 || chunk.total != total) throw SourceChanged()
+                if (length <= 0 || chunk.total != total || chunk.validator != validator) throw SourceChanged()
                 output.write(chunk.bytes, innerOffset, length)
                 cursor += length
-                if (cursor <= end) chunk = cache.read(lease.video, lease.source, cursor, lease.ticket)
+                if (cursor <= end) {
+                    if (pending.isEmpty()) {
+                        chunk = cache.read(lease.video, lease.source, cursor, lease.ticket)
+                        upcoming = chunk.start + chunk.bytes.size
+                    } else {
+                        try {
+                            chunk = pending.removeFirst().get()
+                        } catch (error: ExecutionException) {
+                            throw IOException("视频分块获取失败", error.cause)
+                        } catch (_: InterruptedException) {
+                            Thread.currentThread().interrupt()
+                            return
+                        }
+                    }
+                }
             }
         } finally {
+            pending.forEach { it.cancel(true) }
             lease.sockets.remove(socket)
         }
     }
@@ -136,5 +171,6 @@ class Bridge(private val cache: RangeCache) : Closeable {
         server.close()
         open.values.toList().forEach { it.close() }
         clients.shutdownNow()
+        segments.shutdownNow()
     }
 }

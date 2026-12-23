@@ -14,7 +14,7 @@ class DesktopStore(val folder: File) : AutoCloseable {
     val media = MediaAccess(library, cache) { account ->
         if (account == library.setting("bot")) read("bot")?.let { TatoBot(it) } else null
     }
-    val bridge = Bridge(cache)
+    val bridge = Bridge(cache).apply { parallelism = library.setting("lanes")?.toIntOrNull() ?: 1 }
     val thumbs = File(folder,"posters").also { it.mkdirs() }
 
     private fun file(name: String) = File(folder, name + ".dpapi")
@@ -56,7 +56,7 @@ class DesktopStore(val folder: File) : AutoCloseable {
     fun mpvPath(): File? {
         val install = System.getProperty("compose.application.resources.dir")
         return listOfNotNull(library.setting("libmpv"), System.getenv("TATO_LIBMPV"),
-            install?.let { File(it, "libmpv-2.dll").path }, "libmpv-2.dll")
+            install?.let { File(it, "libmpv-2.dll").path })
             .map { File(it) }.firstOrNull { it.isFile }
     }
 

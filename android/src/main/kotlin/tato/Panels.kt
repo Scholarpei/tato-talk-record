@@ -199,7 +199,7 @@ fun CardActions(vm: LibraryViewModel, card: Card, close: () -> Unit, choose: (()
     Panel(card.video.chatName, close) {
         Text(card.video.caption.ifBlank { card.video.fileName }, maxLines = 5, overflow = TextOverflow.Ellipsis)
         Description(dateLabel(card.video.sent) + " · " + durationText(card.video.duration) +
-            if (card.video.size > 0) " · " + (card.video.size / 1024 / 1024) + " MiB" else "")
+            if (card.video.size > 0) " · %.1f MiB".format(card.video.size / 1048576.0) else "")
         Option(Icons.Outlined.DoneAll, if (card.watched) "标为未看" else "标为已看") {
             perform(if (card.watched) Action.RESET else Action.WATCH)
         }
@@ -302,6 +302,7 @@ fun SettingsScreen(vm: LibraryViewModel, browse: (Browse) -> Unit, open: (String
 @Composable
 fun PlaybackSettings(vm: LibraryViewModel, close: () -> Unit) {
     var seconds by remember { mutableStateOf(vm.seconds.toString()) }
+    var lanes by remember { mutableIntStateOf(vm.app.bridge.parallelism) }
     Panel("浏览与播放", close) {
         Text("瀑布墙列数")
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -313,6 +314,15 @@ fun PlaybackSettings(vm: LibraryViewModel, close: () -> Unit) {
                 vm.previewNetwork = key; vm.save("network", key)
             }
         }
+        Text("当前视频分块并发")
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            for (n in listOf(1, 2, 4)) FilterChip(lanes == n, {
+                lanes = n
+                vm.app.bridge.parallelism = n
+                vm.save("lanes", n.toString())
+            }, label = { Text(n.toString() + " 路") })
+        }
+        Description("仅对支持分段读取的远程视频生效。弱网卡顿时优先保留当前片的请求。")
         OutlinedTextField(seconds, { seconds = it.filter(Char::isDigit).take(3) }, label = { Text("有效播放秒数 · 1 到 300") },
             modifier = Modifier.fillMaxWidth(), singleLine = true)
         Description("短于门槛的视频观看 80% 后记为已看。瀑布墙预览不计时。")
@@ -327,6 +337,18 @@ fun SyncSheet(vm: LibraryViewModel, close: () -> Unit) {
     var code by remember { mutableStateOf("") }
     var key by remember { mutableStateOf("") }
     var reveal by remember { mutableStateOf(false) }
+    var refresh by remember { mutableIntStateOf(0) }
+    val auth by backgroundValue<Pairing?>(null, vm.paired) { vm.app.pairing() }
+    val online by backgroundValue<Pair<ServerStatus, List<Device>>?>(null, auth, refresh) {
+        auth?.let { credentials ->
+            runCatching {
+                val service = SyncClient(vm.library, credentials)
+                service.status() to service.devices()
+            }.getOrNull()
+        }
+    }
+    var revoke by remember { mutableStateOf<Device?>(null) }
+    var restore by remember { mutableStateOf(false) }
     val info by backgroundValue("", vm.paired, vm.status) {
         "本地版本 " + vm.library.cursor() + " · 待同步 " + vm.library.backlog() +
             "\n" + vm.library.setting("syncError").orEmpty()
@@ -335,8 +357,44 @@ fun SyncSheet(vm: LibraryViewModel, close: () -> Unit) {
         Description(info)
         if (vm.paired) {
             Text(vm.status.ifBlank { "已配对" })
-            Button(onClick = { close(); vm.sync() }) { Text("立即同步") }
-            TextButton(onClick = { close(); vm.sync(backup = true) }) { Text("请求服务器备份") }
+            auth?.let { credentials ->
+                val client = remember(credentials) { SyncClient(vm.library, credentials) }
+                Description(credentials.base)
+                if (client.needsReconciliation()) {
+                    Text("服务器已从版本 " + credentials.restoredHead + " 恢复")
+                    Button(onClick = { restore = true }) { Text("核对恢复点") }
+                } else {
+                    Button(onClick = { close(); vm.sync() }) { Text("立即同步") }
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(online?.first?.backupLabel ?: "等待服务器状态", Modifier.weight(1f), color = Hint)
+                    Tool(Icons.Outlined.Refresh, "刷新状态") { refresh++ }
+                }
+                if (credentials.admin) TextButton(onClick = { close(); vm.sync(backup = true) }) { Text("请求服务器备份") }
+                for (device in online?.second.orEmpty()) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        val own = vm.library.device == device.id
+                        Text(device.name + (if (own) " · 本机" else ""), Modifier.weight(1f))
+                        if (!own && credentials.admin) TextButton(onClick = { revoke = device }) { Text("撤销授权") }
+                    }
+                }
+                revoke?.let { target ->
+                    AlertDialog(onDismissRequest = { revoke = null }, title = { Text("撤销「" + target.name + "」的同步权限？") },
+                        confirmButton = { TextButton(onClick = {
+                            revoke = null
+                            vm.launchTask("撤销授权") {
+                                withContext(Dispatchers.IO) { client.revoke(target.id) }
+                                refresh++
+                            }
+                        }) { Text("撤销") } },
+                        dismissButton = { TextButton(onClick = { revoke = null }) { Text("取消") } })
+                }
+                if (restore) AlertDialog(onDismissRequest = { restore = false },
+                    title = { Text("核对并重新同步？") },
+                    text = { Text("将校验两端共有的历史，保存本机副本，并补传恢复点之后保留在本机的操作。") },
+                    confirmButton = { TextButton(onClick = { close(); vm.sync(reconcile = true) }) { Text("开始核对") } },
+                    dismissButton = { TextButton(onClick = { restore = false }) { Text("取消") } })
+            }
             TextButton(onClick = { vm.app.disconnect(); vm.paired = false; close() }) { Text("断开此设备") }
         } else {
             OutlinedTextField(base, { base = it }, Modifier.fillMaxWidth(), label = { Text("服务器 HTTPS 地址") }, singleLine = true)
