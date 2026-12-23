@@ -41,8 +41,13 @@ fun DesktopPlayer(vm: DesktopLibrary) {
             val event = session.checkpoint(end) ?: return
             vm.library.record(event)
             seen = vm.library.watched(video.fileId)
-            val i = vm.cards.indexOfFirst { it.video.rowId == video.rowId }
-            if (i >= 0) vm.cards[i] = vm.cards[i].copy(watched = seen, position = event.position, completed = end)
+            if (card.watched != seen) vm.refreshDialogs()
+            for (i in vm.cards.indices) {
+                val existing = vm.cards[i]
+                if (existing.video.fileId == video.fileId) {
+                    vm.cards[i] = existing.copy(watched = seen, position = event.position, completed = end)
+                } else if (existing.groupId == card.groupId) vm.cards[i] = existing.copy(watched = seen)
+            }
             lastSaved = session.elapsed
         }
         try {

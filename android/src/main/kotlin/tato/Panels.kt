@@ -121,7 +121,8 @@ fun ImportSheet(vm: LibraryViewModel, preview: ImportPreview, done: () -> Unit) 
             }
         }
         Button(enabled = selection.isNotEmpty(), onClick = {
-            val since = if (days == 0) 0 else System.currentTimeMillis() - days * 86400000L
+            val since = if (days == 0) 0L else java.time.LocalDate.now().minusDays(days.toLong() - 1)
+                .atStartOfDay(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli()
             vm.importDialogs(preview, selection, since)
             done()
         }, modifier = Modifier.fillMaxWidth()) { Text("建立索引 · " + selection.size + " 个对话") }
@@ -130,6 +131,7 @@ fun ImportSheet(vm: LibraryViewModel, preview: ImportPreview, done: () -> Unit) 
 
 @Composable
 fun DialogsScreen(vm: LibraryViewModel, open: (Browse) -> Unit, add: () -> Unit) {
+    LaunchedEffect(Unit) { vm.refreshDialogs() }
     var search by remember { mutableStateOf("") }
     var editing by remember { mutableStateOf<Folder?>(null) }
     Column(Modifier.fillMaxSize().padding(horizontal = 18.dp)) {

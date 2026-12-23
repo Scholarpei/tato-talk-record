@@ -109,12 +109,12 @@ private fun Settings(vm: DesktopLibrary, frame: Frame) {
 
 @Composable
 private fun Sources(vm: DesktopLibrary) {
-    val dialogs = remember { vm.incoming.distinctBy { it.video.dialogId } }
-    var selection by remember { mutableStateOf(dialogs.map { it.video.dialogId }.toSet()) }
+    val dialogs = remember { vm.incoming }
+    var selection by remember { mutableStateOf(dialogs.map { it.id }.toSet()) }
     LazyColumn(Modifier.heightIn(max = 280.dp)) {
         items(dialogs) { item ->
-            val key = item.video.dialogId
-            DeskButton(Icons.Outlined.Forum, item.video.chatName, key in selection) {
+            val key = item.id
+            DeskButton(Icons.Outlined.Forum, item.title + " · " + item.total, key in selection) {
                 selection = if (key in selection) selection - key else selection + key
             }
         }
@@ -134,7 +134,10 @@ private fun Bot(vm: DesktopLibrary) {
             val batch = withContext(Dispatchers.IO) { vm.store.pollBot(token.trim()) }
             token = ""
             linked = true
-            vm.incoming = batch.items
+            vm.botItems = batch.items
+            vm.incoming = batch.items.groupBy { it.video.dialogId }.map { (id, items) ->
+                Dialog(id, items.first().video.chatName, items.size, 0)
+            }
             vm.pendingSource = null
             if (batch.items.isNotEmpty()) vm.prompt = "import"
             "收到 " + batch.items.size + " 个视频"

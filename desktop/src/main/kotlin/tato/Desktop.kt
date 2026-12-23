@@ -234,6 +234,7 @@ internal fun DesktopWall(vm: DesktopLibrary, window: Frame?, focus: FocusRequest
                 Text(title, fontSize = 25.sp, fontWeight = FontWeight.Bold, maxLines = 1,
                     overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
                 Text(vm.status, color = Muted, fontSize = 12.sp, maxLines = 1)
+                vm.indexJob?.let { job -> TextButton(onClick = { job.cancel() }) { Text("暂停") } }
             }
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
                 listOf(Filter.ALL, Filter.FRESH, Filter.SEEN).forEach { filter ->

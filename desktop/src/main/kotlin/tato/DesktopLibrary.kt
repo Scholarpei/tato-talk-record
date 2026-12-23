@@ -26,10 +26,15 @@ class DesktopLibrary(val store: DesktopStore, val scope: CoroutineScope) {
     var elapsed by mutableLongStateOf(0)
     var duration by mutableLongStateOf(0)
     var playbackError by mutableStateOf("")
-    var incoming by mutableStateOf<List<Item>>(emptyList())
+    var incoming by mutableStateOf<List<Dialog>>(emptyList())
+    var botItems by mutableStateOf<List<Item>>(emptyList())
     var pendingSource by mutableStateOf<File?>(null)
+    private var pendingSummary: SourceSummary? = null
+    private var importAccount = "import:personal"
+    var indexJob by mutableStateOf<Job?>(null)
     private val syncing = AtomicBoolean()
     private var loading: Job? = null
+    private var counts: Job? = null
     private var next: PageKey? = null
     private var skipAt = 0L
 
@@ -56,12 +61,19 @@ class DesktopLibrary(val store: DesktopStore, val scope: CoroutineScope) {
             val existing = cards.mapTo(hashSetOf()) { it.video.rowId }
             cards.addAll(page.items.filter { it.video.rowId !in existing })
             next = page.next
-            if (anchor == null) scope.launch {
-                val extra = withContext(Dispatchers.IO) { Triple(library.dialogs(), library.folders(), library.lists()) }
-                dialogs = extra.first
-                groups = extra.second
-                lists = extra.third
+            if (anchor == null) {
+                refreshDialogs()
+                val extra = withContext(Dispatchers.IO) { library.folders() to library.lists() }
+                groups = extra.first
+                lists = extra.second
             }
+        }
+    }
+
+    fun refreshDialogs() {
+        counts?.cancel()
+        counts = scope.launch {
+            dialogs = withContext(Dispatchers.IO) { library.dialogs() }
         }
     }
 
@@ -74,6 +86,7 @@ class DesktopLibrary(val store: DesktopStore, val scope: CoroutineScope) {
     }
 
     fun file(file: File, account: String = "personal") {
+        if (indexJob != null) { status = "请先暂停当前的目录更新"; return }
         if (file.extension.lowercase() in setOf("mp4", "webm", "avi", "mov", "mkv", "m4v")) {
             val video = Video("share", "device", "本机分享", library.deviceMessage(file.absolutePath), file.lastModified(),
                 size = file.length(), fileName = file.name)
@@ -82,38 +95,49 @@ class DesktopLibrary(val store: DesktopStore, val scope: CoroutineScope) {
             return
         }
         pendingSource = file
+        importAccount = "import:" + account.trim().ifBlank { "personal" }
         work("正在读取目录") {
-            val descriptors = withContext(Dispatchers.IO) {
-                val items = linkedMapOf<String, Item>()
-                CatalogImport.read(file.inputStream(), "import:" + account.ifBlank { "personal" }) { page ->
-                    page.forEach { items.putIfAbsent(it.video.dialogId, it) }
-                }
-                items.values.toList()
+            val summary = withContext(Dispatchers.IO) {
+                val job = currentCoroutineContext()
+                CatalogImport.inspect(file.inputStream(), importAccount) { !job.isActive }
             }
-            incoming = descriptors
-            prompt = if (descriptors.isNotEmpty()) "import" else ""
-            if (descriptors.isEmpty()) "没有识别到视频" else "选择要加入的对话"
+            pendingSummary = summary
+            incoming = summary.dialogs
+            prompt = if (incoming.isNotEmpty()) "import" else ""
+            if (incoming.isEmpty()) "没有识别到视频" else "选择要加入的对话"
         }
     }
 
     fun import(dialogIds: Set<String>) {
         val file = pendingSource
-        val items = incoming
+        val summary = pendingSummary
+        val account = importAccount
+        val items = botItems
         prompt = ""
-        work("正在建立索引") {
-            val count = withContext(Dispatchers.IO) {
-                var updated = 0
-                val ingest = { batch: List<Item> ->
-                    updated += library.ingest(batch.filter { it.video.dialogId in dialogIds })
+        if (indexJob != null) return
+        indexJob = scope.launch {
+            try {
+                val count = withContext(Dispatchers.IO) {
+                    val job = currentCoroutineContext()
+                    if (file == null) library.ingest(items.filter { it.video.dialogId in dialogIds })
+                    else CatalogImport.index(library, file.inputStream(), account, requireNotNull(summary),
+                        dialogIds, 0, cancelled = { !job.isActive }) {
+                        status = "索引 " + it.scanned + " / " + it.total
+                    }
                 }
-                if (file == null) ingest(items)
-                else CatalogImport.read(file.inputStream(), items.first().video.account, onPage = ingest)
-                updated
+                status = "本次更新 " + count + " 条"
+            } catch (_: CancellationException) {
+                status = "索引已暂停，重新选择相同目录可继续"
+            } catch (_: Exception) {
+                status = "导入中断，可重新选择目录"
+            } finally {
+                incoming = emptyList()
+                botItems = emptyList()
+                pendingSource = null
+                pendingSummary = null
+                indexJob = null
+                if (playerIndex < 0) load(Browse())
             }
-            incoming = emptyList()
-            pendingSource = null
-            load(Browse())
-            "本次更新 " + count + " 条"
         }
     }
 
@@ -163,6 +187,7 @@ class DesktopLibrary(val store: DesktopStore, val scope: CoroutineScope) {
                 else -> old
             }
         }
+        if (action == Action.WATCH || action == Action.RESET || action == Action.DISLIKE) refreshDialogs()
         if (index >= 0 && playerIndex == index && action == Action.DISLIKE) advance(1)
     }
 

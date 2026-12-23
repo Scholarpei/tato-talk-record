@@ -151,6 +151,15 @@ fun Wall(vm: LibraryViewModel, saved: Boolean, covered: Boolean, open: (String) 
             }
         }
         HorizontalDivider(color = Layer)
+        vm.indexing?.let { status ->
+            Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("索引 " + status.scanned + " / " + status.total + " · 更新 " + status.updated,
+                    Modifier.weight(1f), color = Hint, fontSize = 12.sp)
+                TextButton(onClick = { vm.cancelTask() }) { Text("暂停") }
+            }
+            LinearProgressIndicator(progress = { status.scanned.toFloat() / status.total.coerceAtLeast(1) },
+                modifier = Modifier.fillMaxWidth())
+        }
         if (saved && query.filter == Filter.FAVORITE) FavoriteTabs(vm)
         Row(Modifier.fillMaxWidth().heightIn(min = 45.dp).padding(start = 14.dp, end = 4.dp),
             verticalAlignment = Alignment.CenterVertically) {

@@ -18,6 +18,7 @@ data class ImportPreview(
     val dialogs: List<Dialog>,
     val uri: Uri? = null,
     val scope: String = "",
+    val summary: SourceSummary? = null,
     val items: List<Item> = emptyList()
 )
 
@@ -36,6 +37,7 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     var manageLists by mutableStateOf(false)
     var preview by mutableStateOf<ImportPreview?>(null)
     var incoming by mutableStateOf<Incoming?>(null)
+    var indexing by mutableStateOf<IndexStatus?>(null)
     var busy by mutableStateOf("")
     var loading by mutableStateOf(true)
     var loaded by mutableStateOf(false)
@@ -51,6 +53,7 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     var anchor by mutableStateOf<PageKey?>(null)
     var wallReady by mutableStateOf(false)
     private var refreshDetails: Job? = null
+    private var dialogCounts: Job? = null
     val notices = Channel<Notice>(Channel.UNLIMITED)
     val messages = notices.receiveAsFlow()
     private var boundary: PageKey? = null
@@ -75,6 +78,13 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
 
     fun notice(text: String, undo: (() -> Unit)? = null) {
         notices.trySend(Notice(text, undo))
+    }
+
+    fun refreshDialogs() {
+        dialogCounts?.cancel()
+        dialogCounts = viewModelScope.launch {
+            dialogs = withContext(Dispatchers.IO) { library.dialogs() }
+        }
     }
 
     fun save(key: String, value: String) {
@@ -124,11 +134,11 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
                 if (resetPosition || restore) refreshId++
                 loading = false
                 wallReady = true
+                refreshDialogs()
                 refreshDetails = viewModelScope.launch {
-                    val extra = withContext(Dispatchers.IO) { Triple(library.dialogs(), library.folders(), library.lists()) }
-                    dialogs = extra.first
-                    groups = extra.second
-                    collections = extra.third
+                    val extra = withContext(Dispatchers.IO) { library.folders() to library.lists() }
+                    groups = extra.first
+                    collections = extra.second
                 }
             } finally {
                 if (isActive && task == coroutineContext[Job]) loading = false
@@ -170,27 +180,14 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
 
     fun inspect(uri: Uri, scope: String) {
         launchTask("正在读取目录") {
-            val stats = withContext(Dispatchers.IO) {
-                val counts = mutableMapOf<String, Dialog>()
-                read(uri, scope) { page ->
-                    page.forEach { item ->
-                        val v = item.video
-                        val prior = counts[v.dialogId]
-                        counts[v.dialogId] = Dialog(v.dialogId, v.chatName, (prior?.total ?: 0) + 1, 0)
-                    }
-                }
-                counts.values.toList()
+            val account = "import:" + scope.trim().ifBlank { "personal" }
+            val summary = withContext(Dispatchers.IO) {
+                val job = currentCoroutineContext()
+                val input = app.contentResolver.openInputStream(uri) ?: throw IOException()
+                CatalogImport.inspect(input, account) { !job.isActive }
             }
-            if (stats.isEmpty()) notice("文件中没有识别到视频记录")
-            else preview = ImportPreview(stats, uri, scope)
-        }
-    }
-
-    private fun read(uri: Uri, scope: String, callback: (List<Item>) -> Unit) {
-        val input = app.contentResolver.openInputStream(uri) ?: throw IOException()
-        CatalogImport.read(input, "import:" + scope.trim().ifBlank { "personal" }) { batch ->
-            if (Thread.currentThread().isInterrupted) throw CancellationException()
-            callback(batch)
+            if (summary.dialogs.isEmpty()) notice("文件中没有识别到视频记录")
+            else preview = ImportPreview(summary.dialogs, uri, account, summary)
         }
     }
 
@@ -206,21 +203,38 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
 
     fun importDialogs(source: ImportPreview, selected: Set<String>, since: Long) {
         preview = null
-        launchTask("正在建立索引") {
-            val added = withContext(Dispatchers.IO) {
-                val context = currentCoroutineContext()
-                var count = 0
-                val commit = { batch: List<Item> ->
-                    context.ensureActive()
-                    val chosen = batch.filter { it.video.dialogId in selected && it.video.sent >= since }
-                    count += library.ingest(chosen)
+        if (indexing != null) return
+        indexing = IndexStatus(0, source.summary?.report?.videos ?: source.items.size, 0)
+        importing = viewModelScope.launch {
+            try {
+                val added = withContext(Dispatchers.IO) {
+                    val context = currentCoroutineContext()
+                    if (source.uri == null || source.summary == null) {
+                        library.ingest(source.items.filter { it.video.dialogId in selected && it.video.sent >= since })
+                    } else {
+                        val input = app.contentResolver.openInputStream(source.uri) ?: throw IOException()
+                        var firstPage = true
+                        CatalogImport.index(library, input, source.scope, source.summary, selected, since,
+                            cancelled = { !context.isActive }) { status ->
+                            indexing = status
+                            if (firstPage && status.updated > 0) {
+                                firstPage = false
+                                viewModelScope.launch { if (playback == null) reload() }
+                            }
+                        }
+                    }
                 }
-                if (source.uri != null) read(source.uri, source.scope, commit) else commit(source.items)
+                notice("本次更新 " + added + " 个视频")
+            } catch (cancelled: CancellationException) {
+                notice("索引已暂停，重新选择同一目录和范围可继续")
+                throw cancelled
+            } catch (_: Exception) {
+                notice("导入中断，已完成的部分已保存，可重新选择目录")
+            } finally {
+                indexing = null
                 app.enqueueSync()
-                count
+                if (playback == null) reload()
             }
-            notice("本次更新 " + added + " 个视频")
-            reload(Browse(), true)
         }
     }
 
@@ -322,6 +336,7 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
                 else -> c
             }
             for (i in cards.indices) if (cards[i].groupId in ids) cards[i] = transform(cards[i])
+            if (action == Action.WATCH || action == Action.RESET || action == Action.DISLIKE) refreshDialogs()
             onDone()
             if (action == Action.DISLIKE) notice("已标记看过并跳过") {
                 viewModelScope.launch {
@@ -339,11 +354,13 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
                 app.enqueueSync()
                 library.watched(event.file)
             }
+            val selected = cards.find { it.video.fileId == event.file } ?: return@launch
+            if (selected.watched != watched) refreshDialogs()
             for (i in cards.indices) {
                 val card = cards[i]
                 if (card.video.fileId == event.file) {
                     cards[i] = card.copy(watched = watched, position = event.position, completed = event.completed)
-                }
+                } else if (card.groupId == selected.groupId) cards[i] = card.copy(watched = watched)
             }
         }
     }
@@ -386,6 +403,10 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun launchTask(title: String, work: suspend () -> Unit) {
+        if (indexing != null) {
+            notice("目录正在更新，可在视频库暂停后再试")
+            return
+        }
         if (busy.isNotEmpty()) return
         busy = title
         importing = viewModelScope.launch {

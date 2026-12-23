@@ -57,6 +57,29 @@ class SourceTest {
         }
     }
 
+    @Test fun interruptedImportResumesAtCommittedPagesAndNewExportReplacesCheckpoint() {
+        val payload = (1..320).joinToString("\n") { n ->
+            """{"id":$n,"peer":"group_a","media":"[视频] $n.mp4","date":1730000000}"""
+        }
+        val stats = CatalogImport.inspect(payload.byteInputStream(), "test")
+        val selection = setOf(stats.dialogs.single().id)
+        Library(":memory:").use { db ->
+            var stop = false
+            assertFailsWith<java.util.concurrent.CancellationException> {
+                CatalogImport.index(db, payload.byteInputStream(), "test", stats, selection, 0,
+                    cancelled = { stop }) { status -> stop = status.scanned >= 128 }
+            }
+            assertEquals(128, db.dialogs().single().total)
+            assertEquals(192, CatalogImport.index(db, payload.byteInputStream(), "test", stats, selection, 0))
+            assertEquals(320, db.dialogs().single().total)
+            assertEquals(0, CatalogImport.index(db, payload.byteInputStream(), "test", stats, selection, 0))
+            val replacement = payload.replace("\"id\":1,", "\"id\":321,")
+            val updated = CatalogImport.inspect(replacement.byteInputStream(), "test")
+            assertNotEquals(stats.digest, updated.digest)
+            assertEquals(1, CatalogImport.index(db, replacement.byteInputStream(), "test", updated, selection, 0))
+        }
+    }
+
     @Test fun officialBotShapesAndScopedMedia() {
         MockWebServer().use { server ->
             server.start()

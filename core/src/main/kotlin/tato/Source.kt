@@ -51,12 +51,67 @@ private fun caption(parts: JsonArray): String = buildString {
 
 data class ImportReport(val messages: Int, val videos: Int, val skipped: Int)
 
+data class SourceSummary(
+    val dialogs: List<Dialog>,
+    val report: ImportReport,
+    val digest: String
+)
+
+data class IndexStatus(val scanned: Int, val total: Int, val updated: Int)
+
 object CatalogImport {
+    /** Fingerprint the actual stream before using a saved page boundary. A replaced
+     * export at the same URI must be scanned from the beginning. */
+    fun inspect(input: InputStream, account: String, cancelled: () -> Boolean = { false }): SourceSummary {
+        val sha = java.security.MessageDigest.getInstance("SHA-256")
+        val counts = linkedMapOf<String, Dialog>()
+        val report = read(java.security.DigestInputStream(input, sha), account, cancelled = cancelled) { page ->
+            for ((video) in page) {
+                val previous = counts[video.dialogId]
+                counts[video.dialogId] = Dialog(video.dialogId, video.chatName, (previous?.total ?: 0) + 1, 0)
+            }
+        }
+        return SourceSummary(counts.values.toList(), report, sha.digest().hex())
+    }
+
+    fun index(
+        library: Library,
+        input: InputStream,
+        account: String,
+        summary: SourceSummary,
+        dialogs: Set<String>,
+        since: Long,
+        cancelled: () -> Boolean = { false },
+        progress: (IndexStatus) -> Unit = {}
+    ): Int {
+        val scope = digest("import-v1", account, summary.digest, dialogs.sorted().joinToString(), since.toString())
+        val saved = library.boundary(scope)
+        val resume = if (saved?.second == false) saved.first.toIntOrNull() ?: 0 else 0
+        var scanned = 0
+        var updated = 0
+        val sha = java.security.MessageDigest.getInstance("SHA-256")
+        read(java.security.DigestInputStream(input, sha), account, cancelled = cancelled) { page ->
+            scanned += page.size
+            if (scanned > resume) {
+                val items = page.filter { it.video.dialogId in dialogs && it.video.sent >= since }
+                updated += library.ingest(items, scope, HistoryPage(items, scanned.toString(), false))
+            }
+            progress(IndexStatus(scanned, summary.report.videos, updated))
+        }
+        if (sha.digest().hex() != summary.digest) {
+            library.ingest(emptyList(), scope, HistoryPage(emptyList(), null, false))
+            throw IllegalArgumentException("导入期间目录发生变化，请重新选择文件")
+        }
+        library.ingest(emptyList(), scope, HistoryPage(emptyList(), null, true))
+        return updated
+    }
+
     /** Stream large exports one message at a time. The callback commits bounded batches. */
     fun read(
         input: InputStream,
         account: String,
         fallbackTitle: String = "导入记录",
+        cancelled: () -> Boolean = { false },
         onPage: (List<Item>) -> Unit
     ): ImportReport {
         require(account.isNotBlank())
@@ -92,6 +147,7 @@ object CatalogImport {
             // Multiple top-level objects (JSONL) and arrays are both supported.
             reader.strictness = Strictness.LENIENT
             fun visit(depth: Int, parent: JsonObject) {
+                if (cancelled()) throw java.util.concurrent.CancellationException()
                 require(depth <= 8) { "目录嵌套过深" }
                 when (reader.peek()) {
                     JsonToken.BEGIN_ARRAY -> {
