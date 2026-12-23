@@ -5,7 +5,9 @@ import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.*
-import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.staggeredgrid.*
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -188,15 +190,22 @@ fun Wall(vm: LibraryViewModel, saved: Boolean, covered: Boolean, open: (String) 
             LazyVerticalStaggeredGrid(
                 columns = StaggeredGridCells.Fixed(vm.columns), state = grid,
                 modifier = Modifier.fillMaxSize().pointerInput(vm.columns) {
-                    var scale = 1f
-                    detectTransformGestures { _, _, zoom, _ ->
-                        scale *= zoom
-                        if (scale > 1.20f || scale < 0.83f) {
-                            val anchor = grid.firstVisibleItemIndex
-                            vm.changeColumns(vm.columns + if (scale > 1f) -1 else 1)
-                            scope.launch { grid.scrollToItem(anchor) }
-                            scale = 1f
-                        }
+                    awaitEachGesture {
+                        awaitFirstDown(requireUnconsumed = false)
+                        var scale = 1f
+                        do {
+                            val event = awaitPointerEvent()
+                            if (event.changes.count { it.pressed } >= 2) {
+                                scale *= event.calculateZoom()
+                                event.changes.forEach { it.consume() }
+                                if (scale > 1.20f || scale < 0.83f) {
+                                    val anchor = grid.firstVisibleItemIndex
+                                    vm.changeColumns(vm.columns + if (scale > 1f) -1 else 1)
+                                    scope.launch { grid.scrollToItem(anchor) }
+                                    break
+                                }
+                            }
+                        } while (event.changes.any { it.pressed })
                     }
                 }, contentPadding = PaddingValues(horizontal = 5.dp, vertical = 3.dp),
                 horizontalArrangement = Arrangement.spacedBy(3.dp), verticalItemSpacing = 3.dp

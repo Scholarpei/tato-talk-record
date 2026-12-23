@@ -3,6 +3,9 @@ package tato
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.media.MediaMetadataRetriever
+import android.graphics.Bitmap
+import java.io.File
 import android.provider.OpenableColumns
 
 data class Incoming(val title: String, val items: List<Item> = emptyList(), val json: Uri? = null)
@@ -47,7 +50,38 @@ fun localVideo(context: Context, uri: Uri): Item? {
             }
         }
     }
-    val v = Video("share", "device", "本机分享", digest(uri.toString()), System.currentTimeMillis(),
-        fileName = label, size = size)
-    return Item(v, uri.toString())
+    val id = digest(uri.toString())
+    val poster = File(context.cacheDir, "preview/poster-$id.jpg")
+    var width = 0
+    var height = 0
+    var duration = 0L
+    if (uri.authority in setOf("com.android.providers.media.documents", "media",
+            "com.android.externalstorage.documents")) {
+        runCatching {
+            val reader = MediaMetadataRetriever()
+            try {
+                reader.setDataSource(context, uri)
+                width = reader.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
+                height = reader.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
+                val rotation = reader.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull()
+                if (rotation == 90 || rotation == 270) {
+                    val previousHeight = height
+                    height = width
+                    width = previousHeight
+                }
+                duration = reader.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0
+                val frame = reader.getScaledFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 480, 480)
+                if (frame != null) {
+                    poster.parentFile?.mkdirs()
+                    poster.outputStream().use { frame.compress(Bitmap.CompressFormat.JPEG, 86, it) }
+                    frame.recycle()
+                }
+            } finally {
+                reader.release()
+            }
+        }
+    }
+    val v = Video("share", "device", "本机分享", id, System.currentTimeMillis(),
+        fileName = label, size = size, width = width, height = height, duration = duration)
+    return Item(v, uri.toString(), if (poster.isFile) poster.path else "")
 }

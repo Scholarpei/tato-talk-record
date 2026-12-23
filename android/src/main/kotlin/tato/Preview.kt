@@ -6,12 +6,13 @@ import android.graphics.Canvas
 import android.graphics.Rect
 import android.media.MediaMetadataRetriever
 import android.net.Uri
-import androidx.compose.foundation.Image
+import androidx.compose.foundation.Canvas as FrameCanvas
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
@@ -75,10 +76,11 @@ fun LoopPreview(vm: LibraryViewModel, video: Video, animate: Boolean) {
     }
     val sheet = strip ?: return
     val tileHeight = sheet.height / FRAMES
-    val image = remember(sheet, frame) {
-        Bitmap.createBitmap(sheet, 0, frame * tileHeight, sheet.width, tileHeight).asImageBitmap()
+    val image = remember(sheet) { sheet.asImageBitmap() }
+    FrameCanvas(Modifier.fillMaxSize()) {
+        drawImage(image, srcOffset = IntOffset(0, frame * tileHeight), srcSize = IntSize(sheet.width, tileHeight),
+            dstSize = IntSize(size.width.toInt(), size.height.toInt()))
     }
-    Image(image, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
 }
 
 private suspend fun makeStrip(app: RecordApp, video: Video, file: File, ticket: ReadTicket): Bitmap? {

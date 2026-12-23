@@ -3,6 +3,7 @@ package tato
 import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -38,7 +39,10 @@ class MainActivity : ComponentActivity() {
     private val model by viewModels<LibraryViewModel>()
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge()
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+        )
         if (savedInstanceState == null && intent.action != Intent.ACTION_MAIN) model.share(intent)
         setContent { MaterialTheme(colorScheme = Night) { RecordRoot(model) } }
     }
@@ -135,7 +139,9 @@ fun RecordRoot(vm: LibraryViewModel) {
         }
 
         if (play != null) PlayerScreen(vm, play)
-        SnackbarHost(snack, Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(bottom = 84.dp))
+        val noticePosition = if (play != null) Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = 54.dp)
+            else Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(bottom = 84.dp)
+        SnackbarHost(snack, noticePosition)
     }
     when (sheet) {
         "source" -> SourceSheet(vm) { sheet = "" }
