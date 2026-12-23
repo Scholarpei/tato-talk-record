@@ -187,6 +187,17 @@ class Library(private val path: String) : AutoCloseable {
     ) { Dialog(getText(0), getText(1), getInt(2), getInt(3)) }
 
     @Synchronized
+    fun activeTato(chat: String): List<Video> = db.rows(
+        """SELECT video FROM clips WHERE active=1 AND unavailable=0
+           AND json_extract(video,'$.account')='tato' AND json_extract(video,'$.chat')=?""",
+        chat
+    ) { format.decodeFromString(getText(0)) }
+
+    @Synchronized
+    fun retire(videos: Collection<Video>): Int =
+        ingest(videos.map { Item(it.copy(unavailable = true)) })
+
+    @Synchronized
     fun page(query: Browse = Browse(), key: PageKey? = null, count: Int = 80) =
         db.selectCards(query, key, count.coerceIn(1, 500))
 

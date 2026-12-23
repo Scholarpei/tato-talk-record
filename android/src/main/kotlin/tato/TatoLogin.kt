@@ -72,6 +72,20 @@ internal class NativeTatoSource {
         offsetId: Long,
         limit: Int
     ): String
+    private external fun fetchAvatar(
+        configDir: String,
+        endpoint: String,
+        peerType: String,
+        peerId: Long,
+        outputPath: String
+    ): String
+    private external fun fetchThumbnail(
+        configDir: String,
+        endpoint: String,
+        mediaId: String,
+        outputPath: String
+    ): String
+    private external fun probeMedia(configDir: String, endpoint: String, mediaId: String): String
 
     fun establish(configDir: File) = call {
         establishSession(configDir.path, ENDPOINT)
@@ -101,6 +115,18 @@ internal class NativeTatoSource {
     fun history(configDir: File, dialog: TatoDialog, offsetId: Long, limit: Int): String {
         loaded
         return history(configDir.path, ENDPOINT, dialog.peerType, dialog.peerId, offsetId, limit)
+    }
+
+    fun avatar(configDir: File, peerType: String, peerId: Long, output: File) = call {
+        fetchAvatar(configDir.path, ENDPOINT, peerType, peerId, output.path)
+    }
+
+    fun thumbnail(configDir: File, mediaId: String, output: File) = call {
+        fetchThumbnail(configDir.path, ENDPOINT, mediaId, output.path)
+    }
+
+    fun probe(configDir: File, mediaId: String) = call {
+        probeMedia(configDir.path, ENDPOINT, mediaId)
     }
 
     private fun call(block: () -> String): NativeSourceResult {

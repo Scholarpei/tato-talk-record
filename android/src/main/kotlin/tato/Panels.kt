@@ -140,6 +140,7 @@ fun ImportSheet(vm: LibraryViewModel, preview: ImportPreview, done: () -> Unit) 
 @Composable
 fun DialogsScreen(vm: LibraryViewModel, open: (Browse) -> Unit, add: () -> Unit) {
     LaunchedEffect(Unit) { vm.refreshDialogs() }
+    val context = LocalContext.current
     var search by remember { mutableStateOf("") }
     var editing by remember { mutableStateOf<Folder?>(null) }
     Column(Modifier.fillMaxSize().padding(horizontal = 18.dp)) {
@@ -165,8 +166,21 @@ fun DialogsScreen(vm: LibraryViewModel, open: (Browse) -> Unit, add: () -> Unit)
                 }
             }
             items(vm.dialogs.filter { it.title.contains(search, true) }, key = { it.id }) { dialog ->
-                Option(Icons.Outlined.Forum, dialog.title, "未看 " + dialog.fresh + "  ·  已索引 " + dialog.total) {
-                    open(Browse(dialogs = setOf(dialog.id), originalMessages = true))
+                Row(
+                    Modifier.fillMaxWidth().clickable {
+                        open(Browse(dialogs = setOf(dialog.id), originalMessages = true))
+                    }.heightIn(min = 62.dp).padding(vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    TatoAvatar(context, dialog.id, dialog.title)
+                    Column(Modifier.weight(1f).padding(start = 15.dp)) {
+                        Text(dialog.title, color = Ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(
+                            "未看 " + dialog.fresh + "  ·  已索引 " + dialog.total,
+                            color = Hint,
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
                 }
             }
         }

@@ -16,7 +16,7 @@ use jni::objects::{JObject, JString};
 use jni::sys::jstring;
 use jni::JNIEnv;
 use once_cell::sync::Lazy;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tatotalk_cli::schema;
 use tatotalk_cli::tl::{TLReader, TLWriter};
 use tatotalk_cli::transport::PotatoConnection;
@@ -85,6 +85,21 @@ impl Default for ClientProfile {
 struct CachedDialog {
     title: String,
     access_hash: u64,
+    avatar: Option<PhotoPart>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct PhotoPart {
+    volume_id: i64,
+    local_id: i32,
+    secret: i64,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct StoredMedia {
+    access_hash: u64,
+    version: i32,
+    thumbnail: Option<PhotoPart>,
 }
 
 #[derive(Serialize)]
@@ -94,6 +109,7 @@ struct DialogView {
     title: String,
     top_message: u32,
     unread: u32,
+    avatar_key: String,
 }
 
 #[derive(Serialize)]
@@ -129,6 +145,8 @@ struct HistoryResponse {
     ok: bool,
     status: &'static str,
     next_offset: u32,
+    oldest_id: u32,
+    newest_id: u32,
     scanned: u32,
     videos: Vec<HistoryVideo>,
 }
@@ -301,6 +319,7 @@ fn list_dialogs_inner(config_dir: &Path, endpoint: &str) -> Result<Vec<DialogVie
     let client = current_client();
     let response = invoke_tato(&mut connection, request, &client)?;
     let (items, entities) = types::parse_dialogs_full(&response)?;
+    let scanned = scan_dialog_entities(&response);
     let mut cache = DIALOGS.lock().unwrap_or_else(|e| e.into_inner());
     cache.clear();
     let mut views = Vec::with_capacity(items.len());
@@ -308,17 +327,29 @@ fn list_dialogs_inner(config_dir: &Path, endpoint: &str) -> Result<Vec<DialogVie
         let entity = entities
             .iter()
             .find(|entry| entry.ptype == item.ptype && entry.id == item.peer_id);
-        let title = entity
-            .map(|entry| entry.name.trim())
+        let scanned = scanned
+            .iter()
+            .rev()
+            .find(|entry| entry.peer_type == item.ptype && entry.peer_id == item.peer_id);
+        let title = scanned
+            .map(|entry| entry.title.trim())
+            .or_else(|| entity.map(|entry| entry.name.trim()))
             .filter(|name| !name.is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| format!("{} {}", item.ptype, item.peer_id));
-        let access_hash = entity.map(|entry| entry.access_hash).unwrap_or(0);
+        let access_hash = scanned
+            .map(|entry| entry.access_hash)
+            .filter(|hash| *hash != 0)
+            .or_else(|| entity.map(|entry| entry.access_hash))
+            .unwrap_or(0);
+        let avatar = scanned.and_then(|entry| entry.avatar.clone());
+        let avatar_key = avatar.as_ref().map(photo_key).unwrap_or_default();
         cache.insert(
             format!("{}:{}", item.ptype, item.peer_id),
             CachedDialog {
                 title: title.clone(),
                 access_hash,
+                avatar,
             },
         );
         views.push(DialogView {
@@ -327,6 +358,7 @@ fn list_dialogs_inner(config_dir: &Path, endpoint: &str) -> Result<Vec<DialogVie
             title,
             top_message: item.top_message,
             unread: item.unread,
+            avatar_key,
         });
     }
     Ok(views)
@@ -380,10 +412,17 @@ fn fetch_history_inner(
     let client = current_client();
     let response = invoke_tato(&mut connection, request.build(), &client)?;
     let messages = types::parse_messages_container(&response)?;
+    let mut media_registry = load_media_registry(config_dir);
     let mut videos = Vec::new();
     let mut next_offset = u32::MAX;
+    let mut oldest_id = 0u32;
+    let mut newest_id = 0u32;
     for message in &messages {
         next_offset = next_offset.min(message.real_id);
+        if oldest_id == 0 || message.real_id < oldest_id {
+            oldest_id = message.real_id;
+        }
+        newest_id = newest_id.max(message.real_id);
         if message.media_ctor != types::C_MEDIA_DOCUMENT {
             continue;
         }
@@ -393,7 +432,7 @@ fn fetch_history_inner(
         let Some((mime, size, file_name)) = types::document_meta(&media) else {
             continue;
         };
-        let Some((document_id, document_date)) = document_identity(&media) else {
+        let Some((document_id, access_hash, document_date)) = document_identity(&media) else {
             continue;
         };
         let video = video_attribute(&media);
@@ -404,6 +443,16 @@ fn fetch_history_inner(
         let (duration, width, height) = video.map_or((0, 0, 0), |(duration, width, height)| {
             (i64::from(duration) * 1000, width, height)
         });
+        let media_id = format!("tato-doc-{document_id}");
+        let thumbnail = document_thumbnail(&media);
+        media_registry.insert(
+            media_id.clone(),
+            StoredMedia {
+                access_hash,
+                version: document_date as i32,
+                thumbnail: thumbnail.clone(),
+            },
+        );
         videos.push(HistoryVideo {
             account: "tato",
             chat: peer.clone(),
@@ -420,14 +469,21 @@ fn fetch_history_inner(
             height,
             duration,
             size: size.max(0),
-            media_id: format!("tato-doc-{document_id}"),
-            thumb_id: format!("tato-doc-{document_id}"),
+            media_id: media_id.clone(),
+            thumb_id: if thumbnail.is_some() {
+                media_id
+            } else {
+                String::new()
+            },
         });
     }
+    save_media_registry(config_dir, &media_registry)?;
     Ok(HistoryResponse {
         ok: true,
         status: "history",
         next_offset: if messages.is_empty() { 0 } else { next_offset },
+        oldest_id,
+        newest_id,
         scanned: messages.len() as u32,
         videos,
     })
@@ -437,7 +493,7 @@ fn current_client() -> ClientProfile {
     CLIENT.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
-fn document_identity(media: &[u8]) -> Option<(u64, u32)> {
+fn document_identity(media: &[u8]) -> Option<(u64, u64, u32)> {
     if media.len() < 24 {
         return None;
     }
@@ -451,9 +507,9 @@ fn document_identity(media: &[u8]) -> Option<(u64, u32)> {
     }
     reader.ctor().ok()?;
     let id = reader.ulong().ok()?;
-    reader.ulong().ok()?;
+    let access_hash = reader.ulong().ok()?;
     let date = reader.uint().ok()?;
-    Some((id, date))
+    Some((id, access_hash, date))
 }
 
 fn video_attribute(media: &[u8]) -> Option<(i32, i32, i32)> {
@@ -473,6 +529,288 @@ fn video_attribute(media: &[u8]) -> Option<(i32, i32, i32)> {
         position += 4;
     }
     None
+}
+
+#[derive(Clone)]
+struct ScannedDialog {
+    peer_type: &'static str,
+    peer_id: u32,
+    access_hash: u64,
+    title: String,
+    avatar: Option<PhotoPart>,
+}
+
+fn scan_dialog_entities(raw: &[u8]) -> Vec<ScannedDialog> {
+    let mut result = Vec::new();
+    let mut position = 0usize;
+    while position + 16 <= raw.len() {
+        let ctor = u32::from_le_bytes(raw[position..position + 4].try_into().unwrap());
+        let parsed = match ctor {
+            0xB7E3_7196 | 0x3BDA_1BDE => parse_dialog_chat(raw, position, false),
+            0x450B_7115 | 0xD31A_961E => parse_dialog_chat(raw, position, true),
+            _ => None,
+        };
+        if let Some(dialog) = parsed {
+            result.push(dialog);
+        }
+        position += 4;
+    }
+    result
+}
+
+fn parse_dialog_chat(raw: &[u8], position: usize, channel: bool) -> Option<ScannedDialog> {
+    let mut reader = TLReader::new(raw);
+    reader.pos = position;
+    reader.ctor().ok()?;
+    let flags = reader.uint().ok()?;
+    let id = reader.uint().ok()?;
+    if id == 0 {
+        return None;
+    }
+    let access_hash = if channel && flags & 0x2000 != 0 {
+        reader.ulong().ok()?
+    } else {
+        0
+    };
+    let title = reader.string().ok()?;
+    if title.trim().is_empty() || title.chars().any(char::is_control) {
+        return None;
+    }
+    if channel && flags & 0x40 != 0 {
+        reader.string().ok()?;
+    }
+    let photo_ctor = reader.peek_uint()?;
+    let avatar = match photo_ctor {
+        0x6153_276A => {
+            reader.ctor().ok()?;
+            parse_photo_part(&mut reader)
+        }
+        0xD20B_9F3C => {
+            reader.ctor().ok()?;
+            reader.uint().ok()?;
+            parse_photo_part(&mut reader)
+        }
+        _ => None,
+    };
+    Some(ScannedDialog {
+        peer_type: if channel { "channel" } else { "chat" },
+        peer_id: id,
+        access_hash,
+        title: title.trim().to_string(),
+        avatar,
+    })
+}
+
+fn parse_photo_part(reader: &mut TLReader) -> Option<PhotoPart> {
+    let ctor = reader.ctor().ok()?;
+    match ctor {
+        0x53D6_9076 => {
+            let _dc = reader.int().ok()?;
+            let volume_id = reader.long().ok()?;
+            let local_id = reader.int().ok()?;
+            let secret = reader.long().ok()?;
+            Some(PhotoPart {
+                volume_id,
+                local_id,
+                secret,
+            })
+        }
+        0x4407_1204 => {
+            let _flags = reader.uint().ok()?;
+            let _dc = reader.int().ok()?;
+            let volume_id = reader.long().ok()?;
+            let local_id = reader.int().ok()?;
+            let secret = reader.long().ok()?;
+            Some(PhotoPart {
+                volume_id,
+                local_id,
+                secret,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn photo_key(part: &PhotoPart) -> String {
+    format!(
+        "{:016x}-{:08x}",
+        part.volume_id as u64, part.local_id as u32
+    )
+}
+
+fn document_thumbnail(media: &[u8]) -> Option<PhotoPart> {
+    let marker = 0x77BF_B61Bu32.to_le_bytes();
+    let mut best: Option<(u64, PhotoPart)> = None;
+    let mut position = 0usize;
+    while position + 20 <= media.len() {
+        if media[position..position + 4] == marker {
+            let mut reader = TLReader::new(media);
+            reader.pos = position + 4;
+            let parsed = (|| {
+                reader.string().ok()?;
+                let part = parse_photo_part(&mut reader)?;
+                let width = reader.int().ok()?.max(0) as u64;
+                let height = reader.int().ok()?.max(0) as u64;
+                let size = reader.uint().ok()?;
+                if width == 0
+                    || height == 0
+                    || width > 10_000
+                    || height > 10_000
+                    || size > 5_000_000
+                {
+                    return None;
+                }
+                let area = width * height;
+                let rank = if area >= 90 * 90 && area <= 320 * 320 {
+                    2_000_000_000 - area
+                } else if area < 90 * 90 {
+                    area
+                } else {
+                    1_000_000_000 - area
+                };
+                Some((rank, part))
+            })();
+            if let Some((rank, part)) = parsed {
+                if best.as_ref().map_or(true, |(current, _)| rank > *current) {
+                    best = Some((rank, part));
+                }
+            }
+        }
+        position += 4;
+    }
+    best.map(|(_, part)| part)
+}
+
+fn load_media_registry(config_dir: &Path) -> HashMap<String, StoredMedia> {
+    fs::read(config_dir.join("media.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+fn save_media_registry(
+    config_dir: &Path,
+    registry: &HashMap<String, StoredMedia>,
+) -> Result<(), String> {
+    let bytes = serde_json::to_vec(registry).map_err(|e| format!("MEDIA_IO:{e}"))?;
+    write_private_file(&config_dir.join("media.json"), &bytes)
+}
+
+pub fn fetch_avatar(
+    config_dir: &Path,
+    endpoint: &str,
+    peer_type: &str,
+    peer_id: u32,
+    output_path: &Path,
+) -> String {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let result = (|| {
+        let key = format!("{peer_type}:{peer_id}");
+        let avatar = DIALOGS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .and_then(|dialog| dialog.avatar.clone())
+            .ok_or_else(|| "AVATAR_UNAVAILABLE".to_string())?;
+        fetch_photo(config_dir, endpoint, &avatar, output_path)
+    })();
+    match result {
+        Ok(()) => serde_json::to_string(&CommandResult::ok("avatar_saved"))
+            .expect("serialize avatar result"),
+        Err(error) => CommandResult::text(error),
+    }
+}
+
+pub fn fetch_thumbnail(
+    config_dir: &Path,
+    endpoint: &str,
+    media_id: &str,
+    output_path: &Path,
+) -> String {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let result = (|| {
+        let registry = load_media_registry(config_dir);
+        let thumbnail = registry
+            .get(media_id)
+            .and_then(|media| media.thumbnail.clone())
+            .ok_or_else(|| "THUMBNAIL_UNAVAILABLE".to_string())?;
+        fetch_photo(config_dir, endpoint, &thumbnail, output_path)
+    })();
+    match result {
+        Ok(()) => serde_json::to_string(&CommandResult::ok("thumbnail_saved"))
+            .expect("serialize thumbnail result"),
+        Err(error) => CommandResult::text(error),
+    }
+}
+
+fn fetch_photo(
+    config_dir: &Path,
+    endpoint: &str,
+    photo: &PhotoPart,
+    output_path: &Path,
+) -> Result<(), String> {
+    let mut connection = connect(config_dir, endpoint)?;
+    let mut query = TLWriter::new();
+    query.ctor(schema::find_ctor("upload.getFile").ok_or("UPLOAD_UNAVAILABLE")?);
+    query.ctor(0x1463_7196);
+    query.long(photo.volume_id);
+    query.int(photo.local_id);
+    query.long(photo.secret);
+    query.int(0);
+    query.int(262_144);
+    let client = current_client();
+    let response = invoke_tato(&mut connection, query.build(), &client)?;
+    let bytes = upload_bytes(&response)?;
+    if let Some(parent) = output_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("PHOTO_IO:{e}"))?;
+    }
+    write_private_file(output_path, &bytes)
+}
+
+fn upload_bytes(response: &[u8]) -> Result<Vec<u8>, String> {
+    if response.len() < 12 {
+        return Err("UPLOAD_RESPONSE_TOO_SHORT".into());
+    }
+    let mut reader = TLReader::new(response);
+    if reader.ctor().map_err(|e| e.to_string())? != 0x096A_18D5 {
+        return Err("UPLOAD_RESPONSE_INVALID".into());
+    }
+    reader.ctor().map_err(|e| e.to_string())?;
+    reader.int().map_err(|e| e.to_string())?;
+    reader.bytes().map_err(|e| e.to_string())
+}
+
+pub fn probe_media(config_dir: &Path, endpoint: &str, media_id: &str) -> String {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let result: Result<(), String> = (|| {
+        let registry = load_media_registry(config_dir);
+        let media = registry
+            .get(media_id)
+            .ok_or_else(|| "MEDIA_NOT_INDEXED".to_string())?;
+        let document_id = media_id
+            .strip_prefix("tato-doc-")
+            .and_then(|value| value.parse::<u64>().ok())
+            .ok_or_else(|| "MEDIA_ID_INVALID".to_string())?;
+        let mut connection = connect(config_dir, endpoint)?;
+        let mut query = TLWriter::new();
+        query.ctor(schema::find_ctor("upload.getFile").ok_or("UPLOAD_UNAVAILABLE")?);
+        query.ctor(0x430F_0724);
+        query.long(document_id as i64);
+        query.long(media.access_hash as i64);
+        query.int(media.version);
+        query.int(0);
+        query.int(1024);
+        let client = current_client();
+        let response = invoke_tato(&mut connection, query.build(), &client)?;
+        upload_bytes(&response)?;
+        Ok(())
+    })();
+    match result {
+        Ok(()) => {
+            serde_json::to_string(&CommandResult::ok("available")).expect("serialize probe result")
+        }
+        Err(error) => CommandResult::text(error),
+    }
 }
 
 fn send_email_code_inner(
@@ -823,6 +1161,77 @@ pub extern "system" fn Java_tato_NativeTatoSource_history(
     jni_return(&mut env, result)
 }
 
+#[no_mangle]
+pub extern "system" fn Java_tato_NativeTatoSource_fetchAvatar(
+    mut env: JNIEnv<'_>,
+    _this: JObject<'_>,
+    config_dir: jstring,
+    endpoint: jstring,
+    peer_type: jstring,
+    peer_id: i64,
+    output_path: jstring,
+) -> jstring {
+    let result = (|| {
+        let config_dir = jni_string(&mut env, config_dir)?;
+        let endpoint = jni_string(&mut env, endpoint)?;
+        let peer_type = jni_string(&mut env, peer_type)?;
+        let peer_id = u32::try_from(peer_id).map_err(|_| "PEER_INVALID".to_string())?;
+        let output_path = jni_string(&mut env, output_path)?;
+        Ok::<_, String>(fetch_avatar(
+            Path::new(&config_dir),
+            &endpoint,
+            &peer_type,
+            peer_id,
+            Path::new(&output_path),
+        ))
+    })()
+    .unwrap_or_else(CommandResult::text);
+    jni_return(&mut env, result)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_tato_NativeTatoSource_fetchThumbnail(
+    mut env: JNIEnv<'_>,
+    _this: JObject<'_>,
+    config_dir: jstring,
+    endpoint: jstring,
+    media_id: jstring,
+    output_path: jstring,
+) -> jstring {
+    let result = (|| {
+        let config_dir = jni_string(&mut env, config_dir)?;
+        let endpoint = jni_string(&mut env, endpoint)?;
+        let media_id = jni_string(&mut env, media_id)?;
+        let output_path = jni_string(&mut env, output_path)?;
+        Ok::<_, String>(fetch_thumbnail(
+            Path::new(&config_dir),
+            &endpoint,
+            &media_id,
+            Path::new(&output_path),
+        ))
+    })()
+    .unwrap_or_else(CommandResult::text);
+    jni_return(&mut env, result)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_tato_NativeTatoSource_probeMedia(
+    mut env: JNIEnv<'_>,
+    _this: JObject<'_>,
+    config_dir: jstring,
+    endpoint: jstring,
+    media_id: jstring,
+) -> jstring {
+    let result = (|| {
+        let config_dir = jni_string(&mut env, config_dir)?;
+        let endpoint = jni_string(&mut env, endpoint)?;
+        let media_id = jni_string(&mut env, media_id)?;
+        Ok::<_, String>(probe_media(Path::new(&config_dir), &endpoint, &media_id))
+    })()
+    .unwrap_or_else(CommandResult::text);
+    jni_return(&mut env, result)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -912,8 +1321,55 @@ mod tests {
         let bytes = media.build();
         assert_eq!(
             document_identity(&bytes),
-            Some((987_654_321, 1_700_000_000))
+            Some((987_654_321, i64::MAX as u64, 1_700_000_000))
         );
         assert_eq!(video_attribute(&bytes), Some((91, 1080, 1920)));
+    }
+
+    #[test]
+    fn reads_channel_avatar_and_document_thumbnail_locations() {
+        let mut channel = TLWriter::new();
+        channel.ctor(0x450B_7115);
+        channel.uint(0x2000);
+        channel.uint(77);
+        channel.ulong(123_456);
+        channel.string("Demo Group");
+        channel.ctor(0x6153_276A);
+        channel.ctor(0x53D6_9076);
+        channel.int(2);
+        channel.long(42);
+        channel.int(7);
+        channel.long(99);
+        channel.ctor(0x53D6_9076);
+        channel.int(2);
+        channel.long(43);
+        channel.int(8);
+        channel.long(100);
+        let parsed = parse_dialog_chat(&channel.build(), 0, true).unwrap();
+        assert_eq!(parsed.title, "Demo Group");
+        assert_eq!(parsed.avatar.as_ref().unwrap().volume_id, 42);
+
+        let mut document = TLWriter::new();
+        document.ctor(types::C_MEDIA_DOCUMENT);
+        document.int(1);
+        document.ctor(0x8723_2BC7);
+        document.long(9);
+        document.long(10);
+        document.uint(11);
+        document.string("video/mp4");
+        document.int(1000);
+        document.ctor(0x77BF_B61B);
+        document.string("m");
+        document.ctor(0x53D6_9076);
+        document.int(2);
+        document.long(55);
+        document.int(66);
+        document.long(77);
+        document.int(320);
+        document.int(180);
+        document.uint(2048);
+        let thumbnail = document_thumbnail(&document.build()).unwrap();
+        assert_eq!(thumbnail.volume_id, 55);
+        assert_eq!(thumbnail.local_id, 66);
     }
 }

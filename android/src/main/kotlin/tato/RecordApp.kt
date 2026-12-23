@@ -59,10 +59,14 @@ class DeviceSecrets(context: Context) {
 class RecordApp : Application() {
     val library by lazy { Library(File(noBackupFilesDir, "library.sqlite").path) }
     val secrets by lazy { DeviceSecrets(this) }
+    val tatoMedia by lazy { TatoPersonalMedia(this) }
     val media by lazy {
-        MediaAccess(library, RangeCache(File(cacheDir, "ranges"))) { account ->
-            secrets.read(account)?.let { TatoBot(it) }
-        }
+        MediaAccess(
+            library,
+            RangeCache(File(cacheDir, "ranges")),
+            { account -> secrets.read(account)?.let { TatoBot(it) } },
+            { video -> tatoMedia.poster(video) }
+        )
     }
     val bridge by lazy { Bridge(media.cache).apply { parallelism = library.setting("lanes")?.toIntOrNull() ?: 1 } }
     val previewDir by lazy { File(cacheDir, "preview").also { it.mkdirs() } }
