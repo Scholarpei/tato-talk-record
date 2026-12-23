@@ -1,6 +1,7 @@
 package tato
 
 import android.app.Application
+import android.os.Build
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -32,6 +33,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import java.io.File
+import java.util.Locale
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -51,7 +53,15 @@ private class NativeTatoSource {
     }
 
     private external fun establishSession(configDir: String, endpoint: String): String
-    private external fun sendEmailCode(configDir: String, endpoint: String, email: String): String
+    private external fun sendEmailCode(
+        configDir: String,
+        endpoint: String,
+        email: String,
+        deviceModel: String,
+        systemVersion: String,
+        systemLanguage: String,
+        appLanguage: String
+    ): String
     private external fun signInWithEmailCode(code: String): String
 
     fun establish(configDir: File) = call {
@@ -59,7 +69,15 @@ private class NativeTatoSource {
     }
 
     fun sendCode(configDir: File, email: String) = call {
-        sendEmailCode(configDir.path, ENDPOINT, email)
+        sendEmailCode(
+            configDir.path,
+            ENDPOINT,
+            email,
+            cliDeviceModel,
+            cliSystemVersion,
+            cliSystemLanguage,
+            cliAppLanguage
+        )
     }
 
     fun verify(code: String) = call {
@@ -73,6 +91,13 @@ private class NativeTatoSource {
 
     companion object {
         private const val ENDPOINT = "15.197.203.98:20335"
+        private val cliDeviceModel: String
+            get() = "${Build.MANUFACTURER} ${Build.MODEL}".trim().ifBlank { "Android unknown" }
+        private val cliSystemVersion: String
+            get() = "SDK ${Build.VERSION.SDK_INT}"
+        private val cliSystemLanguage: String
+            get() = Locale.getDefault().toLanguageTag().ifBlank { "en-US" }
+        private val cliAppLanguage = "zh-CN"
 
         private fun parse(raw: String): NativeSourceResult {
             val json = JSONObject(raw)

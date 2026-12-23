@@ -51,6 +51,9 @@ dependencies {
 tasks.register<Exec>("buildTatoSource") {
     workingDir = rootProject.file("source")
     environment("ANDROID_NDK_HOME", android.ndkDirectory.absolutePath)
+    inputs.file(rootProject.file("source/Cargo.toml"))
+    inputs.file(rootProject.file("source/Cargo.lock"))
+    inputs.dir(rootProject.file("source/src"))
     outputs.dir(tatoJniDir)
     commandLine(
         "cargo", "ndk",

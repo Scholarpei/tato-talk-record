@@ -24,6 +24,8 @@ const AUTH_SIGN_IN_EMAIL: u32 = 0x405C_0445;
 const AUTH_SENT_CODE: u32 = 0x5E00_2502;
 const AUTH_SENT_CODE_CAPTCHA: u32 = 0xB594_A934;
 const AUTH_AUTHORIZATION: u32 = 0xCD05_0916;
+const INIT_CONNECTION: u32 = 0xC1CD_5EA9;
+const INVOKE_WITH_LAYER: u32 = 0xDA9B_0D0D;
 
 const AUTH_CODE_TYPE_FLASH_CALL: u32 = 0xAB03_C6D9;
 const AUTH_CODE_TYPE_PUSH: u32 = 0x5353_E5A6;
@@ -38,6 +40,8 @@ const AUTH_CODE_TYPE_LENGTH: [u32; 5] = [
 // These identifiers are public protocol values embedded in the official apps.
 const TATO_API_ID: i32 = 30915;
 const TATO_API_HASH: &str = "fb9f0bb7fdd0760c354cc3d80cecb1d9";
+const TATO_CLIENT_LAYER: i32 = 123;
+const TATO_APP_VERSION: &str = "3.03.200105 (30033)";
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(18);
 
 static SERIAL: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
@@ -49,6 +53,26 @@ struct PendingLogin {
     endpoint: String,
     email: String,
     code_hash: String,
+    client: ClientProfile,
+}
+
+#[derive(Clone)]
+struct ClientProfile {
+    device_model: String,
+    system_version: String,
+    system_language: String,
+    app_language: String,
+}
+
+impl Default for ClientProfile {
+    fn default() -> Self {
+        Self {
+            device_model: "Android unknown".into(),
+            system_version: "SDK 35".into(),
+            system_language: "en-US".into(),
+            app_language: "en".into(),
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -180,8 +204,17 @@ fn exchange(
 }
 
 pub fn send_email_code(config_dir: &Path, endpoint: &str, email: &str) -> String {
+    send_email_code_with_profile(config_dir, endpoint, email, ClientProfile::default())
+}
+
+fn send_email_code_with_profile(
+    config_dir: &Path,
+    endpoint: &str,
+    email: &str,
+    client: ClientProfile,
+) -> String {
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    match send_email_code_inner(config_dir, endpoint, email) {
+    match send_email_code_inner(config_dir, endpoint, email, client) {
         Ok((result, pending)) => {
             *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = Some(pending);
             serde_json::to_string(&result).expect("serialize command result")
@@ -194,6 +227,7 @@ fn send_email_code_inner(
     config_dir: &Path,
     endpoint: &str,
     email: &str,
+    client: ClientProfile,
 ) -> Result<(CommandResult, PendingLogin), String> {
     let email = email.trim();
     if email.is_empty() {
@@ -206,7 +240,7 @@ fn send_email_code_inner(
     request.string(email);
     request.int(TATO_API_ID);
     request.string(TATO_API_HASH);
-    let response = connection.invoke(&request.build()).map_err(map_rpc_error)?;
+    let response = invoke_tato(&mut connection, request.build(), &client)?;
     let sent = parse_sent_code(&response)?;
 
     let status = if sent.captcha_required {
@@ -228,6 +262,7 @@ fn send_email_code_inner(
             endpoint: endpoint.to_string(),
             email: email.to_string(),
             code_hash: sent.code_hash,
+            client,
         },
     ))
 }
@@ -318,7 +353,7 @@ fn sign_in_inner(pending: &PendingLogin, code: &str) -> Result<(), String> {
     request.string(&pending.email);
     request.string(&pending.code_hash);
     request.string(code);
-    let response = connection.invoke(&request.build()).map_err(map_rpc_error)?;
+    let response = invoke_tato(&mut connection, request.build(), &pending.client)?;
     if response.len() < 4 {
         return Err("LOGIN_RESPONSE_TOO_SHORT".into());
     }
@@ -327,6 +362,33 @@ fn sign_in_inner(pending: &PendingLogin, code: &str) -> Result<(), String> {
         return Err(format!("LOGIN_RESPONSE:0x{constructor:08X}"));
     }
     Ok(())
+}
+
+fn invoke_tato(
+    connection: &mut PotatoConnection,
+    query: Vec<u8>,
+    client: &ClientProfile,
+) -> Result<Vec<u8>, String> {
+    connection
+        .invoke(&wrap_tato_request(query, client))
+        .map_err(map_rpc_error)
+}
+
+fn wrap_tato_request(query: Vec<u8>, client: &ClientProfile) -> Vec<u8> {
+    let mut request = TLWriter::new();
+    request.ctor(INVOKE_WITH_LAYER);
+    request.int(TATO_CLIENT_LAYER);
+    request.ctor(INIT_CONNECTION);
+    request.int(0);
+    request.int(TATO_API_ID);
+    request.string(&client.device_model);
+    request.string(&client.system_version);
+    request.string(TATO_APP_VERSION);
+    request.string(&client.system_language);
+    request.string("android");
+    request.string(&client.app_language);
+    request.buf.extend_from_slice(&query);
+    request.build()
 }
 
 fn connect(config_dir: &Path, endpoint: &str) -> Result<PotatoConnection, String> {
@@ -425,12 +487,27 @@ pub extern "system" fn Java_tato_NativeTatoSource_sendEmailCode(
     config_dir: jstring,
     endpoint: jstring,
     email: jstring,
+    device_model: jstring,
+    system_version: jstring,
+    system_language: jstring,
+    app_language: jstring,
 ) -> jstring {
     let result = (|| {
         let config_dir = jni_string(&mut env, config_dir)?;
         let endpoint = jni_string(&mut env, endpoint)?;
         let email = jni_string(&mut env, email)?;
-        Ok::<_, String>(send_email_code(Path::new(&config_dir), &endpoint, &email))
+        let client = ClientProfile {
+            device_model: jni_string(&mut env, device_model)?,
+            system_version: jni_string(&mut env, system_version)?,
+            system_language: jni_string(&mut env, system_language)?,
+            app_language: jni_string(&mut env, app_language)?,
+        };
+        Ok::<_, String>(send_email_code_with_profile(
+            Path::new(&config_dir),
+            &endpoint,
+            &email,
+            client,
+        ))
     })()
     .unwrap_or_else(CommandResult::text);
     jni_return(&mut env, result)
@@ -487,5 +564,33 @@ mod tests {
             map_rpc_error("connection closed by peer".into()),
             "NETWORK_OR_PROTOCOL"
         );
+    }
+
+    #[test]
+    fn wraps_login_queries_with_the_official_client_identity() {
+        let mut query = TLWriter::new();
+        query.ctor(AUTH_SEND_EMAIL_CODE);
+        query.int(8);
+        let client = ClientProfile {
+            device_model: "vivo V2502A".into(),
+            system_version: "SDK 36".into(),
+            system_language: "zh-CN".into(),
+            app_language: "zh-CN".into(),
+        };
+
+        let wire = wrap_tato_request(query.build(), &client);
+        let mut reader = TLReader::new(&wire);
+        assert_eq!(reader.ctor().unwrap(), INVOKE_WITH_LAYER);
+        assert_eq!(reader.int().unwrap(), TATO_CLIENT_LAYER);
+        assert_eq!(reader.ctor().unwrap(), INIT_CONNECTION);
+        assert_eq!(reader.int().unwrap(), 0);
+        assert_eq!(reader.int().unwrap(), TATO_API_ID);
+        assert_eq!(reader.string().unwrap(), "vivo V2502A");
+        assert_eq!(reader.string().unwrap(), "SDK 36");
+        assert_eq!(reader.string().unwrap(), TATO_APP_VERSION);
+        assert_eq!(reader.string().unwrap(), "zh-CN");
+        assert_eq!(reader.string().unwrap(), "android");
+        assert_eq!(reader.string().unwrap(), "zh-CN");
+        assert_eq!(reader.ctor().unwrap(), AUTH_SEND_EMAIL_CODE);
     }
 }
