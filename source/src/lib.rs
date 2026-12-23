@@ -820,6 +820,9 @@ fn read_media_range(
     offset: u32,
     length: i32,
 ) -> Result<Vec<u8>, String> {
+    if length <= 0 {
+        return Err("MEDIA_RANGE_INVALID".into());
+    }
     let registry = load_media_registry(config_dir);
     let media = registry
         .get(media_id)
@@ -829,17 +832,34 @@ fn read_media_range(
         .and_then(|value| value.parse::<u64>().ok())
         .ok_or_else(|| "MEDIA_ID_INVALID".to_string())?;
     let mut connection = connect(config_dir, endpoint)?;
-    let mut query = TLWriter::new();
-    query.ctor(schema::find_ctor("upload.getFile").ok_or("UPLOAD_UNAVAILABLE")?);
-    query.ctor(0x430F_0724);
-    query.long(document_id as i64);
-    query.long(media.access_hash as i64);
-    query.int(media.version);
-    query.int(offset as i32);
-    query.int(length.clamp(1, 262_144));
     let client = current_client();
-    let response = invoke_tato(&mut connection, query.build(), &client)?;
-    upload_bytes(&response)
+    let wanted = length as usize;
+    let mut output = Vec::with_capacity(wanted);
+
+    // upload.getFile may ignore a smaller requested length or return a short
+    // prefix. Always turn that into the exact byte range promised to Kotlin.
+    while output.len() < wanted {
+        let remaining = wanted - output.len();
+        let request_offset = offset
+            .checked_add(output.len() as u32)
+            .ok_or_else(|| "MEDIA_RANGE_INVALID".to_string())?;
+        let mut query = TLWriter::new();
+        query.ctor(schema::find_ctor("upload.getFile").ok_or("UPLOAD_UNAVAILABLE")?);
+        query.ctor(0x430F_0724);
+        query.long(document_id as i64);
+        query.long(media.access_hash as i64);
+        query.int(media.version);
+        query.int(request_offset as i32);
+        query.int(remaining.min(262_144) as i32);
+        let response = invoke_tato(&mut connection, query.build(), &client)?;
+        let bytes = upload_bytes(&response)?;
+        if bytes.is_empty() {
+            return Err("MEDIA_RANGE_EMPTY".into());
+        }
+        let take = remaining.min(bytes.len());
+        output.extend_from_slice(&bytes[..take]);
+    }
+    Ok(output)
 }
 
 fn send_email_code_inner(

@@ -15,7 +15,9 @@ import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.*
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
@@ -57,9 +59,12 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
     var waiting by remember { mutableStateOf(true) }
     var time by remember { mutableLongStateOf(0) }
     var duration by remember { mutableLongStateOf(0) }
+    var bufferedUntil by remember { mutableLongStateOf(0) }
+    var cachedSpans by remember { mutableStateOf<List<CachedSpan>>(emptyList()) }
     var seek by remember { mutableStateOf<Float?>(null) }
     var current by remember { mutableStateOf<WatchSession?>(null) }
     var lease by remember { mutableStateOf<Bridge.Lease?>(null) }
+    var activeLanes by remember { mutableIntStateOf(vm.app.bridge.activeParallelism) }
     var speed by remember { mutableFloatStateOf(1f) }
     var zoom by remember { mutableStateOf(false) }
     val card = vm.cards.getOrNull(index)
@@ -123,6 +128,8 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
         waiting = true
         help = null
         time = 0
+        bufferedUntil = 0
+        cachedSpans = withContext(Dispatchers.IO) { vm.app.media.cache.cachedSpans(video) }
         seek = null
         duration = video.duration
         if (index + 12 >= vm.cards.size) vm.more()
@@ -167,11 +174,19 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
             player.setPlaybackSpeed(speed)
             player.playWhenReady = true
             var lastWrite = 0L
+            var lastCacheScan = 0L
             var marked = card.watched
             while (isActive && current === watch) {
                 delay(250)
                 time = player.currentPosition
+                bufferedUntil = player.bufferedPosition
+                activeLanes = vm.app.bridge.activeParallelism
                 if (player.duration > 0) duration = player.duration
+                val clock = SystemClock.elapsedRealtime()
+                if (clock - lastCacheScan >= 750) {
+                    lastCacheScan = clock
+                    cachedSpans = withContext(Dispatchers.IO) { vm.app.media.cache.cachedSpans(video) }
+                }
                 watch.sample(SystemClock.elapsedRealtime(), time, player.isPlaying && seek == null, duration, player.playbackParameters.speed)
                 if (watch.elapsed - lastWrite >= 5000 || (!marked && watch.reached)) {
                     lastWrite = watch.elapsed
@@ -224,7 +239,11 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
         Row(Modifier.fillMaxWidth().statusBarsPadding().background(Color.Black.copy(alpha = .36f)),
             verticalAlignment = Alignment.CenterVertically) {
             Tool(Icons.AutoMirrored.Outlined.ArrowBack, "返回") { leave() }
-            Text((index + 1).toString() + " / " + vm.cards.size, Modifier.weight(1f))
+            Text(
+                (index + 1).toString() + " / " + vm.cards.size + " · " +
+                    activeLanes + "/" + vm.app.bridge.parallelism + " 路",
+                Modifier.weight(1f)
+            )
             TextButton(onClick = { continuous = !continuous }) { Text(if (continuous) "连续播放中" else "连续播放") }
             Tool(Icons.Outlined.MoreVert, "更多") { expanded = true }
         }
@@ -265,15 +284,23 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(durationText((seek?.toLong() ?: time).coerceAtLeast(1)), style = MaterialTheme.typography.labelSmall)
-                Slider(value = (seek ?: time.toFloat()).coerceIn(0f, duration.coerceAtLeast(1).toFloat()),
-                    valueRange = 0f..duration.coerceAtLeast(1).toFloat(), enabled = duration > 0,
-                    onValueChange = { seek = it; media.prioritizePlayback() }, onValueChangeFinished = {
+                BufferedSeekBar(
+                    value = seek ?: time.toFloat(),
+                    duration = duration,
+                    bufferedUntil = bufferedUntil,
+                    cached = cachedSpans,
+                    fileSize = video.size,
+                    enabled = duration > 0,
+                    modifier = Modifier.weight(1f),
+                    onValueChange = { seek = it; media.prioritizePlayback() },
+                    onValueChangeFinished = {
                         seek?.toLong()?.let { target ->
                             current?.sample(SystemClock.elapsedRealtime(), target, false, discontinuity = true)
                             player.seekTo(target)
                         }
                         seek = null
-                    }, modifier = Modifier.weight(1f))
+                    }
+                )
                 Text(durationText(duration), style = MaterialTheme.typography.labelSmall)
             }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
@@ -293,4 +320,65 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
         }
     }
     if (expanded) CardActions(vm, card, { expanded = false }, null)
+}
+
+@Composable
+private fun BufferedSeekBar(
+    value: Float,
+    duration: Long,
+    bufferedUntil: Long,
+    cached: List<CachedSpan>,
+    fileSize: Long,
+    enabled: Boolean,
+    modifier: Modifier = Modifier,
+    onValueChange: (Float) -> Unit,
+    onValueChangeFinished: () -> Unit
+) {
+    val maximum = duration.coerceAtLeast(1).toFloat()
+    val shown = value.coerceIn(0f, maximum)
+    Box(modifier.height(48.dp)) {
+        Canvas(Modifier.matchParentSize().padding(horizontal = 10.dp)) {
+            val center = size.height / 2f
+            val width = size.width
+            if (width <= 0f) return@Canvas
+            fun x(time: Long): Float = (time.coerceIn(0, duration).toFloat() / maximum * width)
+            fun segment(start: Long, end: Long, color: Color, stroke: Float) {
+                if (end <= start) return
+                drawLine(color, Offset(x(start), center), Offset(x(end), center), stroke, StrokeCap.Round)
+            }
+            drawLine(Hint.copy(alpha = .28f), Offset(0f, center), Offset(width, center), 4.dp.toPx(), StrokeCap.Round)
+            if (fileSize > 0 && duration > 0) {
+                for (span in cached) {
+                    val start = (span.start.toDouble() / fileSize * duration).toLong()
+                    val end = (span.end.toDouble() / fileSize * duration).toLong()
+                    segment(start, end, Aqua.copy(alpha = .28f), 9.dp.toPx())
+                }
+            }
+            if (bufferedUntil > 0 && duration > 0) {
+                segment(
+                    value.toLong().coerceAtLeast(0),
+                    bufferedUntil,
+                    Aqua.copy(alpha = .68f),
+                    9.dp.toPx()
+                )
+            }
+            drawLine(Aqua, Offset(0f, center), Offset(shown / maximum * width, center), 4.dp.toPx(), StrokeCap.Round)
+        }
+        Slider(
+            value = shown,
+            onValueChange = onValueChange,
+            valueRange = 0f..maximum,
+            onValueChangeFinished = onValueChangeFinished,
+            enabled = enabled,
+            colors = SliderDefaults.colors(
+                thumbColor = Aqua,
+                activeTrackColor = Color.Transparent,
+                inactiveTrackColor = Color.Transparent,
+                disabledActiveTrackColor = Color.Transparent,
+                disabledInactiveTrackColor = Color.Transparent,
+                disabledThumbColor = Hint
+            ),
+            modifier = Modifier.matchParentSize()
+        )
+    }
 }

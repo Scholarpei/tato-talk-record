@@ -5,6 +5,7 @@ import java.io.IOException
 import java.nio.file.Files
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.*
 import okhttp3.Request
 import okhttp3.mockwebserver.Dispatcher
@@ -34,6 +35,21 @@ class RangeTest {
             }
         }
         server.start()
+    }
+
+    @Test fun adaptiveWindowStartsSlowAndBacksOffOnFailure() {
+        val window = AdaptiveWindow(4)
+        assertEquals(1, window.current)
+        window.succeeded()
+        assertEquals(2, window.current)
+        window.succeeded()
+        assertEquals(2, window.current)
+        window.succeeded()
+        assertEquals(4, window.current)
+        window.failed()
+        assertEquals(2, window.current)
+        repeat(2) { window.succeeded() }
+        assertEquals(3, window.current)
     }
 
     @AfterTest fun stop() {
@@ -86,16 +102,77 @@ class RangeTest {
     @Test fun bridgeReadsPersonalSourceRangesWithoutDownloadingWholeVideo() {
         val bytes = ByteArray(200_000) { (it % 251).toByte() }
         val source = video.copy(account = "tato", mediaId = "tato-doc-1", size = bytes.size.toLong())
-        Bridge(cache) { target, _, offset, _ ->
-            Chunk(offset, target.size, bytes.copyOfRange(offset.toInt(), minOf(bytes.size, offset.toInt() + 4096)), "v1")
+        val fetches = AtomicInteger()
+        Bridge(cache) { _, _, offset, amount, _ ->
+            fetches.incrementAndGet()
+            bytes.copyOfRange(offset.toInt(), offset.toInt() + amount)
         }.use { bridge ->
             bridge.lease(source, "tato:tato-doc-1").use { lease ->
                 val request = Request.Builder().url(lease.url).header("Range", "bytes=1000-1499").build()
-                network.newCall(request).execute().use { response ->
+                repeat(2) { network.newCall(request).execute().use { response ->
                     assertEquals(206, response.code)
                     assertEquals(500, response.body!!.bytes().size)
+                } }
+            }
+        }
+        assertEquals(1, fetches.get())
+        assertEquals(listOf(CachedSpan(0, bytes.size.toLong())), cache.cachedSpans(source))
+        RangeCache(dir).use { reopened ->
+            assertEquals(listOf(CachedSpan(0, bytes.size.toLong())), reopened.cachedSpans(source))
+            Bridge(reopened) { _, _, _, _, _ ->
+                fail("关闭并重新打开后不应再次读取网络")
+            }.use { bridge ->
+                bridge.lease(source, "tato:tato-doc-1").use { lease ->
+                    val request = Request.Builder().url(lease.url).header("Range", "bytes=1000-1499").build()
+                    network.newCall(request).execute().use { response ->
+                        assertEquals(206, response.code)
+                        assertEquals(500, response.body!!.bytes().size)
+                    }
                 }
             }
+        }
+    }
+
+    @Test fun personalPipelineUsesItsOwnBlockBoundary() {
+        val bytes = ByteArray(PERSONAL_BLOCK * 3 + 123) { (it % 251).toByte() }
+        val source = video.copy(account = "tato", mediaId = "tato-doc-2", size = bytes.size.toLong())
+        val fetches = AtomicInteger()
+        Bridge(cache) { _, _, offset, amount, _ ->
+            fetches.incrementAndGet()
+            bytes.copyOfRange(offset.toInt(), offset.toInt() + amount)
+        }.use { bridge ->
+            bridge.parallelism = 4
+            bridge.lease(source, "tato:tato-doc-2").use { lease ->
+                val request = Request.Builder().url(lease.url).header("Range", "bytes=0-").build()
+                network.newCall(request).execute().use { response ->
+                    assertEquals(206, response.code)
+                    assertContentEquals(bytes, response.body!!.bytes())
+                }
+            }
+        }
+        assertEquals(4, fetches.get())
+    }
+
+    @Test fun persistedPersonalBlocksKeepPerVideoValidatorIdentity() {
+        val first = video.copy(account = "tato", mediaId = "tato-doc-10", size = 1000)
+        val second = video.copy(account = "tato", mediaId = "tato-doc-11", size = 1000)
+        Bridge(cache) { target, _, _, _, _ ->
+            ByteArray(1000) { if (target.mediaId.endsWith("10")) 11 else 22 }
+        }.use { bridge ->
+            for (source in listOf(first, second)) {
+                bridge.lease(source, "tato:" + source.mediaId).use { lease ->
+                    val request = Request.Builder().url(lease.url).header("Range", "bytes=0-999").build()
+                    network.newCall(request).execute().use { response ->
+                        assertEquals(206, response.code)
+                        val expected = if (source == first) 11.toByte() else 22.toByte()
+                        assertEquals(expected, response.body!!.bytes().first())
+                    }
+                }
+            }
+        }
+        RangeCache(dir).use { reopened ->
+            assertEquals(11.toByte(), reopened.cached(first, 0)?.bytes?.first())
+            assertEquals(22.toByte(), reopened.cached(second, 0)?.bytes?.first())
         }
     }
 

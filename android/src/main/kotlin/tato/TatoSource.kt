@@ -384,7 +384,9 @@ class TatoSourceViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     companion object {
-        private const val PAGE_SIZE = 100
+        // messages.getHistory has used 200-message pages throughout the upstream
+        // client. The native source clamps to the same protocol-verified limit.
+        private const val PAGE_SIZE = 200
         private const val MAX_PAGES_PER_RUN = 1000
         private const val DEEP_SCAN_INTERVAL = 7L * 24 * 60 * 60 * 1000
     }

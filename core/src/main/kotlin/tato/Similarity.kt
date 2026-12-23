@@ -7,6 +7,14 @@ import kotlinx.serialization.Serializable
 data class Fingerprint(val file: String, val type: String, val value: String)
 
 data class Candidate(val first: Video, val second: Video, val reason: String, val combined: Boolean)
+private data class PairKey(val first: String, val second: String)
+private data class Evidence(val reason: String, val score: Int)
+private data class StoredRelation(
+    val first: String,
+    val second: String,
+    val linked: Boolean,
+    val reason: String
+)
 
 /** Reuse existing cache only. A gap or mixed version can never yield a full digest. */
 fun RangeCache.fingerprints(video: Video): List<Fingerprint> {
@@ -58,32 +66,131 @@ fun visualHash(pixels: IntArray): String? {
 }
 
 internal fun Sql.candidates(limit: Int): List<Candidate> {
-    val sql = """
-        WITH one AS (
-            SELECT f.id AS file,f.cluster,MAX(c.id) AS row FROM files f
-            JOIN clips c ON c.file=f.id AND c.active=1 GROUP BY f.id
-        ), matches AS (
-            SELECT a.file AS x,b.file AS y,'大小、时长一致' AS reason,1 AS score FROM clips a
-              JOIN clips b ON a.size=b.size AND a.duration=b.duration AND a.file<b.file AND b.active=1
-              WHERE a.active=1 AND a.size>0 AND a.duration>0 LIMIT 500
-        ), all_pairs AS (
-            SELECT * FROM matches
-            UNION ALL
-            SELECT a.file,b.file,CASE a.type WHEN 'sha256' THEN '完整文件相同'
-              WHEN 'sample-v1' THEN '局部指纹相同' ELSE '预览画面相似' END,
-              CASE a.type WHEN 'sha256' THEN 4 WHEN 'sample-v1' THEN 3 ELSE 2 END
-              FROM fingerprints a JOIN fingerprints b
-              ON a.type=b.type AND a.value=b.value AND a.file<b.file
-            UNION ALL
-            SELECT first,second,evidence,5 FROM relations WHERE linked=1
-        )
-        SELECT a.video,b.video,p.reason,l.cluster=r.cluster,MAX(p.score) FROM all_pairs p
-        JOIN one l ON l.file=p.x JOIN one r ON r.file=p.y
-        JOIN clips a ON a.id=l.row JOIN clips b ON b.id=r.row
-        WHERE NOT EXISTS (SELECT 1 FROM relations n WHERE n.first=p.x AND n.second=p.y AND n.linked=0)
-        GROUP BY p.x,p.y ORDER BY 5 DESC,p.x,p.y LIMIT ?
-    """
-    return rows(sql, limit) {
-        Candidate(format.decodeFromString(getText(0)), format.decodeFromString(getText(1)), getText(2), getBoolean(3))
+    val videos = linkedMapOf<String, Video>()
+    val clusters = mutableMapOf<String, String>()
+    for (video in rows(
+        """SELECT f.id,f.cluster,c.video FROM files f
+           JOIN clips c ON c.file=f.id AND c.active=1 ORDER BY c.edited,c.id"""
+    ) {
+        Triple(getText(0), getText(1), format.decodeFromString<Video>(getText(2)))
+    }) {
+        videos[video.first] = video.third
+        clusters[video.first] = video.second
+    }
+
+    val evidence = linkedMapOf<PairKey, Evidence>()
+    fun add(first: String, second: String, reason: String, score: Int) {
+        if (first == second) return
+        val key = if (first < second) PairKey(first, second) else PairKey(second, first)
+        val previous = evidence[key]
+        evidence[key] = when {
+            previous == null -> Evidence(reason, score)
+            score > previous.score -> Evidence(reason, score)
+            previous.reason.contains(reason) -> previous
+            else -> Evidence(previous.reason + " / " + reason, previous.score)
+        }
+    }
+
+    val suppressed = mutableSetOf<PairKey>()
+    for (relation in rows(
+        "SELECT first,second,linked,evidence FROM relations ORDER BY first,second"
+    ) {
+        StoredRelation(getText(0), getText(1), getBoolean(2), getText(3))
+    }) {
+        val key = PairKey(relation.first, relation.second)
+        if (relation.linked) {
+            add(key.first, key.second, relation.reason, 100)
+        } else {
+            suppressed.add(key)
+        }
+    }
+
+    val fingerprints = mutableMapOf<String, MutableMap<String, String>>()
+    for ((file, type, value) in rows("SELECT file,type,value FROM fingerprints") {
+        Triple(getText(0), getText(1), getText(2))
+    }) {
+        fingerprints.getOrPut(file) { mutableMapOf() }[type] = value
+    }
+
+    fun matching(type: String, reason: String, score: Int) {
+        val groups = fingerprints.entries.mapNotNull { (file, values) ->
+            values[type]?.let { file to it }
+        }.groupBy({ it.second }, { it.first })
+        for (files in groups.values) {
+            for (left in files.indices) for (right in left + 1 until files.size) {
+                add(files[left], files[right], reason, score)
+            }
+        }
+    }
+    matching("sha256", "完整文件哈希相同", 100)
+    matching("sample-v1", "5 段采样内容哈希相同", 70)
+    matching("frames-v1", "旧版预览帧序列完全相同", 50)
+
+    // A provider-scoped document ID survives a changed presentation size or
+    // version. It remains reviewable because providers may reuse references.
+    val providerIds = videos.entries.groupBy { (_, video) ->
+        if (video.mediaId.isBlank()) "" else video.account + "\u0000" + video.mediaId
+    }
+    for ((identity, files) in providerIds) {
+        if (identity.isEmpty()) continue
+        for (left in files.indices) for (right in left + 1 until files.size) {
+            add(files[left].key, files[right].key, "同一来源媒体 ID 一致", 90)
+        }
+    }
+
+    val visual = videos.entries.mapNotNull { (file, video) ->
+        fingerprints[file]?.get("frames-v2")?.let { value ->
+            val signature = frameSignature(value)
+            if (signature.size >= 2) Pair(file, signature) else null
+        }
+    }
+    for (left in visual.indices) for (right in left + 1 until visual.size) {
+        val first = visual[left]
+        val second = visual[right]
+        val shared = first.second.keys.intersect(second.second.keys)
+        if (shared.size < 2) continue
+        val matches = shared.count { index ->
+            java.lang.Long.bitCount(first.second.getValue(index) xor second.second.getValue(index)) <= 12
+        }
+        if (matches < 2 || matches * 4 < shared.size * 3) continue
+        val a = videos.getValue(first.first)
+        val b = videos.getValue(second.first)
+        val corroboration = a.size > 0 && a.size == b.size &&
+            a.duration > 0 && a.duration == b.duration
+        val suffix = if (corroboration) "；大小、时长也一致" else ""
+        add(first.first, second.first, "关键帧相似 $matches/${shared.size}$suffix", 60 + matches * 5)
+    }
+
+    return evidence.entries
+        .filter { it.key !in suppressed }
+        .mapNotNull { (key, proof) ->
+            val first = videos[key.first] ?: return@mapNotNull null
+            val second = videos[key.second] ?: return@mapNotNull null
+            Triple(
+                Candidate(
+                    first,
+                    second,
+                    proof.reason,
+                    clusters[key.first] == clusters[key.second]
+                ),
+                proof.score,
+                key
+            )
+        }
+        .sortedWith(compareByDescending<Triple<Candidate, Int, PairKey>> { it.second }
+            .thenBy { it.first.first.rowId }.thenBy { it.first.second.rowId })
+        .take(limit.coerceAtLeast(0))
+        .map { it.first }
+}
+
+private fun frameSignature(value: String): Map<Int, Long> = buildMap {
+    for (entry in value.split('|')) {
+        val separator = entry.indexOf(':')
+        if (separator <= 0) continue
+        val index = entry.substring(0, separator).toIntOrNull() ?: continue
+        val hash = runCatching {
+            java.lang.Long.parseUnsignedLong(entry.substring(separator + 1), 16)
+        }.getOrNull() ?: continue
+        put(index, hash)
     }
 }

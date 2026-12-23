@@ -16,18 +16,73 @@ import okhttp3.Request
  * Per-play local origin shared by Media3, preview decoders and mpv.
  * A random path grants access to exactly one active item for the lifetime of the lease.
  */
+internal class AdaptiveWindow(limit: Int) {
+    private var maximum = limit.coerceIn(1, MAX_DOWNLOAD_LANES)
+    private var threshold = maximum
+    private var acknowledged = 0
+
+    @Volatile var current: Int = 1
+        private set
+
+    @Synchronized
+    fun maximum(value: Int) {
+        maximum = value.coerceIn(1, MAX_DOWNLOAD_LANES)
+        threshold = maximum
+        acknowledged = 0
+        if (current > maximum) current = maximum
+    }
+
+    @Synchronized
+    fun reset() {
+        current = 1
+        threshold = maximum
+        acknowledged = 0
+    }
+
+    /**
+     * Grow once per window, following TCP slow start followed by AIMD
+     * congestion avoidance (RFC 5681). A chunk is the acknowledgement.
+     */
+    @Synchronized
+    fun succeeded() {
+        if (current >= maximum) {
+            acknowledged = 0
+            return
+        }
+        acknowledged++
+        if (acknowledged < current) return
+        acknowledged = 0
+        current = if (current < threshold) {
+            minOf(maximum, current * 2)
+        } else {
+            minOf(maximum, current + 1)
+        }
+    }
+
+    /** A failed range is a congestion signal; drop multiplicatively to at most half. */
+    @Synchronized
+    fun failed() {
+        current = (current / 2).coerceAtLeast(1)
+        threshold = current
+        acknowledged = 0
+    }
+}
+
 class Bridge(
     private val cache: RangeCache,
-    private val personalReader: ((Video, String, Long, ReadTicket) -> Chunk)? = null
+    private val personalReader: ((Video, String, Long, Int, ReadTicket) -> ByteArray)? = null
 ) : Closeable {
     private val server = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
     private val clients = Executors.newFixedThreadPool(6)
-    private val segments = Executors.newFixedThreadPool(4)
+    private val segments = Executors.newFixedThreadPool(MAX_DOWNLOAD_LANES)
+    private val window = AdaptiveWindow(MAX_DOWNLOAD_LANES)
     @Volatile var parallelism: Int = 1
         set(value) {
-            require(value == 1 || value == 2 || value == 4)
+            require(value in 1..MAX_DOWNLOAD_LANES)
             field = value
+            window.maximum(value)
         }
+    val activeParallelism: Int get() = window.current
     private val open = ConcurrentHashMap<String, Lease>()
 
     inner class Lease internal constructor(
@@ -62,6 +117,7 @@ class Bridge(
     }
 
     fun lease(video: Video, source: String, ticket: ReadTicket = ReadTicket(), sequential: Boolean = true): Lease {
+        if (sequential) window.reset()
         val key = newId() + "/" + video.fileId + ".mp4"
         return Lease(key, video, source, ticket, sequential).also { open[key] = it }
     }
@@ -71,9 +127,21 @@ class Bridge(
             return cache.read(lease.video, lease.source, offset, lease.ticket)
         }
         val reader = personalReader ?: throw IOException("未配置个人来源读取器")
-        val amount = minOf(BLOCK.toLong(), lease.video.size - offset).coerceAtLeast(1)
-        lease.ticket.reserve(amount)
-        return reader(lease.video, lease.source, offset, lease.ticket)
+        return cache.readDirect(lease.video, lease.source, offset, lease.ticket) { start, amount, ticket ->
+            reader(lease.video, lease.source, start, amount, ticket)
+        }
+    }
+
+    private fun blockSize(lease: Lease): Long =
+        if (lease.source.startsWith("tato:")) PERSONAL_BLOCK.toLong() else BLOCK.toLong()
+
+    private fun trackedRead(lease: Lease, offset: Long): Chunk = try {
+        read(lease, offset).also {
+            if (lease.allowSequential) window.succeeded()
+        }
+    } catch (error: IOException) {
+        if (lease.allowSequential && !lease.ticket.cancelled) window.failed()
+        throw error
     }
 
     private fun handle(socket: Socket) {
@@ -102,7 +170,7 @@ class Bridge(
         try {
             lease.ticket.checkActive()
             var chunk = try {
-                read(lease, span.start)
+                trackedRead(lease, span.start)
             } catch (_: SequentialOnly) {
                 if (span.start != 0L || !lease.allowSequential) return header("416 Range Not Satisfiable")
                 return sequential(socket, lease, fields[0] == "HEAD")
@@ -124,13 +192,15 @@ class Bridge(
             while (cursor <= end) {
                 lease.ticket.checkActive()
                 // Only pipeline an established ranged stream. A preview never expands its budget.
-                val lanes = if (lease.allowSequential) parallelism else 1
+                val lanes = if (lease.allowSequential) window.current else 1
                 while (lanes > 1 && upcoming <= end && pending.size < lanes) {
                     val offset = upcoming
                     pending.addLast(segments.submit<Chunk> {
-                        read(lease, offset)
+                        trackedRead(lease, offset)
                     })
-                    upcoming += minOf(BLOCK.toLong(), total - offset)
+                    // Tato's transport maximum is slightly below 256 KiB. Scheduling
+                    // with the wrong stride overlaps adjacent cached blocks.
+                    upcoming += minOf(blockSize(lease), total - offset)
                 }
                 val innerOffset = (cursor - chunk.start).toInt()
                 val length = minOf((chunk.bytes.size - innerOffset).toLong(), end - cursor + 1).toInt()
@@ -139,7 +209,7 @@ class Bridge(
                 cursor += length
                 if (cursor <= end) {
                     if (pending.isEmpty()) {
-                        chunk = read(lease, cursor)
+                        chunk = trackedRead(lease, cursor)
                         upcoming = chunk.start + chunk.bytes.size
                     } else {
                         try {

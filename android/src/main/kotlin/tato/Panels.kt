@@ -22,6 +22,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import java.util.UUID
+import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -348,15 +349,26 @@ fun PlaybackSettings(vm: LibraryViewModel, close: () -> Unit) {
                 vm.previewNetwork = key; vm.save("network", key)
             }
         }
-        Text("当前视频分块并发")
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            for (n in listOf(1, 2, 4)) FilterChip(lanes == n, {
+        Text("当前视频最高并发 · " + lanes + " 路")
+        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            for (n in listOf(1, 4, 8, 16, 32, 64)) FilterChip(lanes == n, {
                 lanes = n
                 vm.app.bridge.parallelism = n
                 vm.save("lanes", n.toString())
-            }, label = { Text(n.toString() + " 路") })
+            }, label = { Text("最高 " + n + " 路") })
         }
-        Description("仅对支持分段读取的远程视频生效。弱网卡顿时优先保留当前片的请求。")
+        Slider(
+            value = lanes.toFloat(),
+            onValueChange = {
+                lanes = it.roundToInt().coerceIn(1, MAX_DOWNLOAD_LANES)
+                vm.app.bridge.parallelism = lanes
+            },
+            valueRange = 1f..MAX_DOWNLOAD_LANES.toFloat(),
+            steps = MAX_DOWNLOAD_LANES - 2,
+            onValueChangeFinished = { vm.save("lanes", lanes.toString()) },
+            modifier = Modifier.fillMaxWidth()
+        )
+        Description("可配置 1–64 路。播放从 1 路慢启动到上限，失败时减半；卡顿时优先保留当前片的请求。")
         OutlinedTextField(seconds, { seconds = it.filter(Char::isDigit).take(3) }, label = { Text("有效播放秒数 · 1 到 300") },
             modifier = Modifier.fillMaxWidth(), singleLine = true)
         Description("短于门槛的视频观看 80% 后记为已看。瀑布墙预览不计时。")

@@ -96,7 +96,9 @@ private suspend fun makeStrip(app: RecordApp, video: Video, file: File, ticket: 
         }
         val duration = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()
             ?: video.duration
-        val step = if (duration > 0) minOf(duration / FRAMES, INTERVAL_MS.toLong()) else INTERVAL_MS.toLong()
+        // Sample the whole clip. Fixed early timestamps only described the intro
+        // and could not distinguish videos that later diverged.
+        val step = if (duration > 0) (duration / FRAMES).coerceAtLeast(1) else INTERVAL_MS.toLong()
         val width = 168
         val height = (width / video.ratio).toInt().coerceIn(90, 300)
         val sheet = Bitmap.createBitmap(width, height * FRAMES, Bitmap.Config.RGB_565)
@@ -112,13 +114,13 @@ private suspend fun makeStrip(app: RecordApp, video: Video, file: File, ticket: 
                 val tiny = Bitmap.createScaledBitmap(bitmap, 9, 8, true)
                 val pixels = IntArray(72)
                 tiny.getPixels(pixels, 0, 9, 0, 0, 9, 8)
-                visualHash(pixels)?.let { hashes.add(it) }
+                visualHash(pixels)?.let { hashes.add(index.toString() + ":" + it) }
                 if (tiny !== bitmap) tiny.recycle()
             }
             bitmap.recycle()
         }
-        if (hashes.distinct().size >= 3) app.library.storeFingerprints(
-            listOf(Fingerprint(video.fileId, "frames-v1", hashes.joinToString("-")))
+        if (hashes.size >= 2) app.library.storeFingerprints(
+            listOf(Fingerprint(video.fileId, "frames-v2", hashes.joinToString("|")))
         )
         temp.outputStream().buffered().use { sheet.compress(Bitmap.CompressFormat.JPEG, 80, it) }
         if (temp.renameTo(file)) trimPreviews(app.previewDir)

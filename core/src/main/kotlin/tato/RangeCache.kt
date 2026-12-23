@@ -20,9 +20,13 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 
 const val BLOCK = 256 * 1024
+/** Tato's upload.getFile caps one chunk at 256 KiB minus the protocol envelope. */
+const val PERSONAL_BLOCK = 262_096
+const val MAX_DOWNLOAD_LANES = 64
 private const val FORMAT = 0x54415434
 
 data class Chunk(val start: Long, val total: Long, val bytes: ByteArray, val validator: String = "")
+data class CachedSpan(val start: Long, val end: Long)
 
 class SequentialOnly : IOException("此来源只支持顺序播放")
 class SourceChanged : IOException("媒体已更换，请刷新目录")
@@ -54,7 +58,7 @@ class RangeCache(
         var call: Call? = null
     }
 
-    private val pool = Executors.newFixedThreadPool(5)
+    private val pool = Executors.newFixedThreadPool(MAX_DOWNLOAD_LANES)
     private val inflight = mutableMapOf<String, Transfer>()
     private val validators = ConcurrentHashMap<String, String>()
     private val contentRange = Regex("""bytes (\d+)-(\d+)/(\d+)""")
@@ -85,7 +89,45 @@ class RangeCache(
 
     fun size(): Long = synchronized(disk) { diskBytes }
 
+    /** Byte spans backed by durable blocks, used to draw the seek bar cache. */
+    fun cachedSpans(video: Video): List<CachedSpan> {
+        if (video.size <= 0) return emptyList()
+        val normal = video.fileId + "-"
+        val direct = "direct-" + video.fileId + "-"
+        val spans = synchronized(disk) {
+            files().mapNotNull { file ->
+                val choice = when {
+                    file.name.startsWith(direct) -> direct to PERSONAL_BLOCK.toLong()
+                    file.name.startsWith(normal) -> normal to BLOCK.toLong()
+                    else -> return@mapNotNull null
+                }
+                if (file.length() <= 32) return@mapNotNull null
+                val start = file.name.removePrefix(choice.first).removeSuffix(".block").toLongOrNull()
+                    ?: return@mapNotNull null
+                if (start < 0 || start >= video.size) return@mapNotNull null
+                CachedSpan(start, minOf(video.size, start + choice.second))
+            }.sortedBy { it.start }
+        }
+        if (spans.size < 2) return spans
+        val merged = mutableListOf<CachedSpan>()
+        for (span in spans) {
+            val last = merged.lastOrNull()
+            if (last != null && span.start <= last.end) {
+                merged[merged.lastIndex] = CachedSpan(last.start, maxOf(last.end, span.end))
+            } else {
+                merged.add(span)
+            }
+        }
+        return merged
+    }
+
     fun cached(video: Video, offset: Long): Chunk? {
+        val directStart = offset / PERSONAL_BLOCK * PERSONAL_BLOCK
+        load(
+            File(folder, "direct-" + video.fileId + "-" + directStart + ".block"),
+            directStart,
+            PERSONAL_BLOCK
+        )?.let { return it }
         val start = offset / BLOCK * BLOCK
         return load(File(folder, video.fileId + "-" + start + ".block"), start)
     }
@@ -97,14 +139,15 @@ class RangeCache(
         validators.clear()
     }
 
-    private fun load(file: File, start: Long): Chunk? = synchronized(disk) {
+    private fun load(file: File, start: Long, expectedLimit: Int = BLOCK): Chunk? = synchronized(disk) {
         if (!file.isFile) return null
         try {
             DataInputStream(file.inputStream().buffered()).use { input ->
                 val magic = input.readInt()
                 val length = input.readLong()
                 val size = input.readInt()
-                if (magic != FORMAT || size !in 1..BLOCK || size.toLong() != minOf(BLOCK.toLong(), length - start)) {
+                if (magic != FORMAT || size !in 1..expectedLimit ||
+                    size.toLong() != minOf(expectedLimit.toLong(), length - start)) {
                     throw IOException("缓存头无效")
                 }
                 val etag = input.readUTF()
@@ -112,7 +155,12 @@ class RangeCache(
                 val data = ByteArray(size)
                 input.readFully(data)
                 if (java.util.zip.CRC32().apply { update(data) }.value != checksum) throw IOException("缓存块损坏")
-                val id = file.name.substringBefore('-')
+                val name = file.name.removeSuffix(".block")
+                val id = if (name.startsWith("direct-")) {
+                    name.removePrefix("direct-").substringBefore('-')
+                } else {
+                    name.substringBefore('-')
+                }
                 val previous = validators.putIfAbsent(id, etag)
                 if (previous != null && previous != etag) throw IOException("缓存版本变化")
                 file.setLastModified(System.currentTimeMillis())
@@ -207,6 +255,77 @@ class RangeCache(
                     inflight.remove(key, task)
                     task.call?.cancel()
                 }
+            }
+        }
+    }
+
+    /**
+     * Cache a source that does not expose HTTP ranges (currently Tato documents).
+     * Blocks are persistent, shared across reopenings, deduplicated while in flight,
+     * and aligned to the source's actual maximum response size.
+     */
+    fun readDirect(
+        video: Video,
+        address: String,
+        offset: Long,
+        ticket: ReadTicket = ReadTicket(),
+        fetch: (start: Long, amount: Int, ticket: ReadTicket) -> ByteArray
+    ): Chunk {
+        require(offset >= 0 && offset < Long.MAX_VALUE - PERSONAL_BLOCK)
+        require(video.size > 0)
+        ticket.checkActive()
+        val start = offset / PERSONAL_BLOCK * PERSONAL_BLOCK
+        val key = "direct-" + video.fileId + "-" + start
+        val file = File(folder, "$key.block")
+        val task = synchronized(inflight) {
+            val existing = inflight[key]
+            if (existing != null) {
+                existing.readers++
+                existing
+            } else {
+                val cached = load(file, start, PERSONAL_BLOCK)
+                if (cached != null) return cached
+                val epoch = synchronized(disk) { cacheEpoch }
+                val created = Transfer()
+                val amount = minOf(PERSONAL_BLOCK.toLong(), video.size - start)
+                require(amount > 0)
+                ticket.reserve(amount)
+                created.readers = 1
+                inflight[key] = created
+                pool.execute {
+                    try {
+                        val bytes = fetch(start, amount.toInt(), ticket)
+                        if (bytes.size.toLong() != amount) throw IOException("个人来源返回的视频块长度不符")
+                        val chunk = Chunk(start, video.size, bytes, "direct:" + address + ":" + video.version)
+                        save(file, chunk, epoch)
+                        created.result.complete(chunk)
+                    } catch (error: Exception) {
+                        created.result.completeExceptionally(error)
+                    } finally {
+                        synchronized(inflight) { inflight.remove(key, created) }
+                    }
+                }
+                created
+            }
+        }
+        try {
+            while (true) {
+                ticket.checkActive()
+                try {
+                    return task.result.get(60, TimeUnit.MILLISECONDS)
+                } catch (_: TimeoutException) {
+                    continue
+                }
+            }
+        } catch (error: ExecutionException) {
+            throw error.cause as? IOException ?: IOException("读取个人来源视频片段失败")
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            throw InterruptedIOException("已取消")
+        } finally {
+            synchronized(inflight) {
+                task.readers--
+                if (task.readers == 0 && !task.result.isDone) inflight.remove(key, task)
             }
         }
     }
