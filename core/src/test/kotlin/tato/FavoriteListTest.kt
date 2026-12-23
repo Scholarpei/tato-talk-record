@@ -51,6 +51,76 @@ class FavoriteListTest {
         }
     }
 
+    @Test fun offlineSaveToADeletedListRemainsRemovableInDefault() {
+        for (deleteFirst in listOf(true, false)) {
+            Library(":memory:").use { phone ->
+                Library(":memory:").use { pc ->
+                    phone.ingest(items)
+                    val trip = phone.saveList("旅途")
+                    val other = phone.saveList("待整理", include = listOf(second.fileId))
+                    val initial = phone.pending().mapIndexed { i, c -> Confirmed(i + 1L, c) }
+                    for (db in listOf(phone, pc)) db.accept("sync", initial)
+                    phone.deleteList(trip)
+                    pc.changeLists(listOf(first.fileId, second.fileId), mapOf(trip to true))
+                    val batch = if (deleteFirst) phone.pending() + pc.pending() else pc.pending() + phone.pending()
+                    val records = batch.mapIndexed { i, c -> Confirmed(initial.size + i + 1L, c) }
+                    for (db in listOf(phone, pc)) {
+                        for (record in records) db.accept("sync", listOf(record))
+                        db.accept("sync", records)
+                        assertEquals(setOf(DEFAULT_LIST), db.savedIn(first.fileId))
+                        assertEquals(setOf(other), db.savedIn(second.fileId))
+                        assertEquals(2, db.page(Browse(Filter.FAVORITE)).items.size)
+                        db.changeLists(listOf(first.fileId), mapOf(DEFAULT_LIST to false))
+                        db.changeLists(listOf(second.fileId), mapOf(other to false))
+                        db.act(listOf(first.fileId, second.fileId), Action.WATCH)
+                        assertTrue(db.page(Browse(Filter.FAVORITE)).items.isEmpty())
+                    }
+                }
+            }
+        }
+    }
+
+    @Test fun replacingTheLastSourceKeepsTheOriginalFavoriteVisible() = Library(":memory:").use { db ->
+        db.ingest(listOf(Item(first)))
+        val trip = db.saveList("旅途", include = listOf(first.fileId))
+        db.ingest(listOf(Item(first.copy(edited = 2, mediaId = "new"))))
+        assertFalse(db.page().items.single().favorite)
+        val query = Browse(Filter.FAVORITE, listId = trip)
+        val archived = db.page(query).items.single()
+        assertEquals(first.fileId, archived.video.fileId)
+        assertTrue(archived.video.unavailable)
+        assertFalse(archived.playable)
+        assertTrue(db.page(query.copy(availableOnly = true)).items.isEmpty())
+        assertEquals(1, db.lists().single { it.id == trip }.count)
+        db.ingest(listOf(Item(copy)))
+        assertEquals(copy, db.page(query).items.single().video)
+    }
+
+    @Test fun listFiltersCalendarAndPlaybackPositionStayConsistent() = Library(":memory:").use { db ->
+        db.ingest(items)
+        val files = listOf(first.fileId, copy.fileId, second.fileId)
+        val trip = db.saveList("旅行", include = files)
+        val other = db.saveList("夜景", include = listOf(first.fileId))
+        val selected = Browse(Filter.FAVORITE, listId = trip)
+        db.record(Event(Action.PROGRESS, first.fileId, 3, value = true, position = 7800, elapsed = 5100, session = "a"))
+        db.saveList("假期", trip)
+        db.changeLists(files, mapOf(other to true))
+        db.changeLists(listOf(first.fileId), mapOf(other to false))
+        assertEquals(2, db.favorites().total)
+        assertEquals(1, db.lists().single { it.id == other }.count)
+        val seen = selected.byWatch(Filter.SEEN)
+        val fresh = selected.byWatch(Filter.FRESH)
+        assertEquals(selected, seen.clearFilters())
+        assertEquals(7800L, db.page(seen).items.single().position)
+        assertEquals(second.fileId, db.page(fresh).items.single().video.fileId)
+        assertEquals(DayCount(1, 1), db.calendar(fresh, java.time.YearMonth.of(1970, 1), java.time.ZoneOffset.UTC)[1])
+        db.deleteList(trip)
+        val prior = db.page(Browse(Filter.FAVORITE, listId = DEFAULT_LIST)).items.single()
+        assertTrue(prior.watched)
+        assertEquals(7800L, prior.position)
+        assertEquals(setOf(other), db.savedIn(second.fileId))
+    }
+
     @Test fun versionOneFavoritesMigrateWithoutReimport() {
         val path = Files.createTempFile("tato-list", ".db")
         try {

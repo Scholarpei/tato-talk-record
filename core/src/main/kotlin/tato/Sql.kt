@@ -82,7 +82,7 @@ internal class Sql(path: String) : AutoCloseable {
         exec("PRAGMA journal_mode=WAL")
         exec("PRAGMA foreign_keys=ON")
         val version = number("PRAGMA user_version").toInt()
-        require(version in 0..3) { "请更新客户端后再打开此版本的目录" }
+        require(version in 0..4) { "请更新客户端后再打开此版本的目录" }
         if (version < 2) transaction {
             if (version == 0) for (statement in schema) exec(statement)
             exec("CREATE TABLE lists(id TEXT PRIMARY KEY,title TEXT NOT NULL,deleted INTEGER NOT NULL)")
@@ -99,6 +99,10 @@ internal class Sql(path: String) : AutoCloseable {
             exec("CREATE INDEX IF NOT EXISTS file_order ON clips(file,active,sent,id)")
             exec("DROP INDEX IF EXISTS clips_file")
             exec("PRAGMA user_version=3")
+        }
+        if (version < 4) transaction {
+            rows("SELECT id FROM lists WHERE deleted=1") { getText(0) }.forEach(::reconcileDeletedList)
+            exec("PRAGMA user_version=4")
         }
     }
 

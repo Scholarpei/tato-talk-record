@@ -240,6 +240,15 @@ fun CardActions(vm: LibraryViewModel, card: Card, close: () -> Unit, choose: (()
 fun FilterSheet(vm: LibraryViewModel, close: () -> Unit) {
     var filter by remember { mutableStateOf(vm.query) }
     Panel("筛选与排序", close) {
+        if (filter.filter == Filter.FAVORITE || filter.filter == Filter.LATER) {
+            Text("观看状态")
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                for (state in listOf(Filter.ALL, Filter.FRESH, Filter.SEEN)) {
+                    FilterChip(filter.watchFilter == state, { filter = filter.byWatch(state) },
+                        label = { Text(state.label) })
+                }
+            }
+        }
         Option(Icons.Outlined.ArrowDownward, "最新优先", selected = !filter.oldest) { filter = filter.copy(oldest = false) }
         Option(Icons.Outlined.ArrowUpward, "最早优先", selected = filter.oldest) { filter = filter.copy(oldest = true) }
         Text("视频时长")
@@ -258,7 +267,7 @@ fun FilterSheet(vm: LibraryViewModel, close: () -> Unit) {
         }
         Row {
             Button(onClick = { vm.reload(filter, true); close() }) { Text("应用筛选") }
-            TextButton(onClick = { vm.reload(Browse(), true); close() }) { Text("全部清除") }
+            TextButton(onClick = { vm.reload(filter.clearFilters(), true); close() }) { Text("清除筛选") }
         }
     }
 }

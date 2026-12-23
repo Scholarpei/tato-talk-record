@@ -79,11 +79,39 @@ internal fun Sql.refreshFile(file: String) {
     }
     exec("DELETE FROM saves WHERE file=?", file)
     for (list in favoriteLists) exec("INSERT INTO saves VALUES(?,?)", file, list)
+    if (favoriteLists.isNotEmpty() && DEFAULT_LIST !in favoriteLists) recoverOrphan(file)
     exec(
         "INSERT OR REPLACE INTO state VALUES(?,?,?,?,?,?,?,?,?,?)",
         file, epoch, watched, disliked, DEFAULT_LIST in favoriteLists, later, position, completed, played, tags
     )
     refreshCluster(clusterOf(file))
+}
+
+// A second device can save into a list without knowing it was deleted. Rebuild the
+// fallback from the ordered log, including a later explicit removal from Default.
+// A derived membership must not enqueue a new operation on every receiving device.
+private fun Sql.recoverOrphan(file: String) {
+    if (number("""SELECT EXISTS(SELECT 1 FROM saves s JOIN lists l ON s.list=l.id
+        WHERE s.file=? AND l.deleted=0)""", file) == 1L) return
+    val keep = number(
+        """SELECT CASE WHEN type='list' THEN 1 ELSE json_extract(data,'$.value') END FROM log
+           WHERE (type='event' AND entity=? AND json_extract(data,'$.action')='FAVORITE')
+              OR (type='list' AND entity IN (SELECT list FROM saves WHERE file=?)
+                  AND json_extract(data,'$.deleted')=1)
+           ORDER BY seq IS NULL DESC,seq DESC,local_id DESC LIMIT 1""", file, file
+    )
+    if (keep == 1L) exec("INSERT INTO saves VALUES(?,?)", file, DEFAULT_LIST)
+}
+
+internal fun Sql.reconcileDeletedList(id: String) {
+    val affected = rows("SELECT file FROM saves WHERE list=?", id) { getText(0) }
+    for (file in affected) {
+        // Explicit default memberships come from the event log. Only recompute
+        // fallbacks, which may change when a pending delete receives its sequence.
+        if (number("SELECT favorite FROM state WHERE file=?", file) != 0L) continue
+        exec("DELETE FROM saves WHERE file=? AND list=?", file, DEFAULT_LIST)
+        recoverOrphan(file)
+    }
 }
 
 internal fun Sql.clusterOf(file: String): String =

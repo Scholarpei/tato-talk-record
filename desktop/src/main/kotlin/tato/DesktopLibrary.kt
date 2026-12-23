@@ -12,7 +12,10 @@ class DesktopLibrary(val store: DesktopStore, val scope: CoroutineScope) {
     val cards = mutableStateListOf<Card>()
     var dialogs by mutableStateOf(emptyList<Dialog>())
     var groups by mutableStateOf(emptyList<Folder>())
-    var lists by mutableStateOf(library.lists())
+    var overview by mutableStateOf(library.favorites())
+    val lists get() = overview.lists
+    val chosen = mutableStateMapOf<String, Card>()
+    var saving by mutableStateOf<List<Card>>(emptyList())
     var filter by mutableStateOf(Browse())
     var status by mutableStateOf("")
     var prompt by mutableStateOf("")
@@ -51,6 +54,7 @@ class DesktopLibrary(val store: DesktopStore, val scope: CoroutineScope) {
     fun load(query: Browse = filter, append: Boolean = false) {
         if (append && (loading?.isActive == true || next == null)) return
         val anchor = if (append) next else null
+        if (query != filter) chosen.clear()
         filter = query
         loading?.cancel()
         loading = scope.launch {
@@ -63,9 +67,10 @@ class DesktopLibrary(val store: DesktopStore, val scope: CoroutineScope) {
             next = page.next
             if (anchor == null) {
                 refreshDialogs()
-                val extra = withContext(Dispatchers.IO) { library.folders() to library.lists() }
+                val extra = withContext(Dispatchers.IO) { library.folders() to library.favorites() }
                 groups = extra.first
-                lists = extra.second
+                overview = extra.second
+                if (query.listId.isNotBlank() && lists.none { it.id == query.listId }) load(query.copy(listId = ""))
             }
         }
     }
@@ -181,32 +186,43 @@ class DesktopLibrary(val store: DesktopStore, val scope: CoroutineScope) {
                 Action.WATCH -> old.copy(watched = true)
                 Action.DISLIKE -> old.copy(watched = true, disliked = true)
                 Action.RESET -> old.copy(watched = false, disliked = false, position = 0, completed = false)
-                Action.FAVORITE -> old.copy(favorite = value)
                 Action.LATER -> old.copy(later = value)
                 Action.TAGS -> old.copy(tags = text)
                 else -> old
             }
         }
         if (action == Action.WATCH || action == Action.RESET || action == Action.DISLIKE) refreshDialogs()
+        reconcileWall()
         if (index >= 0 && playerIndex == index && action == Action.DISLIKE) advance(1)
     }
 
-    fun favorites(card: Card? = null) {
-        selected = card
-        lists = library.lists()
+    fun favorites(targets: Collection<Card> = emptyList()) {
+        saving = targets.distinctBy { it.groupId }
+        overview = library.favorites()
         prompt = "lists"
     }
 
-    fun saveMemberships(card: Card, edits: Map<String, Boolean>) {
-        library.changeLists(listOf(card.video.fileId), edits)
-        lists = library.lists()
-        val favorite = library.savedIn(card.video.fileId).isNotEmpty()
-        for (i in cards.indices) if (cards[i].groupId == card.groupId) {
-            cards[i] = cards[i].copy(favorite = favorite)
+    fun saveMemberships(targets: List<Card>, edits: Map<String, Boolean>) {
+        val states = library.changeLists(targets.map { it.video.fileId }, edits)
+        overview = library.favorites()
+        for (i in cards.indices) {
+            val updated = states[cards[i].groupId] ?: continue
+            cards[i] = cards[i].copy(listIds = updated)
         }
+        chosen.clear()
+        saving = emptyList()
         prompt = ""
-        if (playerIndex < 0 && filter.filter == Filter.FAVORITE) load()
+        reconcileWall()
         synchronize()
+    }
+
+    private fun reconcileWall() {
+        if (playerIndex >= 0) return
+        val removed = cards.filterNot(filter::matchesState).toSet()
+        if (removed.isNotEmpty()) {
+            cards.removeAll(removed)
+            if (cards.size < 24) load(append = true)
+        }
     }
 
     fun play(index: Int) {
@@ -237,5 +253,6 @@ class DesktopLibrary(val store: DesktopStore, val scope: CoroutineScope) {
         playerIndex = -1
         fullscreen = false
         store.media.prioritizePlayback()
+        reconcileWall()
     }
 }

@@ -272,6 +272,9 @@ class Library(private val path: String) : AutoCloseable {
     ) { FavoriteList(getText(0), getText(1), count = getInt(2)) }
 
     @Synchronized
+    fun favorites() = FavoriteOverview(lists(), db.number("SELECT COUNT(DISTINCT cluster) FROM saved").toInt())
+
+    @Synchronized
     fun savedIn(file: String): Set<String> = db.rows(
         "SELECT DISTINCT list FROM saved WHERE cluster=?", db.clusterOf(file)
     ) { getText(0) }.toSet()
@@ -282,16 +285,18 @@ class Library(private val path: String) : AutoCloseable {
             format.decodeFromString<FavoriteList>(getText(0))
         }
         val latest = changes.last()
-        db.exec("INSERT OR REPLACE INTO lists VALUES(?,?,?)", id, latest.title, changes.any { it.deleted })
+        val deleted = changes.any { it.deleted }
+        db.exec("INSERT OR REPLACE INTO lists VALUES(?,?,?)", id, latest.title, deleted)
+        if (deleted) db.reconcileDeletedList(id)
     }
 
     @Synchronized
     fun saveList(title: String, id: String? = null, include: Collection<String> = emptyList()): String = db.transaction {
         val name = title.trim()
         require(name.length in 1..50 && name.none(Char::isISOControl)) { "名称请填写 1 至 50 个字符" }
-        val all = lists()
-        require(id == null || (id != DEFAULT_LIST && all.any { it.id == id })) { "收藏夹已被删除" }
-        require(all.none { it.id != id && it.title.equals(name, ignoreCase = true) }) { "已有同名收藏夹" }
+        val all = db.rows("SELECT id,title FROM lists WHERE deleted=0") { getText(0) to getText(1) }
+        require(id == null || (id != DEFAULT_LIST && all.any { it.first == id })) { "收藏夹已被删除" }
+        require(all.none { it.first != id && it.second.equals(name, ignoreCase = true) }) { "已有同名收藏夹" }
         val key = id ?: newId()
         add("list", format.encodeToString(FavoriteList(key, name)), key)
         replayList(key)
@@ -301,12 +306,15 @@ class Library(private val path: String) : AutoCloseable {
 
     @Synchronized
     fun changeLists(files: Collection<String>, edits: Map<String, Boolean>) = db.transaction {
-        val active = lists().map { it.id }.toSet()
+        val active = db.rows("SELECT id FROM lists WHERE deleted=0") { getText(0) }.toSet()
         require(active.containsAll(edits.keys)) { "收藏夹已被删除，请刷新" }
+        val groups = files.mapTo(linkedSetOf(), db::clusterOf)
+        val current = groups.associateWith(::savedIn)
         for ((listId, target) in edits) {
-            val affected = files.distinctBy(db::clusterOf).filter { (listId in savedIn(it)) != target }
+            val affected = groups.filter { (listId in current.getValue(it)) != target }
             if (affected.isNotEmpty()) act(affected, Action.FAVORITE, target, listId)
         }
+        groups.associateWith(::savedIn)
     }
 
     @Synchronized

@@ -169,7 +169,7 @@ fun DesktopPlayer(vm: DesktopLibrary) {
             TextButton(onClick = { vm.action(card, if (card.watched) Action.RESET else Action.WATCH) }) {
                 Text(if (card.watched) "标为未看" else "标为已看")
             }
-            TextButton(onClick = { vm.favorites(card) }) {
+            TextButton(onClick = { vm.favorites(listOf(card)) }) {
                 Text(if (card.favorite) "编辑收藏夹" else "收藏到…")
             }
             Button(onClick = { vm.action(card, Action.DISLIKE) }) { Text("不感兴趣 · S") }

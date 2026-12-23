@@ -32,7 +32,7 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         private set
     var dialogs by mutableStateOf<List<Dialog>>(emptyList())
     var groups by mutableStateOf<List<Folder>>(emptyList())
-    var collections by mutableStateOf<List<FavoriteList>>(emptyList())
+    var favorites by mutableStateOf(FavoriteOverview())
     var saving by mutableStateOf<List<Card>?>(null)
     var manageLists by mutableStateOf(false)
     var preview by mutableStateOf<ImportPreview?>(null)
@@ -136,9 +136,12 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
                 wallReady = true
                 refreshDialogs()
                 refreshDetails = viewModelScope.launch {
-                    val extra = withContext(Dispatchers.IO) { library.folders() to library.lists() }
+                    val extra = withContext(Dispatchers.IO) { library.folders() to library.favorites() }
                     groups = extra.first
-                    collections = extra.second
+                    favorites = extra.second
+                    if (query.listId.isNotBlank() && favorites.lists.none { it.id == query.listId }) {
+                        reload(query.copy(listId = ""), true)
+                    }
                 }
             } finally {
                 if (isActive && task == coroutineContext[Job]) loading = false
@@ -159,6 +162,20 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
             } finally {
                 if (isActive) loading = false
             }
+        }
+    }
+
+    fun leavePlayer() {
+        playback = null
+        reconcileWall()
+    }
+
+    private fun reconcileWall() {
+        if (playback != null || !wallReady) return
+        val removed = cards.filterNot(query::matchesState).toSet()
+        if (removed.isNotEmpty()) {
+            cards.removeAll(removed)
+            if (cards.size < 24) more()
         }
     }
 
@@ -330,18 +347,24 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
                 Action.WATCH -> c.copy(watched = true)
                 Action.RESET -> c.copy(watched = false, disliked = false, position = 0, completed = false)
                 Action.DISLIKE -> c.copy(watched = true, disliked = true)
-                Action.FAVORITE -> c.copy(favorite = value)
                 Action.LATER -> c.copy(later = value)
                 Action.TAGS -> c.copy(tags = text)
                 else -> c
             }
             for (i in cards.indices) if (cards[i].groupId in ids) cards[i] = transform(cards[i])
             if (action == Action.WATCH || action == Action.RESET || action == Action.DISLIKE) refreshDialogs()
+            reconcileWall()
             onDone()
             if (action == Action.DISLIKE) notice("已标记看过并跳过") {
                 viewModelScope.launch {
                     withContext(Dispatchers.IO) { library.undoDislike(result); app.enqueueSync() }
-                    reload()
+                    if (playback == null) reload() else {
+                        for (i in cards.indices) {
+                            val original = items.firstOrNull { it.groupId == cards[i].groupId } ?: continue
+                            cards[i] = cards[i].copy(watched = original.watched, disliked = original.disliked)
+                        }
+                        refreshDialogs()
+                    }
                 }
             }
         }
@@ -362,6 +385,7 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
                     cards[i] = card.copy(watched = watched, position = event.position, completed = event.completed)
                 } else if (card.groupId == selected.groupId) cards[i] = card.copy(watched = watched)
             }
+            reconcileWall()
         }
     }
 
@@ -371,27 +395,40 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun updateLists(selected: List<Card>, edits: Map<String, Boolean>) {
+        if (edits.isEmpty()) {
+            saving = null
+            return
+        }
         val targets = selected.distinctBy { it.groupId }
         viewModelScope.launch {
             try {
-                val states = withContext(Dispatchers.IO) {
-                    library.changeLists(targets.map { it.video.fileId }, edits)
+                val (states, overview) = withContext(Dispatchers.IO) {
+                    val states = library.changeLists(targets.map { it.video.fileId }, edits)
                     app.enqueueSync()
-                    targets.associate { it.groupId to library.savedIn(it.video.fileId).isNotEmpty() }
+                    states to library.favorites()
                 }
                 for (index in cards.indices) {
                     val old = cards[index]
                     val saved = states[old.groupId] ?: continue
-                    cards[index] = old.copy(favorite = saved)
+                    cards[index] = old.copy(listIds = saved)
                 }
-                collections = withContext(Dispatchers.IO) { library.lists() }
+                favorites = overview
                 saving = null
-                if (playback == null && (query.filter == Filter.FAVORITE || query.listId.isNotBlank())) reload()
-                notice(if (edits == mapOf(DEFAULT_LIST to true)) "已加入默认收藏" else "收藏夹已更新")
+                reconcileWall()
+                notice(when {
+                    states.values.all { it.isEmpty() } -> "已取消收藏"
+                    edits == mapOf(DEFAULT_LIST to true) -> "已加入默认收藏"
+                    else -> "收藏夹已更新"
+                })
             } catch (_: IllegalArgumentException) {
                 notice("收藏夹已更改，请重新选择")
                 saving = null
-                reload()
+                if (playback == null) reload()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                saving = null
+                notice("收藏保存失败，请重试")
             }
         }
     }

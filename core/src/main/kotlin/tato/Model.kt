@@ -81,7 +81,7 @@ data class Card(
     val video: Video,
     val watched: Boolean,
     val disliked: Boolean,
-    val favorite: Boolean,
+    val listIds: Set<String>,
     val later: Boolean,
     val position: Long,
     val completed: Boolean,
@@ -90,6 +90,7 @@ data class Card(
     val groupId: String,
     val playable: Boolean
 ) {
+    val favorite: Boolean get() = listIds.isNotEmpty()
     val progress: Float get() = when {
         completed -> 1f
         video.duration == 0L -> 0f
@@ -102,6 +103,7 @@ enum class Filter(val label: String) {
     FAVORITE("收藏"), LATER("稍后看"), HISTORY("历史"), SKIPPED("不感兴趣")
 }
 
+@OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
 @Serializable
 data class Browse(
     val filter: Filter = Filter.ALL,
@@ -115,8 +117,48 @@ data class Browse(
     val oldest: Boolean = false,
     val availableOnly: Boolean = false,
     val tag: String = "",
-    val listId: String = ""
-)
+    val listId: String = "",
+    // Keep the serialized key of existing date anchors when no extra filter is set.
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val watched: Boolean? = null
+) {
+    val watchFilter: Filter get() = when (filter) {
+        Filter.SEEN, Filter.FRESH -> filter
+        else -> when (watched) {
+            true -> Filter.SEEN
+            false -> Filter.FRESH
+            null -> Filter.ALL
+        }
+    }
+
+    fun byWatch(state: Filter): Browse {
+        require(state == Filter.ALL || state == Filter.FRESH || state == Filter.SEEN)
+        return when (filter) {
+            Filter.ALL, Filter.FRESH, Filter.SEEN -> copy(filter = state, watched = null)
+            else -> copy(watched = if (state == Filter.ALL) null else state == Filter.SEEN)
+        }
+    }
+
+    fun clearFilters() = Browse(
+        filter = if (filter == Filter.FRESH || filter == Filter.SEEN) Filter.ALL else filter,
+        dialogs = dialogs, originalMessages = originalMessages, listId = listId
+    )
+
+    /** Reconcile membership only when returning to the wall, keeping the playing queue stable. */
+    fun matchesState(card: Card): Boolean {
+        if (listId.isNotEmpty() && listId !in card.listIds) return false
+        if (watched != null && watched != card.watched) return false
+        return when (filter) {
+            Filter.FAVORITE -> card.favorite
+            Filter.LATER -> card.later
+            Filter.FRESH -> !card.watched
+            Filter.SEEN -> card.watched
+            Filter.SKIPPED -> card.disliked
+            Filter.RESUME -> card.position > 0 && !card.completed && !card.disliked
+            else -> true
+        }
+    }
+}
 
 data class Dialog(val id: String, val title: String, val total: Int, val fresh: Int)
 @Serializable
@@ -151,6 +193,8 @@ const val DEFAULT_LIST = "default"
 
 @Serializable
 data class FavoriteList(val id: String, val title: String, val deleted: Boolean = false, val count: Int = 0)
+
+data class FavoriteOverview(val lists: List<FavoriteList> = emptyList(), val total: Int = 0)
 
 @Serializable
 data class Change(

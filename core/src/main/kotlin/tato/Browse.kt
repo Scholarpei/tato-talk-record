@@ -25,40 +25,41 @@ internal fun Sql.monthCounts(query: Browse, month: YearMonth, zone: ZoneId): Map
         args.add(from)
         args.add(until)
     }
-    val filters = mutableListOf("c.active=1")
-    if (query.dialogs.isNotEmpty()) {
-        filters.add("c.dialog IN (" + query.dialogs.joinToString { "?" } + ")")
-        args.addAll(query.dialogs)
-    }
-    if (query.listId.isNotEmpty()) {
-        filters.add("f.cluster IN (SELECT cluster FROM saved WHERE list=?)")
-        args.add(query.listId)
-    }
-    if (query.filter == Filter.FAVORITE) filters.add("f.cluster IN (SELECT cluster FROM saved)")
-    if (query.filter == Filter.LATER) filters.add("s.later=1")
-    if (query.availableOnly) filters.add("c.unavailable=0")
+    val filters = sourceFilters(query, args, includeDates = false)
+    filters.addAll(stateFilters(query, args))
+    val resumeJoin = if (query.filter == Filter.RESUME) "JOIN state p ON p.file=c.file" else ""
     val identity = if (query.originalMessages) "c.id" else "f.cluster"
     return rows("""
         WITH calendar(day,start,finish) AS (VALUES $ranges)
         SELECT day,COUNT(DISTINCT $identity),COUNT(DISTINCT CASE WHEN COALESCE(s.watched,0)=0 THEN $identity END)
         FROM calendar CROSS JOIN clips c INDEXED BY clips_date
         JOIN files f ON f.id=c.file LEFT JOIN shared s ON s.cluster=f.cluster
+        $resumeJoin
         WHERE c.sent>=calendar.start AND c.sent<calendar.finish AND ${filters.joinToString(" AND ")}
         GROUP BY calendar.day
     """, *args.toTypedArray()) { getInt(0) to DayCount(getInt(1), getInt(2)) }.toMap()
 }
 
-internal fun Sql.selectCards(query: Browse, cursor: PageKey?, count: Int): CardPage {
-    val args = mutableListOf<Any?>()
+private fun sourceFilters(query: Browse, args: MutableList<Any?>, includeDates: Boolean): MutableList<String> {
     val predicates = mutableListOf<String>()
-    val history = query.filter == Filter.HISTORY
-    if (!history) predicates.add("c.active=1")
+    val saved = query.filter == Filter.FAVORITE || query.listId.isNotBlank()
+    when {
+        query.availableOnly -> predicates.add("c.active=1 AND c.unavailable=0")
+        saved -> {
+            // If the original message was edited to a different video, keep the old
+            // favorite as unavailable until another active source for it appears.
+            predicates.add("""c.active IN (0,1) AND (c.active=1 OR NOT EXISTS (
+                SELECT 1 FROM clips live WHERE live.file=c.file AND live.active=1
+            ))""")
+        }
+        query.filter != Filter.HISTORY -> predicates.add("c.active=1")
+        else -> predicates.add("c.active IN (0,1)")
+    }
     if (query.dialogs.isNotEmpty()) {
         predicates.add("c.dialog IN (" + query.dialogs.joinToString { "?" } + ")")
         args.addAll(query.dialogs)
     }
-    if (query.availableOnly) predicates.add("c.unavailable=0")
-    if (query.since != 0L || query.until != Long.MAX_VALUE) {
+    if (includeDates && (query.since != 0L || query.until != Long.MAX_VALUE)) {
         predicates.add("c.sent>=? AND c.sent<?")
         args.add(query.since)
         args.add(query.until)
@@ -72,8 +73,11 @@ internal fun Sql.selectCards(query: Browse, cursor: PageKey?, count: Int): CardP
         predicates.add("instr(c.haystack,?)>0")
         args.add(term)
     }
-    val sourceConditions = predicates.joinToString(" AND ")
-    val sourceArgs = args.toList()
+    return predicates
+}
+
+private fun stateFilters(query: Browse, args: MutableList<Any?>): List<String> {
+    val predicates = mutableListOf<String>()
     if (query.tag.isNotBlank()) {
         predicates.add("instr(','||s.tags||',',?)>0")
         args.add("," + query.tag.trim() + ",")
@@ -81,17 +85,31 @@ internal fun Sql.selectCards(query: Browse, cursor: PageKey?, count: Int): CardP
     if (query.listId.isNotBlank()) {
         predicates.add("f.cluster IN (SELECT cluster FROM saved WHERE list=?)")
         args.add(query.listId)
+    } else if (query.filter == Filter.FAVORITE) {
+        predicates.add("f.cluster IN (SELECT cluster FROM saved)")
     }
-    predicates.add(when (query.filter) {
-        Filter.FRESH -> "COALESCE(s.watched,0)=0"
-        Filter.SEEN -> "s.watched=1"
-        Filter.FAVORITE -> "f.cluster IN (SELECT cluster FROM saved)"
-        Filter.LATER -> "s.later=1"
-        Filter.SKIPPED -> "s.disliked=1"
-        Filter.HISTORY -> "s.played>0"
-        Filter.RESUME -> "p.position>0 AND p.completed=0 AND s.disliked=0"
-        Filter.ALL -> "1"
-    })
+    when (query.watchFilter) {
+        Filter.FRESH -> predicates.add("COALESCE(s.watched,0)=0")
+        Filter.SEEN -> predicates.add("s.watched=1")
+        else -> Unit
+    }
+    when (query.filter) {
+        Filter.LATER -> predicates.add("s.later=1")
+        Filter.SKIPPED -> predicates.add("s.disliked=1")
+        Filter.HISTORY -> predicates.add("s.played>0")
+        Filter.RESUME -> predicates.add("p.position>0 AND p.completed=0 AND s.disliked=0")
+        else -> Unit
+    }
+    return predicates
+}
+
+internal fun Sql.selectCards(query: Browse, cursor: PageKey?, count: Int): CardPage {
+    val args = mutableListOf<Any?>()
+    val history = query.filter == Filter.HISTORY
+    val predicates = sourceFilters(query, args, includeDates = true)
+    val sourceConditions = predicates.joinToString(" AND ")
+    val sourceArgs = args.toList()
+    predicates.addAll(stateFilters(query, args))
     val time = if (history || query.filter == Filter.RESUME) "s.played" else "c.sent"
     val direction = if (query.oldest) "ASC" else "DESC"
     val comparator = if (query.oldest) ">" else "<"
@@ -132,19 +150,24 @@ internal fun Sql.selectCards(query: Browse, cursor: PageKey?, count: Int): CardP
         ), window AS (
             SELECT id,stamp FROM matches $after ORDER BY stamp $direction,id $direction LIMIT ?
         )
-        SELECT c.video,COALESCE(s.watched,0),COALESCE(s.disliked,0),f.cluster IN (SELECT cluster FROM saved),
+        SELECT c.video,COALESCE(s.watched,0),COALESCE(s.disliked,0),
+            (SELECT json_group_array(DISTINCT list) FROM saved WHERE cluster=f.cluster),
             COALESCE(s.later,0),COALESCE(p.position,0),COALESCE(p.completed,0),
             (SELECT COUNT(*) FROM files m JOIN clips x ON m.id=x.file WHERE m.cluster=f.cluster AND x.active=1),
             COALESCE(s.tags,''),f.cluster,w.stamp,
             (c.active=1 AND c.unavailable=0 AND (COALESCE(a.url,'')<>'' OR
-                (json_extract(c.video,'$.account') LIKE 'bot:%' AND json_extract(c.video,'$.mediaId')<>'')))
+                (json_extract(c.video,'$.account') LIKE 'bot:%' AND json_extract(c.video,'$.mediaId')<>''))),
+            c.active
         FROM window w JOIN clips c ON c.id=w.id JOIN files f ON f.id=c.file
         LEFT JOIN shared s ON s.cluster=f.cluster LEFT JOIN state p ON p.file=c.file
         LEFT JOIN addresses a ON a.id=c.id ORDER BY w.stamp $direction,w.id $direction
     """
     val results = rows(sql, *args.toTypedArray()) {
-        val video = format.decodeFromString<Video>(getText(0))
-        Card(video, getBoolean(1), getBoolean(2), getBoolean(3), getBoolean(4), getLong(5),
+        val original = format.decodeFromString<Video>(getText(0))
+        val video = if (getBoolean(12)) original else original.copy(unavailable = true)
+        val lists = getText(3)
+        val listIds = if (lists == "[]") emptySet() else format.decodeFromString<Set<String>>(lists)
+        Card(video, getBoolean(1), getBoolean(2), listIds, getBoolean(4), getLong(5),
             getBoolean(6), getInt(7), getText(8), getText(9), getBoolean(11)) to PageKey(getLong(10), video.rowId)
     }
     return CardPage(results.take(count).map { it.first }, if (results.size > count) results[count - 1].second else null)

@@ -20,8 +20,8 @@ fun FavoriteTabs(vm: LibraryViewModel) {
     Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         FilterChip(vm.query.listId.isEmpty(), { vm.reload(vm.query.copy(listId = ""), true) },
-            label = { Text("全部收藏") })
-        for (list in vm.collections) {
+            label = { Text("全部收藏  " + vm.favorites.total) })
+        for (list in vm.favorites.lists) {
             FilterChip(vm.query.listId == list.id, { vm.reload(vm.query.copy(listId = list.id), true) },
                 label = { Text(list.title + "  " + list.count, maxLines = 1) })
         }
@@ -43,9 +43,9 @@ fun FavoriteSheet(vm: LibraryViewModel) {
     var memberships by remember { mutableStateOf(emptyList<Set<String>>()) }
     suspend fun refresh() {
         val snapshot = withContext(Dispatchers.IO) {
-            vm.library.lists() to targets.map { vm.library.savedIn(it.video.fileId) }
+            vm.library.favorites() to targets.map { vm.library.savedIn(it.video.fileId) }
         }
-        vm.collections = snapshot.first
+        vm.favorites = snapshot.first
         memberships = snapshot.second
         ready = true
     }
@@ -84,7 +84,7 @@ fun FavoriteSheet(vm: LibraryViewModel) {
         }
         if (error.isNotEmpty()) Text(error, color = MaterialTheme.colorScheme.error)
         LazyColumn(Modifier.heightIn(max = 390.dp)) {
-            items(vm.collections, key = { it.id }) { list ->
+            items(vm.favorites.lists, key = { it.id }) { list ->
                 val initial = memberships.count { list.id in it }
                 val state = edits[list.id]?.let { if (it) ToggleableState.On else ToggleableState.Off }
                     ?: when (initial) {

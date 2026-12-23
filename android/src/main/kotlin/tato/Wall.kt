@@ -123,14 +123,14 @@ fun Wall(vm: LibraryViewModel, saved: Boolean, covered: Boolean, open: (String) 
                     Row(Modifier.weight(1f).clickable { if (saved) vm.manageLists = true else sourceMenu = true }, verticalAlignment = Alignment.CenterVertically) {
                         Text(label, fontSize = 21.sp, fontWeight = FontWeight.Bold, maxLines = 1,
                             overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
-                        Icon(Icons.Outlined.ExpandMore, "切换对话", tint = Hint)
+                        Icon(Icons.Outlined.ExpandMore, if (saved) "切换收藏夹" else "切换对话", tint = Hint)
                     }
                     Tool(Icons.Outlined.Search, "搜索") { searching = true }
                     Tool(Icons.Outlined.CalendarMonth, "日期", if (query.since > 0) Aqua else Ink) {
                         calendar = true
                     }
                 }
-                Tool(Icons.Outlined.Tune, "筛选") { filterSheet = true }
+                Tool(Icons.Outlined.Tune, "筛选", if (query.watched != null) Aqua else Ink) { filterSheet = true }
                 if (saved) Tool(Icons.Outlined.CreateNewFolder, "管理收藏夹", Aqua) { vm.manageLists = true }
                 else Tool(Icons.Outlined.Add, "添加来源", Aqua) { open("source") }
             }
@@ -141,7 +141,7 @@ fun Wall(vm: LibraryViewModel, saved: Boolean, covered: Boolean, open: (String) 
         Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp),
             horizontalArrangement = Arrangement.spacedBy(20.dp)) {
             filters.forEach { f ->
-                    Column(Modifier.clickable { vm.reload(query.copy(filter = f, listId = ""), true) }.padding(top = 6.dp),
+                    Column(Modifier.clickable { vm.reload(query.copy(filter = f, listId = "", watched = null), true) }.padding(top = 6.dp),
                     horizontalAlignment = Alignment.CenterHorizontally) {
                     Text(f.label, color = if (f == query.filter) Aqua else Hint,
                         fontWeight = if (f == query.filter) FontWeight.Bold else FontWeight.Normal)
@@ -196,6 +196,8 @@ fun Wall(vm: LibraryViewModel, saved: Boolean, covered: Boolean, open: (String) 
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
         } else if (cards.isEmpty()) {
             val initial = vm.dialogs.isEmpty() && !saved
+            val filtered = query != query.clearFilters()
+            val later = query.filter == Filter.LATER
             Column(Modifier.fillMaxSize().padding(horizontal = 28.dp),
                 horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
                 Icon(if (initial) Icons.Outlined.VideoLibrary else Icons.Outlined.FilterAltOff, null,
@@ -203,18 +205,29 @@ fun Wall(vm: LibraryViewModel, saved: Boolean, covered: Boolean, open: (String) 
                 Spacer(Modifier.height(18.dp))
                 Heading(when {
                     initial -> "添加你的第一组视频"
-                    saved && query.listId.isNotBlank() -> "这个收藏夹还没有匹配的视频"
+                    filtered -> "没有匹配的视频"
+                    later -> "还没有稍后看的视频"
+                    saved && query.listId.isNotBlank() -> "这个收藏夹还是空的"
                     saved -> "还没有收藏"
                     else -> "没有匹配的视频"
                 })
                 Text(when {
                     initial -> "从聊天导出目录、系统分享或机器人开始。"
+                    filtered -> "试试更换日期、关键词或观看状态。"
+                    later -> "长按视频，选择「稍后看」。"
                     saved -> "播放时点收藏，或长按视频选择收藏夹。"
                     else -> "可以更换日期、对话或观看状态。"
                 },
                     color = Hint, modifier = Modifier.padding(vertical = 12.dp), fontSize = 14.sp)
-                Button(onClick = { if (saved) vm.manageLists = true else if (initial) open("source") else vm.reload(Browse(), true) }) {
-                    Text(if (saved) "管理收藏夹" else if (initial) "选择来源" else "清除筛选")
+                when {
+                    initial -> Button(onClick = { open("source") }) { Text("选择来源") }
+                    filtered -> Button(onClick = {
+                        searching = false
+                        search = ""
+                        vm.reload(query.clearFilters(), true)
+                    }) { Text("清除筛选") }
+                    saved && !later -> Button(onClick = { vm.manageLists = true }) { Text("管理收藏夹") }
+                    !saved -> Button(onClick = { vm.reload(Browse(), true) }) { Text("全部视频") }
                 }
                 if (initial) TextButton(onClick = { open("sync") }) { Text("从同步服务器恢复") }
             }

@@ -64,7 +64,7 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
     var zoom by remember { mutableStateOf(false) }
     val card = vm.cards.getOrNull(index)
     if (card == null) {
-        LaunchedEffect(Unit) { vm.playback = null }
+        LaunchedEffect(Unit) { vm.leavePlayer() }
         return
     }
     val video = card.video
@@ -75,7 +75,7 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
     fun leave() {
         save()
         current = null
-        vm.playback = null
+        vm.leavePlayer()
     }
     fun advance(direction: Int, skipDisliked: Boolean = true) {
         if (changing) return

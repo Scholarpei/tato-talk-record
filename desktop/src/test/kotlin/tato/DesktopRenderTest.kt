@@ -12,10 +12,42 @@ import java.io.File
 import java.nio.file.Files
 import kotlinx.coroutines.*
 import kotlin.test.Test
+import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
 @OptIn(ExperimentalComposeUiApi::class)
 class DesktopRenderTest {
+    @Test fun leavingPlayerReconcilesSavedQueueWithoutLosingOtherLists() = runBlocking {
+        val work = Files.createTempDirectory("tato-queue").toFile()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            DesktopStore(work).use { store ->
+                val db = store.library
+                val first = Video("test", "a", "群", "1", 2)
+                val second = first.copy(message = "2", sent = 1)
+                db.ingest(listOf(Item(first), Item(second)))
+                val trip = db.saveList("旅行", include = listOf(first.fileId, second.fileId))
+                val night = db.saveList("夜晚", include = listOf(first.fileId))
+                val vm = DesktopLibrary(store, scope)
+                vm.filter = Browse(Filter.FAVORITE, listId = trip)
+                vm.cards.addAll(db.page(vm.filter).items)
+                vm.playerIndex = 0
+                vm.saveMemberships(listOf(vm.cards.first()), mapOf(trip to false))
+                assertEquals(2, vm.cards.size)
+                assertTrue(vm.cards.first().favorite)
+                vm.leavePlayer()
+                assertEquals(listOf(second.fileId), vm.cards.map { it.video.fileId })
+                assertEquals(setOf(night), db.savedIn(first.fileId))
+                assertEquals(2, db.page(Browse(Filter.FAVORITE)).items.size)
+                scope.coroutineContext.job.cancelAndJoin()
+            }
+        } finally {
+            scope.cancel()
+            work.listFiles().orEmpty().forEach { it.delete() }
+            work.delete()
+        }
+    }
+
     @Test fun renderLibraryAtTwoDensities() {
         val work = Files.createTempDirectory("tato-render").toFile()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -27,7 +59,7 @@ class DesktopRenderTest {
                         caption = "城市印象 · " + n, duration = 9000 + n * 4000L, width = 1280, height = if (n % 3 == 0) 1600 else 720))
                 })
                 val list = store.library.saveList("周末", include = listOf(store.library.page().items.first().video.fileId))
-                vm.lists = store.library.lists()
+                vm.overview = store.library.favorites()
                 vm.dialogs = store.library.dialogs()
                 vm.cards.addAll(store.library.page().items)
                 val focus = FocusRequester()

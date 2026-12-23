@@ -60,6 +60,10 @@ fun main(arguments: Array<String>) {
                         down.remove(key)
                         false
                     } else if (editing || vm.prompt.isNotEmpty()) false
+                    else if (key == Key.Escape && vm.chosen.isNotEmpty() && vm.playerIndex < 0) {
+                        vm.chosen.clear()
+                        true
+                    }
                     else if (event.isCtrlPressed && key == Key.F && vm.playerIndex < 0) {
                         searchFocus.requestFocus()
                         true
@@ -150,7 +154,12 @@ private fun Navigation(vm: DesktopLibrary, window: Frame?) {
         LazyColumn(Modifier.weight(1f)) {
             items(sidebar) { (filter, icon) ->
                 val selected = vm.filter.dialogs.isEmpty() && vm.filter.filter == filter && vm.filter.listId.isEmpty()
-                DeskButton(icon, if (filter == Filter.ALL) "全部视频" else filter.label, selected) {
+                val label = when (filter) {
+                    Filter.ALL -> "全部视频"
+                    Filter.FAVORITE -> "全部收藏  " + vm.overview.total
+                    else -> filter.label
+                }
+                DeskButton(icon, label, selected) {
                     vm.load(Browse(filter))
                 }
             }
@@ -237,20 +246,28 @@ internal fun DesktopWall(vm: DesktopLibrary, window: Frame?, focus: FocusRequest
                 vm.indexJob?.let { job -> TextButton(onClick = { job.cancel() }) { Text("暂停") } }
             }
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-                listOf(Filter.ALL, Filter.FRESH, Filter.SEEN).forEach { filter ->
-                    FilterChip(selected = query.filter == filter, onClick = { vm.load(query.copy(filter = filter)) },
-                        label = { Text(filter.label) })
-                }
-                Spacer(Modifier.weight(1f))
-                TextButton(onClick = { vm.previewMode = !vm.previewMode
-                    vm.library.set("previews", if (vm.previewMode) "all" else "hover")
-                }) { Text(if (vm.previewMode) "动态封面墙" else "悬停预览") }
-                DeskIcon(Icons.Outlined.GridView, "切换密度") {
-                    vm.cellSize = if (vm.cellSize >= 248) 148f else vm.cellSize + 50
-                    vm.library.set("cell", vm.cellSize.toString())
-                }
-                Button(enabled = vm.cards.isNotEmpty(), onClick = { vm.continuous = true; vm.play(grid.firstVisibleItemIndex) }) {
-                    Text("连续播放")
+                if (vm.chosen.isNotEmpty()) {
+                    DeskIcon(Icons.Outlined.Close, "取消多选") { vm.chosen.clear() }
+                    Text("已选 " + vm.chosen.size + " 个视频", Modifier.weight(1f))
+                    Button(onClick = { vm.favorites(vm.chosen.values) }) { Text("收藏到…") }
+                } else {
+                    listOf(Filter.ALL, Filter.FRESH, Filter.SEEN).forEach { filter ->
+                        FilterChip(selected = query.watchFilter == filter, onClick = { vm.load(query.byWatch(filter)) },
+                            label = { Text(filter.label) })
+                    }
+                    Spacer(Modifier.weight(1f))
+                    TextButton(onClick = {
+                        vm.previewMode = !vm.previewMode
+                        vm.library.set("previews", if (vm.previewMode) "all" else "hover")
+                    }) { Text(if (vm.previewMode) "动态封面墙" else "悬停预览") }
+                    DeskIcon(Icons.Outlined.GridView, "切换密度") {
+                        vm.cellSize = if (vm.cellSize >= 248) 148f else vm.cellSize + 50
+                        vm.library.set("cell", vm.cellSize.toString())
+                    }
+                    Button(enabled = vm.cards.isNotEmpty(), onClick = {
+                        vm.continuous = true
+                        vm.play(grid.firstVisibleItemIndex)
+                    }) { Text("连续播放") }
                 }
             }
             Spacer(Modifier.height(14.dp))
@@ -260,22 +277,36 @@ internal fun DesktopWall(vm: DesktopLibrary, window: Frame?, focus: FocusRequest
                     Spacer(Modifier.height(18.dp))
                     Text(if (vm.dialogs.isEmpty()) "添加你的第一组视频" else "没有匹配的视频", fontSize = 21.sp)
                     Spacer(Modifier.height(20.dp))
-                    Button(onClick = { if (vm.dialogs.isEmpty()) vm.pick(window, "导入视频库") { vm.file(it) }
-                        else vm.load(Browse()) }) { Text(if (vm.dialogs.isEmpty()) "导入目录或视频" else "清除筛选") }
+                    when {
+                        vm.dialogs.isEmpty() -> Button(onClick = {
+                            vm.pick(window, "导入视频库") { vm.file(it) }
+                        }) { Text("导入目录或视频") }
+                        query != query.clearFilters() -> Button(onClick = { vm.load(query.clearFilters()) }) { Text("清除筛选") }
+                        query.filter == Filter.FAVORITE -> Button(onClick = { vm.favorites() }) { Text("管理收藏夹") }
+                        else -> Button(onClick = { vm.load(Browse()) }) { Text("全部视频") }
+                    }
                 }
             } else {
                 LazyVerticalStaggeredGrid(StaggeredGridCells.Adaptive(vm.cellSize.dp), state = grid,
                     verticalItemSpacing = 16.dp, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     itemsIndexed(vm.cards, key = { _, card -> card.video.rowId }) { i, card ->
-                        Column(Modifier.pointerInput(card.video.rowId) {
+                        val selected = card.groupId in vm.chosen
+                        val outline = if (selected) Modifier.border(2.dp, Cyan, RoundedCornerShape(8.dp)) else Modifier
+                        Column(outline.pointerInput(card.video.rowId) {
                             awaitPointerEventScope {
                                 while (true) {
                                     val event = awaitPointerEvent()
                                     if (event.type == PointerEventType.Press && event.buttons.isSecondaryPressed) context = card
                                 }
                             }
-                        }.clickable { vm.continuous = false; vm.play(i) }) {
-                            DeskPoster(vm, card, !queueActive && !grid.isScrollInProgress)
+                        }.clickable {
+                            when {
+                                selected -> vm.chosen.remove(card.groupId)
+                                vm.chosen.isNotEmpty() -> vm.chosen[card.groupId] = card
+                                else -> { vm.continuous = false; vm.play(i) }
+                            }
+                        }) {
+                            DeskPoster(vm, card, !queueActive && vm.chosen.isEmpty() && !grid.isScrollInProgress)
                             Text(card.video.caption.ifBlank { card.video.fileName.ifBlank { card.video.chatName } },
                                 modifier = Modifier.padding(top = 6.dp), fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             Text(card.video.chatName + " · " + desktopDate(card.video.sent),
@@ -283,7 +314,11 @@ internal fun DesktopWall(vm: DesktopLibrary, window: Frame?, focus: FocusRequest
                             DropdownMenu(context?.video?.rowId == card.video.rowId, { context = null }) {
                                 DropdownMenuItem(text = { Text(if (card.favorite) "编辑收藏夹" else "收藏到…") }, onClick = {
                                     context = null
-                                    vm.favorites(card)
+                                    vm.favorites(listOf(card))
+                                })
+                                DropdownMenuItem(text = { Text(if (selected) "取消选择" else "多选") }, onClick = {
+                                    context = null
+                                    if (selected) vm.chosen.remove(card.groupId) else vm.chosen[card.groupId] = card
                                 })
                                 for ((label, action) in listOf("标为已看" to Action.WATCH, "标为未看" to Action.RESET,
                                     "不感兴趣" to Action.DISLIKE,

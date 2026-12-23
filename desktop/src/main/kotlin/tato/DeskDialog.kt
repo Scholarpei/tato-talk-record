@@ -30,7 +30,7 @@ fun DeskDialog(vm: DesktopLibrary, frame: Frame) {
         "bot" -> "Tato 机器人"
         "mpv" -> "播放器和缓存"
         "import" -> "选择需要建立索引的对话"
-        "lists" -> if (vm.selected == null) "管理收藏夹" else "收藏到"
+        "lists" -> if (vm.saving.isEmpty()) "管理收藏夹" else "收藏到 · " + vm.saving.size + " 个视频"
         "filters" -> "日期与筛选"
         else -> "消息来源"
     }
@@ -235,6 +235,6 @@ private fun FilterDialog(vm: DesktopLibrary) {
                 until = date?.plusDays(1)?.atStartOfDay(zone)?.toInstant()?.toEpochMilli() ?: Long.MAX_VALUE))
             vm.prompt = ""
         }) { Text("应用筛选") }
-        TextButton(onClick = { vm.load(Browse()); vm.prompt = "" }) { Text("全部清除") }
+        TextButton(onClick = { vm.load(vm.filter.clearFilters()); vm.prompt = "" }) { Text("清除筛选") }
     }
 }
