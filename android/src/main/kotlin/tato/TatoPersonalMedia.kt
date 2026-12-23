@@ -3,12 +3,16 @@ package tato
 import android.content.Context
 import android.net.Uri
 import java.io.File
+import java.io.IOException
 
 class TatoPersonalMedia(context: Context) {
     private val application = context.applicationContext
     private val native = NativeTatoSource()
     private val configDir = File(application.noBackupFilesDir, "tato-source")
     private val thumbnailDir = File(application.cacheDir, "tato-thumbnails").also { it.mkdirs() }
+
+    fun source(video: Video): String? =
+        if (video.account == "tato" && video.mediaId.isNotBlank()) "tato:${video.mediaId}" else null
 
     fun poster(video: Video): String? {
         if (video.account != "tato" || video.thumbId.isBlank()) return null
@@ -28,5 +32,18 @@ class TatoPersonalMedia(context: Context) {
         return runCatching {
             native.probe(configDir, video.mediaId).ok
         }.getOrDefault(false)
+    }
+
+    fun read(video: Video, offset: Long, ticket: ReadTicket): Chunk {
+        ticket.checkActive()
+        if (video.size <= 0 || offset < 0 || offset >= video.size) {
+            throw IOException("视频范围无效")
+        }
+        val amount = minOf(BLOCK.toLong(), video.size - offset).coerceAtMost(262_144).toInt()
+        val bytes = runCatching {
+            native.range(configDir, video.mediaId, offset, amount)
+        }.getOrNull() ?: throw IOException("Tato 视频范围读取失败")
+        if (bytes.isEmpty()) throw IOException("Tato 返回了空视频范围")
+        return Chunk(offset, video.size, bytes, "tato:${video.mediaId}:${video.version}")
     }
 }

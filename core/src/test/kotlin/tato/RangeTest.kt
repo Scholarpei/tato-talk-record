@@ -83,6 +83,22 @@ class RangeTest {
         }
     }
 
+    @Test fun bridgeReadsPersonalSourceRangesWithoutDownloadingWholeVideo() {
+        val bytes = ByteArray(200_000) { (it % 251).toByte() }
+        val source = video.copy(account = "tato", mediaId = "tato-doc-1", size = bytes.size.toLong())
+        Bridge(cache) { target, _, offset, _ ->
+            Chunk(offset, target.size, bytes.copyOfRange(offset.toInt(), minOf(bytes.size, offset.toInt() + 4096)), "v1")
+        }.use { bridge ->
+            bridge.lease(source, "tato:tato-doc-1").use { lease ->
+                val request = Request.Builder().url(lease.url).header("Range", "bytes=1000-1499").build()
+                network.newCall(request).execute().use { response ->
+                    assertEquals(206, response.code)
+                    assertEquals(500, response.body!!.bytes().size)
+                }
+            }
+        }
+    }
+
     @Test fun parallelPipelinesReturnOrderedBytesAndStopAtRequestedEnd() {
         Bridge(cache).use { bridge ->
             for (lanes in listOf(1, 2, 4)) {

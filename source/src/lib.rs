@@ -13,7 +13,7 @@ use grammers_mtproto::mtp::{Deserialization, Mtp, Plain};
 use grammers_mtproto::transport::{Abridged, Obfuscated, Transport};
 use grammers_tl_types::{Deserializable, Serializable};
 use jni::objects::{JObject, JString};
-use jni::sys::jstring;
+use jni::sys::{jbyteArray, jstring};
 use jni::JNIEnv;
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
@@ -449,7 +449,7 @@ fn fetch_history_inner(
             media_id.clone(),
             StoredMedia {
                 access_hash,
-                version: document_date as i32,
+                version: 0,
                 thumbnail: thumbnail.clone(),
             },
         );
@@ -811,6 +811,35 @@ pub fn probe_media(config_dir: &Path, endpoint: &str, media_id: &str) -> String 
         }
         Err(error) => CommandResult::text(error),
     }
+}
+
+fn read_media_range(
+    config_dir: &Path,
+    endpoint: &str,
+    media_id: &str,
+    offset: u32,
+    length: i32,
+) -> Result<Vec<u8>, String> {
+    let registry = load_media_registry(config_dir);
+    let media = registry
+        .get(media_id)
+        .ok_or_else(|| "MEDIA_NOT_INDEXED".to_string())?;
+    let document_id = media_id
+        .strip_prefix("tato-doc-")
+        .and_then(|value| value.parse::<u64>().ok())
+        .ok_or_else(|| "MEDIA_ID_INVALID".to_string())?;
+    let mut connection = connect(config_dir, endpoint)?;
+    let mut query = TLWriter::new();
+    query.ctor(schema::find_ctor("upload.getFile").ok_or("UPLOAD_UNAVAILABLE")?);
+    query.ctor(0x430F_0724);
+    query.long(document_id as i64);
+    query.long(media.access_hash as i64);
+    query.int(media.version);
+    query.int(offset as i32);
+    query.int(length.clamp(1, 262_144));
+    let client = current_client();
+    let response = invoke_tato(&mut connection, query.build(), &client)?;
+    upload_bytes(&response)
 }
 
 fn send_email_code_inner(
@@ -1230,6 +1259,32 @@ pub extern "system" fn Java_tato_NativeTatoSource_probeMedia(
     })()
     .unwrap_or_else(CommandResult::text);
     jni_return(&mut env, result)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_tato_NativeTatoSource_readRange(
+    mut env: JNIEnv<'_>,
+    _this: JObject<'_>,
+    config_dir: jstring,
+    endpoint: jstring,
+    media_id: jstring,
+    offset: i64,
+    length: i32,
+) -> jbyteArray {
+    let result = (|| {
+        let config_dir = jni_string(&mut env, config_dir)?;
+        let endpoint = jni_string(&mut env, endpoint)?;
+        let media_id = jni_string(&mut env, media_id)?;
+        let offset = u32::try_from(offset).map_err(|_| "OFFSET_INVALID".to_string())?;
+        read_media_range(Path::new(&config_dir), &endpoint, &media_id, offset, length)
+    })();
+    match result {
+        Ok(bytes) => env
+            .byte_array_from_slice(&bytes)
+            .map(|array| array.into_raw())
+            .unwrap_or(std::ptr::null_mut()),
+        Err(_) => std::ptr::null_mut(),
+    }
 }
 
 #[cfg(test)]

@@ -16,7 +16,10 @@ import okhttp3.Request
  * Per-play local origin shared by Media3, preview decoders and mpv.
  * A random path grants access to exactly one active item for the lifetime of the lease.
  */
-class Bridge(private val cache: RangeCache) : Closeable {
+class Bridge(
+    private val cache: RangeCache,
+    private val personalReader: ((Video, String, Long, ReadTicket) -> Chunk)? = null
+) : Closeable {
     private val server = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
     private val clients = Executors.newFixedThreadPool(6)
     private val segments = Executors.newFixedThreadPool(4)
@@ -63,6 +66,16 @@ class Bridge(private val cache: RangeCache) : Closeable {
         return Lease(key, video, source, ticket, sequential).also { open[key] = it }
     }
 
+    private fun read(lease: Lease, offset: Long): Chunk {
+        if (!lease.source.startsWith("tato:")) {
+            return cache.read(lease.video, lease.source, offset, lease.ticket)
+        }
+        val reader = personalReader ?: throw IOException("未配置个人来源读取器")
+        val amount = minOf(BLOCK.toLong(), lease.video.size - offset).coerceAtLeast(1)
+        lease.ticket.reserve(amount)
+        return reader(lease.video, lease.source, offset, lease.ticket)
+    }
+
     private fun handle(socket: Socket) {
         val input = socket.getInputStream().bufferedReader(Charsets.US_ASCII)
         val output = socket.getOutputStream()
@@ -89,7 +102,7 @@ class Bridge(private val cache: RangeCache) : Closeable {
         try {
             lease.ticket.checkActive()
             var chunk = try {
-                cache.read(lease.video, lease.source, span.start, lease.ticket)
+                read(lease, span.start)
             } catch (_: SequentialOnly) {
                 if (span.start != 0L || !lease.allowSequential) return header("416 Range Not Satisfiable")
                 return sequential(socket, lease, fields[0] == "HEAD")
@@ -115,7 +128,7 @@ class Bridge(private val cache: RangeCache) : Closeable {
                 while (lanes > 1 && upcoming <= end && pending.size < lanes) {
                     val offset = upcoming
                     pending.addLast(segments.submit<Chunk> {
-                        cache.read(lease.video, lease.source, offset, lease.ticket)
+                        read(lease, offset)
                     })
                     upcoming += minOf(BLOCK.toLong(), total - offset)
                 }
@@ -126,7 +139,7 @@ class Bridge(private val cache: RangeCache) : Closeable {
                 cursor += length
                 if (cursor <= end) {
                     if (pending.isEmpty()) {
-                        chunk = cache.read(lease.video, lease.source, cursor, lease.ticket)
+                        chunk = read(lease, cursor)
                         upcoming = chunk.start + chunk.bytes.size
                     } else {
                         try {

@@ -86,6 +86,13 @@ internal class NativeTatoSource {
         outputPath: String
     ): String
     private external fun probeMedia(configDir: String, endpoint: String, mediaId: String): String
+    private external fun readRange(
+        configDir: String,
+        endpoint: String,
+        mediaId: String,
+        offset: Long,
+        length: Int
+    ): ByteArray?
 
     fun establish(configDir: File) = call {
         establishSession(configDir.path, ENDPOINT)
@@ -127,6 +134,11 @@ internal class NativeTatoSource {
 
     fun probe(configDir: File, mediaId: String) = call {
         probeMedia(configDir.path, ENDPOINT, mediaId)
+    }
+
+    fun range(configDir: File, mediaId: String, offset: Long, length: Int): ByteArray? {
+        loaded
+        return readRange(configDir.path, ENDPOINT, mediaId, offset, length)
     }
 
     private fun call(block: () -> String): NativeSourceResult {

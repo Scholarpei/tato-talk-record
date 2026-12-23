@@ -65,10 +65,15 @@ class RecordApp : Application() {
             library,
             RangeCache(File(cacheDir, "ranges")),
             { account -> secrets.read(account)?.let { TatoBot(it) } },
-            { video -> tatoMedia.poster(video) }
+            { video -> tatoMedia.poster(video) },
+            { video -> tatoMedia.source(video) }
         )
     }
-    val bridge by lazy { Bridge(media.cache).apply { parallelism = library.setting("lanes")?.toIntOrNull() ?: 1 } }
+    val bridge by lazy {
+        Bridge(media.cache) { video, _, offset, ticket ->
+            tatoMedia.read(video, offset, ticket)
+        }.apply { parallelism = library.setting("lanes")?.toIntOrNull() ?: 1 }
+    }
     val previewDir by lazy { File(cacheDir, "preview").also { it.mkdirs() } }
     val metered get() = getSystemService(ConnectivityManager::class.java).isActiveNetworkMetered
 

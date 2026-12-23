@@ -10,7 +10,8 @@ class MediaAccess(
     private val library: Library,
     val cache: RangeCache,
     private val bot: (String) -> TatoBot?,
-    private val personalPoster: (Video) -> String? = { null }
+    private val personalPoster: (Video) -> String? = { null },
+    private val personalSource: (Video) -> String? = { null }
 ) : Closeable {
     private val prefetch = Executors.newFixedThreadPool(2)
     private val urls = ConcurrentHashMap<String, Pair<Long, String>>()
@@ -23,6 +24,7 @@ class MediaAccess(
         val local = if (poster) item.poster else item.url
         if (local.isNotEmpty()) return local
         if (poster) personalPoster(video)?.let { return it }
+        else personalSource(video)?.let { return it }
         if (!video.account.startsWith("bot:")) return null
         val reference = if (poster) video.thumbId else video.mediaId
         if (reference.isBlank()) return null
