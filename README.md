@@ -18,14 +18,16 @@
 
 - 用户主动选择的 JSON 或 JSONL 视频目录，包括带 messages 的聊天导出、带 chats.list 的多对话导出及 history 风格的文本索引。
 - [Potato Bot API](https://www.potato.im/api/bot) 仅覆盖该机器人可见的新消息。平台对 getFile 文件大小和访问权限有限制。需要独立配置有权接收消息的机器人。
-- 个人账号由 Android 应用内的只读来源模块接入。登录会话只保存在设备私有空间，目录和观看状态可独立同步，Windows 不是运行前提。当前路线见 [Android 真实个人账号来源](specs/01a-personal-account.md)。
-- 具备有效 HTTPS 媒体地址的条目可按需读取。只有文字的记录可查找、标记及使用已有的原消息链接。普通账号全量历史的直接接入仍待授权接口验证。
+- 个人账号由 Android 应用内的只读来源模块接入。当前已实现邮箱验证码登录入口和本机会话保存，历史分页与媒体范围会在下一阶段接入。登录会话只保存在设备私有空间，目录和观看状态可独立同步，Windows 不是运行前提。当前路线见 [Android 真实个人账号来源](specs/01a-personal-account.md)。
+- 具备有效 HTTPS 媒体地址的条目可按需读取。只有文字的记录可查找、标记及使用已有的原消息链接。
 
 视频地址及封面地址只存在导入设备。跨端同步目录后，在新设备连接对应来源或重新导入同一份有地址的目录即可关联本地播放地址。
 
 ## 构建
 
-使用 JDK 21，目标字节码 17。Android 需要 SDK Platform 35 和 Build-Tools 35.0.1，设置 ANDROID_HOME 或在未提交的 local.properties 指定 sdk.dir。桌面构建可独立进行。
+使用 JDK 21，目标字节码 17。Android 需要 SDK Platform 35、Build-Tools 35.0.1 和 NDK `27.0.12077973`，设置 ANDROID_HOME 或在未提交的 local.properties 指定 sdk.dir。Android 个人来源模块还会在 Gradle 构建时调用 `cargo ndk`，因此需要 Rust 的 `aarch64-linux-android` 目标和安装好的 `cargo-ndk`。桌面构建不需要 NDK。
+
+NDK 安装必须包含 `toolchains/llvm/prebuilt/windows-x86_64/bin/clang.exe`。如果 Android Studio 显示已安装 NDK 但该文件不存在，说明 SDK 工具文件不完整，应在 SDK Tools 中卸载后重新安装。
 
 ~~~powershell
 ./gradlew.bat -PcoreOnly :core:test

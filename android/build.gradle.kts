@@ -4,10 +4,13 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+val tatoJniDir = layout.buildDirectory.dir("generated/tatoSource/jniLibs")
+
 android {
     namespace = "com.scholarpei.tatorecord"
     compileSdk = 35
     buildToolsVersion = "35.0.1"
+    ndkVersion = "27.0.12077973"
 
     defaultConfig {
         applicationId = "com.scholarpei.tatorecord"
@@ -22,8 +25,8 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
     packaging.resources.excludes += setOf("META-INF/LICENSE*", "META-INF/NOTICE*")
-    // AndroidX ships prebuilt libraries. The app has no native compilation step.
     packaging.jniLibs.keepDebugSymbols += setOf("**/libsqliteJni.so", "**/libandroidx.graphics.path.so")
+    sourceSets["main"].jniLibs.srcDir(tatoJniDir)
 }
 
 kotlin {
@@ -43,4 +46,20 @@ dependencies {
     implementation("androidx.media3:media3-ui:1.5.1")
     implementation("androidx.work:work-runtime-ktx:2.10.0")
     implementation("io.coil-kt:coil-compose:2.7.0")
+}
+
+tasks.register<Exec>("buildTatoSource") {
+    workingDir = rootProject.file("source")
+    environment("ANDROID_NDK_HOME", android.ndkDirectory.absolutePath)
+    outputs.dir(tatoJniDir)
+    commandLine(
+        "cargo", "ndk",
+        "-t", "arm64-v8a",
+        "-o", tatoJniDir.get().asFile.absolutePath,
+        "build", "--release", "--lib"
+    )
+}
+
+tasks.named("preBuild").configure {
+    dependsOn("buildTatoSource")
 }

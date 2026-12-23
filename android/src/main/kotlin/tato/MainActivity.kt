@@ -144,7 +144,8 @@ fun RecordRoot(vm: LibraryViewModel) {
         SnackbarHost(snack, noticePosition)
     }
     when (sheet) {
-        "source" -> SourceSheet(vm) { sheet = "" }
+        "source" -> SourceSheet(vm, { sheet = "tato-login" }) { sheet = "" }
+        "tato-login" -> TatoLoginSheet { sheet = "" }
         "sync" -> SyncSheet(vm) { sheet = "" }
         "settings" -> PlaybackSettings(vm) { sheet = "" }
         "similar" -> SimilarSheet(vm) { sheet = "" }

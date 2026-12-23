@@ -63,7 +63,7 @@ fun Option(icon: ImageVector, label: String, note: String = "", selected: Boolea
 fun Description(text: String) = Text(text, color = Hint, style = MaterialTheme.typography.bodySmall)
 
 @Composable
-fun SourceSheet(vm: LibraryViewModel, close: () -> Unit) {
+fun SourceSheet(vm: LibraryViewModel, openLogin: () -> Unit, close: () -> Unit) {
     var scope by remember { mutableStateOf("personal") }
     var token by remember { mutableStateOf("") }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -78,6 +78,14 @@ fun SourceSheet(vm: LibraryViewModel, close: () -> Unit) {
         close()
     }
     Panel("添加来源", close) {
+        Text("Tato 个人账号", color = Aqua)
+        Option(Icons.Outlined.AccountCircle, "连接 Tato 邮箱账号", "在手机内登录并保存会话，不依赖电脑") {
+            close()
+            openLogin()
+        }
+        HorizontalDivider(color = Layer)
+        Spacer(Modifier.height(8.dp))
+        Text("离线与其它来源", color = Aqua)
         Option(Icons.Outlined.FileOpen, "选择历史目录", "JSON、JSONL · 先选对话和时间范围") {
             picker.launch(arrayOf("*/*"))
         }
@@ -287,6 +295,7 @@ fun SettingsScreen(vm: LibraryViewModel, browse: (Browse) -> Unit, open: (String
         Heading("我的")
         Spacer(Modifier.height(12.dp))
         Option(Icons.Outlined.AddCircleOutline, "添加来源", "目录导入、设备视频和机器人") { open("source") }
+        Option(Icons.Outlined.AccountCircle, "Tato 账号", "使用邮箱登录并读取个人对话") { open("tato-login") }
         Option(Icons.Outlined.CloudSync, "数据与同步", if (vm.paired) vm.status.ifBlank { "已配对" } else "连接个人服务器") {
             open("sync")
         }
