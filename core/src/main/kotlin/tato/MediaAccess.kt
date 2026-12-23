@@ -1,7 +1,6 @@
 package tato
 
 import java.io.Closeable
-import java.io.File
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
@@ -65,7 +64,8 @@ class MediaAccess(
         }.toMap()
         for (file in tasks.keys.toList()) {
             val task = tasks.getValue(file)
-            if (file !in requested || task.first.budget != requested[file]?.first?.byteLimit?.toLong()) {
+            val desired = requested[file]?.first?.byteLimit?.coerceAtLeast(BLOCK)?.toLong()
+            if (file !in requested || task.first.budget != desired) {
                 task.first.cancel()
                 task.second.cancel(true)
                 tasks.remove(file)
@@ -74,7 +74,7 @@ class MediaAccess(
         for ((file, request) in requested) {
             if (file in tasks) continue
             val (spec, video) = request
-            val ticket = ReadTicket(spec.byteLimit.toLong())
+            val ticket = ReadTicket(maxOf(BLOCK, spec.byteLimit).toLong())
             tasks[file] = ticket to prefetch.submit {
                 try {
                     val (target, url) = locate(video) ?: return@submit

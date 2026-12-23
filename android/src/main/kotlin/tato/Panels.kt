@@ -1,0 +1,351 @@
+package tato
+
+import android.content.Intent
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.*
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import java.util.UUID
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun Panel(title: String, close: () -> Unit, content: @Composable ColumnScope.() -> Unit) {
+    ModalBottomSheet(onDismissRequest = close, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
+        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).imePadding()
+            .padding(horizontal = 20.dp).padding(bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Heading(title)
+            content()
+        }
+    }
+}
+
+@Composable
+fun Option(icon: ImageVector, label: String, note: String = "", selected: Boolean = false, click: () -> Unit) {
+    Row(Modifier.fillMaxWidth().clickable(onClick = click).heightIn(min = 54.dp).padding(vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        Icon(icon, null, Modifier.size(24.dp), tint = if (selected) Aqua else Hint)
+        Spacer(Modifier.width(15.dp))
+        Column(Modifier.weight(1f)) {
+            Text(label, color = if (selected) Aqua else Ink)
+            if (note.isNotBlank()) Text(note, style = MaterialTheme.typography.bodySmall, color = Hint, maxLines = 3,
+                overflow = TextOverflow.Ellipsis)
+        }
+        if (selected) Icon(Icons.Outlined.Check, null, tint = Aqua)
+    }
+}
+
+@Composable
+fun Description(text: String) = Text(text, color = Hint, style = MaterialTheme.typography.bodySmall)
+
+@Composable
+fun SourceSheet(vm: LibraryViewModel, close: () -> Unit) {
+    var scope by remember { mutableStateOf("personal") }
+    var token by remember { mutableStateOf("") }
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) { close(); vm.inspect(uri, scope) }
+    }
+    val videoPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        if (uris.isNotEmpty()) vm.share(Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+            type = "video/*"
+            putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(uris))
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        })
+        close()
+    }
+    Panel("添加来源", close) {
+        Option(Icons.Outlined.FileOpen, "选择历史目录", "JSON、JSONL · 先选对话和时间范围") {
+            picker.launch(arrayOf("*/*"))
+        }
+        OutlinedTextField(scope, { scope = it }, Modifier.fillMaxWidth(), label = { Text("导入账号标识") }, singleLine = true)
+        Description("同一账号在不同设备使用相同标识。只有描述的记录可手动标记，有媒体地址的可按需播放。")
+        Option(Icons.Outlined.VideoFile, "选择设备上的视频", "也可以从 Tato 的系统分享菜单发送视频或原消息链接") {
+            videoPicker.launch(arrayOf("video/*"))
+        }
+        HorizontalDivider()
+        Text("Tato 机器人", color = Aqua)
+        Description("仅接收机器人可见的新消息。使用专用机器人，已有 webhook 的机器人需在来源侧处理接收方式。")
+        if (vm.botAccount.isNotBlank()) {
+            Option(Icons.Outlined.Sync, "更新机器人消息", vm.botAccount) { close(); vm.bot() }
+            TextButton(onClick = { close(); vm.forgetBot() }) { Text("断开并清理媒体缓存") }
+        } else {
+            OutlinedTextField(token, { token = it }, Modifier.fillMaxWidth(), singleLine = true,
+                label = { Text("Bot Token") }, visualTransformation = PasswordVisualTransformation())
+            Button(onClick = { close(); vm.bot(token) }, enabled = token.isNotBlank()) { Text("验证并连接") }
+        }
+    }
+}
+
+@Composable
+fun ImportSheet(vm: LibraryViewModel, preview: ImportPreview, done: () -> Unit) {
+    var days by remember { mutableIntStateOf(30) }
+    var selection by remember { mutableStateOf(preview.dialogs.map { it.id }.toSet()) }
+    Panel("选择要加入的对话", { vm.preview = null }) {
+        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            for (n in listOf(7, 30, 90, 0)) FilterChip(selected = days == n, onClick = { days = n },
+                label = { Text(if (n == 0) "全部历史" else "近 " + n + " 天") })
+        }
+        Description("以下数量为目录中的视频消息数。没有日期的条目请选择全部历史。")
+        TextButton(onClick = {
+            selection = if (selection.isEmpty()) preview.dialogs.map { it.id }.toSet() else emptySet()
+        }) { Text(if (selection.isEmpty()) "全选" else "清空选择") }
+        LazyColumn(Modifier.heightIn(max = 320.dp)) {
+            items(preview.dialogs, key = { it.id }) { dialog ->
+                Option(Icons.Outlined.Forum, dialog.title, dialog.total.toString() + " 条", dialog.id in selection) {
+                    selection = if (dialog.id in selection) selection - dialog.id else selection + dialog.id
+                }
+            }
+        }
+        Button(enabled = selection.isNotEmpty(), onClick = {
+            val since = if (days == 0) 0 else System.currentTimeMillis() - days * 86400000L
+            vm.importDialogs(preview, selection, since)
+            done()
+        }, modifier = Modifier.fillMaxWidth()) { Text("建立索引 · " + selection.size + " 个对话") }
+    }
+}
+
+@Composable
+fun DialogsScreen(vm: LibraryViewModel, open: (Browse) -> Unit, add: () -> Unit) {
+    var search by remember { mutableStateOf("") }
+    var editing by remember { mutableStateOf<Folder?>(null) }
+    Column(Modifier.fillMaxSize().padding(horizontal = 18.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Heading("对话", Modifier.weight(1f))
+            Tool(Icons.Outlined.CreateNewFolder, "新建分组") {
+                editing = Folder(UUID.randomUUID().toString(), "", emptySet())
+            }
+            Tool(Icons.Outlined.Add, "添加来源", Aqua, add)
+        }
+        OutlinedTextField(search, { search = it }, singleLine = true, modifier = Modifier.fillMaxWidth(),
+            placeholder = { Text("搜索对话或分组") }, leadingIcon = { Icon(Icons.Outlined.Search, null) })
+        LazyColumn {
+            item { Option(Icons.Outlined.Dashboard, "全部对话", "合并相同视频") { open(Browse()) } }
+            items(vm.groups.filter { it.title.contains(search, true) }, key = { "folder" + it.id }) { folder ->
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.weight(1f)) {
+                        Option(Icons.Outlined.Folder, folder.title, folder.dialogs.size.toString() + " 个对话") {
+                            open(Browse(dialogs = folder.dialogs))
+                        }
+                    }
+                    Tool(Icons.Outlined.Edit, "编辑") { editing = folder }
+                }
+            }
+            items(vm.dialogs.filter { it.title.contains(search, true) }, key = { it.id }) { dialog ->
+                Option(Icons.Outlined.Forum, dialog.title, "未看 " + dialog.fresh + "  ·  已索引 " + dialog.total) {
+                    open(Browse(dialogs = setOf(dialog.id), originalMessages = true))
+                }
+            }
+        }
+    }
+    editing?.let { folder ->
+        var title by remember { mutableStateOf(folder.title) }
+        var selection by remember { mutableStateOf(folder.dialogs) }
+        Panel("对话分组", { editing = null }) {
+            OutlinedTextField(title, { title = it }, label = { Text("分组名称") })
+            LazyColumn(Modifier.heightIn(max = 300.dp)) {
+                items(vm.dialogs, key = { it.id }) { d ->
+                    Option(Icons.Outlined.Forum, d.title, selected = d.id in selection) {
+                        selection = if (d.id in selection) selection - d.id else selection + d.id
+                    }
+                }
+            }
+            Row {
+                Button(enabled = title.isNotBlank() && selection.isNotEmpty(), onClick = {
+                    vm.group(title, selection, folder); editing = null
+                }) { Text("保存") }
+                if (folder.title.isNotBlank()) TextButton(onClick = {
+                    vm.group(title, emptySet(), folder); editing = null
+                }) { Text("删除分组") }
+            }
+        }
+    }
+}
+
+@Composable
+fun CardActions(vm: LibraryViewModel, card: Card, close: () -> Unit, choose: (() -> Unit)?) {
+    val context = LocalContext.current
+    val sources by produceState<List<Video>>(emptyList(), card.groupId) {
+        value = withContext(Dispatchers.IO) { vm.library.sources(card.video.fileId) }
+    }
+    var tags by remember { mutableStateOf(card.tags) }
+    fun perform(action: Action, value: Boolean = true, text: String = "") {
+        vm.act(listOf(card), action, value, text)
+        close()
+    }
+    Panel(card.video.chatName, close) {
+        Text(card.video.caption.ifBlank { card.video.fileName }, maxLines = 5, overflow = TextOverflow.Ellipsis)
+        Description(dateLabel(card.video.sent) + " · " + durationText(card.video.duration) +
+            if (card.video.size > 0) " · " + (card.video.size / 1024 / 1024) + " MiB" else "")
+        Option(Icons.Outlined.DoneAll, if (card.watched) "标为未看" else "标为已看") {
+            perform(if (card.watched) Action.RESET else Action.WATCH)
+        }
+        Option(Icons.Outlined.BookmarkBorder, if (card.favorite) "取消收藏" else "收藏") { perform(Action.FAVORITE, !card.favorite) }
+        Option(Icons.Outlined.Schedule, if (card.later) "移出稍后看" else "稍后看") { perform(Action.LATER, !card.later) }
+        if (choose != null) {
+            Option(Icons.Outlined.VisibilityOff, "不感兴趣") { perform(Action.DISLIKE) }
+            Option(Icons.Outlined.Checklist, "多选") { choose(); close() }
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            OutlinedTextField(tags, { tags = it }, Modifier.weight(1f), label = { Text("标签，用逗号分隔") })
+            TextButton(onClick = { perform(Action.TAGS, true, tags.split(',', '，').map { it.trim() }.distinct()
+                .filter { it.isNotEmpty() }.joinToString(",")) }) { Text("保存") }
+        }
+        HorizontalDivider()
+        Text("消息来源 · " + sources.size)
+        sources.forEach { source ->
+            Option(Icons.Outlined.Link, source.chatName, dateLabel(source.sent) + when {
+                source.unavailable -> " · 已失效"
+                source.post.isBlank() -> " · 无原消息链接"
+                else -> " · 查看原消息"
+            }) {
+                if (source.post.isNotBlank() && safePost(source.post).isNotBlank()) {
+                    runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(source.post))) }
+                        .onFailure { vm.notice("此设备没有可用的原消息入口") }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun FilterSheet(vm: LibraryViewModel, close: () -> Unit) {
+    var filter by remember { mutableStateOf(vm.query) }
+    Panel("筛选与排序", close) {
+        Option(Icons.Outlined.ArrowDownward, "最新优先", selected = !filter.oldest) { filter = filter.copy(oldest = false) }
+        Option(Icons.Outlined.ArrowUpward, "最早优先", selected = filter.oldest) { filter = filter.copy(oldest = true) }
+        Text("视频时长")
+        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            listOf("全部" to (0L to Long.MAX_VALUE), "1 分钟内" to (1L to 60000L),
+                "1 至 10 分钟" to (60001L to 600000L), "10 分钟以上" to (600001L to Long.MAX_VALUE)).forEach { (name, range) ->
+                FilterChip(filter.minDuration == range.first, {
+                    filter = filter.copy(minDuration = range.first, maxDuration = range.second)
+                }, label = { Text(name) })
+            }
+        }
+        OutlinedTextField(filter.tag, { filter = filter.copy(tag = it) }, Modifier.fillMaxWidth(),
+            singleLine = true, label = { Text("标签") })
+        Option(Icons.Outlined.VideoLibrary, "隐藏已失效来源", selected = filter.availableOnly) {
+            filter = filter.copy(availableOnly = !filter.availableOnly)
+        }
+        Row {
+            Button(onClick = { vm.reload(filter, true); close() }) { Text("应用筛选") }
+            TextButton(onClick = { vm.reload(Browse(), true); close() }) { Text("全部清除") }
+        }
+    }
+}
+
+@OptIn(coil.annotation.ExperimentalCoilApi::class)
+@Composable
+fun SettingsScreen(vm: LibraryViewModel, browse: (Browse) -> Unit, open: (String) -> Unit) {
+    var revision by remember { mutableIntStateOf(0) }
+    val stats by produceState("", revision, vm.status) {
+        value = withContext(Dispatchers.IO) {
+            val media = vm.app.media
+            val short = vm.app.previewDir.listFiles().orEmpty().sumOf { it.length() }
+            "片段 " + media.cache.size() / 1048576 + " MiB · 动态封面 " + short / 1048576 + " MiB" +
+                "\n本次网络读取 " + media.cache.received.get() / 1048576 + " MiB · 缓存命中 " +
+                media.cache.reused.get() / 1048576 + " MiB"
+        }
+    }
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 16.dp)) {
+        Heading("我的")
+        Spacer(Modifier.height(12.dp))
+        Option(Icons.Outlined.AddCircleOutline, "添加来源", "目录导入、设备视频和机器人") { open("source") }
+        Option(Icons.Outlined.CloudSync, "数据与同步", if (vm.paired) vm.status.ifBlank { "已配对" } else "连接个人服务器") {
+            open("sync")
+        }
+        Option(Icons.Outlined.SettingsSuggest, "浏览与播放",
+            vm.columns.toString() + " 列 · 有效播放 " + vm.seconds + " 秒标记已看") { open("settings") }
+        HorizontalDivider(color = Layer)
+        Option(Icons.Outlined.History, "观看历史") { browse(Browse(Filter.HISTORY)) }
+        Option(Icons.Outlined.VisibilityOff, "不感兴趣") { browse(Browse(Filter.SKIPPED)) }
+        Option(Icons.Outlined.ContentCopy, "相似视频") { open("similar") }
+        HorizontalDivider(color = Layer)
+        Option(Icons.Outlined.Cached, "媒体缓存", stats) { revision++ }
+        TextButton(onClick = { vm.launchTask("清理缓存") {
+            withContext(Dispatchers.IO) {
+                vm.app.media.cache.clear()
+                vm.app.previewDir.listFiles()?.forEach { it.delete() }
+                coil.Coil.imageLoader(vm.app).diskCache?.clear()
+                coil.Coil.imageLoader(vm.app).memoryCache?.clear()
+            }
+            revision++
+        } }) { Text("清除临时缓存") }
+    }
+}
+
+@Composable
+fun PlaybackSettings(vm: LibraryViewModel, close: () -> Unit) {
+    var seconds by remember { mutableStateOf(vm.seconds.toString()) }
+    Panel("浏览与播放", close) {
+        Text("瀑布墙列数")
+        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            for (n in 2..4) FilterChip(vm.columns == n, { vm.changeColumns(n) }, label = { Text(n.toString() + " 列") })
+        }
+        Text("预览网络")
+        listOf("wifi" to "非计量网络自动预览", "all" to "所有网络自动预览", "cache" to "仅用本机资源").forEach { (key, label) ->
+            Option(Icons.Outlined.NetworkCheck, label, selected = vm.previewNetwork == key) {
+                vm.previewNetwork = key; vm.save("network", key)
+            }
+        }
+        OutlinedTextField(seconds, { seconds = it.filter(Char::isDigit).take(3) }, label = { Text("有效播放秒数 · 1 到 300") },
+            modifier = Modifier.fillMaxWidth(), singleLine = true)
+        Description("短于门槛的视频观看 80% 后记为已看。瀑布墙预览不计时。")
+        Button(onClick = { vm.seconds = seconds.toInt(); vm.save("seconds", seconds); close() },
+            enabled = (seconds.toIntOrNull() ?: 0) in 1..300) { Text("完成") }
+    }
+}
+
+@Composable
+fun SyncSheet(vm: LibraryViewModel, close: () -> Unit) {
+    var base by remember { mutableStateOf("") }
+    var code by remember { mutableStateOf("") }
+    var key by remember { mutableStateOf("") }
+    var reveal by remember { mutableStateOf(false) }
+    val info by produceState("", vm.paired, vm.status) {
+        value = withContext(Dispatchers.IO) {
+            "本地版本 " + vm.library.cursor() + " · 待同步 " + vm.library.backlog() +
+                "\n" + vm.library.setting("syncError").orEmpty()
+        }
+    }
+    Panel("数据与同步", close) {
+        Description(info)
+        if (vm.paired) {
+            Text(vm.status.ifBlank { "已配对" })
+            Button(onClick = { close(); vm.sync() }) { Text("立即同步") }
+            TextButton(onClick = { close(); vm.sync(backup = true) }) { Text("请求服务器备份") }
+            TextButton(onClick = { vm.app.disconnect(); vm.paired = false; close() }) { Text("断开此设备") }
+        } else {
+            OutlinedTextField(base, { base = it }, Modifier.fillMaxWidth(), label = { Text("服务器 HTTPS 地址") }, singleLine = true)
+            OutlinedTextField(code, { code = it }, Modifier.fillMaxWidth(), label = { Text("一次性配对码") },
+                singleLine = true, visualTransformation = PasswordVisualTransformation())
+            Description("首台设备生成恢复密钥并另行保管。其他设备填写同一密钥。")
+            OutlinedTextField(key, { key = it }, Modifier.fillMaxWidth(), label = { Text("恢复密钥") },
+                visualTransformation = PasswordVisualTransformation(), singleLine = true)
+            Row {
+                TextButton(onClick = { key = newLibraryKey(); reveal = true }) { Text("生成新密钥") }
+                TextButton(onClick = { reveal = !reveal }) { Text(if (reveal) "隐藏" else "查看以便保存") }
+            }
+            if (reveal) SelectionContainer { Text(key, color = Aqua, fontSize = 14.sp) }
+            Button(enabled = key.isNotBlank() && code.isNotBlank() && base.isNotBlank(),
+                onClick = { close(); vm.sync(base, code, key) }) { Text("配对并同步") }
+        }
+    }
+}

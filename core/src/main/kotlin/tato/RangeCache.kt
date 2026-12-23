@@ -85,6 +85,11 @@ class RangeCache(
 
     fun size(): Long = synchronized(disk) { diskBytes }
 
+    fun cached(video: Video, offset: Long): Chunk? {
+        val start = offset / BLOCK * BLOCK
+        return load(File(folder, video.fileId + "-" + start + ".block"), start)
+    }
+
     fun clear() = synchronized(disk) {
         cacheEpoch++
         files().forEach { it.delete() }

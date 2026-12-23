@@ -5,6 +5,7 @@ import kotlinx.serialization.encodeToString
 
 class Library(path: String) : AutoCloseable {
     internal val db = Sql(path)
+    internal val syncLock = Any()
     val device: String = db.setting("device") ?: newId().also { db.save("device", it) }
 
     @Synchronized
@@ -26,6 +27,14 @@ class Library(path: String) : AutoCloseable {
     fun pending(limit: Int = 64): List<Change> = db.rows(
         "SELECT id,device,serial,known,type,data FROM log WHERE seq IS NULL ORDER BY local_id LIMIT ?", limit
     ) { Change(getText(0), getText(1), getLong(2), getLong(3), getText(4), getText(5)) }
+
+    @Synchronized
+    internal fun sealed(change: Change, cipher: LibraryCipher): Envelope {
+        // Keep the very same authenticated ciphertext for retries after an interrupted upload.
+        val key = "sealed:" + change.id
+        db.setting(key)?.let { return format.decodeFromString(it) }
+        return cipher.seal(change).also { db.save(key, format.encodeToString(it)) }
+    }
 
     private fun add(type: String, data: String, entity: String = ""): String {
         val serial = (db.setting("serial")?.toLong() ?: 0L) + 1
@@ -120,6 +129,10 @@ class Library(path: String) : AutoCloseable {
     fun currentEpoch(file: String) = db.string("SELECT epoch FROM state WHERE file=?", file).orEmpty()
 
     @Synchronized
+    fun watched(file: String): Boolean =
+        db.number("SELECT watched FROM shared WHERE cluster=?", db.clusterOf(file)) == 1L
+
+    @Synchronized
     fun session(v: Video, threshold: Long = 5000) = WatchSession(v, currentEpoch(v.fileId), threshold)
 
     @Synchronized
@@ -188,6 +201,34 @@ class Library(path: String) : AutoCloseable {
         Triple(getText(0), getText(1), getText(2))
     }
 
+    @Synchronized
+    fun candidates(limit: Int = 100) = db.candidates(limit)
+
+    private fun applyFingerprint(fp: Fingerprint) {
+        db.exec("INSERT OR REPLACE INTO fingerprints VALUES(?,?,?)", fp.file, fp.type, fp.value)
+    }
+
+    @Synchronized
+    fun storeFingerprints(fingerprints: List<Fingerprint>) = db.transaction {
+        for (fp in fingerprints) {
+            if (db.string("SELECT value FROM fingerprints WHERE file=? AND type=?", fp.file, fp.type) == fp.value) continue
+            applyFingerprint(fp)
+            add("fingerprint", format.encodeToString(fp), fp.file)
+            if (fp.type != "sha256") continue
+            val matches = db.rows(
+                """SELECT DISTINCT other.file FROM fingerprints other
+                   JOIN clips a ON a.file=other.file JOIN clips b ON a.size=b.size AND b.file=?
+                   WHERE other.type='sha256' AND other.value=? AND other.file<>? AND a.size>0
+                     AND NOT EXISTS(SELECT 1 FROM relations WHERE first=min(other.file,?)
+                         AND second=max(other.file,?) AND linked=0)""",
+                fp.file, fp.value, fp.file, fp.file, fp.file
+            ) { getText(0) }
+            for (other in matches) if (db.clusterOf(other) != db.clusterOf(fp.file)) {
+                relate(fp.file, other, true, "完整文件相同")
+            }
+        }
+    }
+
     /** A receipt never advances the pull cursor. Only contiguous server records may do so. */
     @Synchronized
     fun accept(generation: String, records: List<Confirmed>) = db.transaction {
@@ -207,6 +248,7 @@ class Library(path: String) : AutoCloseable {
                 "catalog" -> ""
                 "event", "link" -> format.decodeFromString<Event>(change.data).file
                 "folder" -> format.decodeFromString<Folder>(change.data).id
+                "fingerprint" -> format.decodeFromString<Fingerprint>(change.data).file
                 else -> error("未知增量类型，请升级客户端")
             }
             if (existing == null) {
@@ -217,12 +259,14 @@ class Library(path: String) : AutoCloseable {
                     change.id, change.type, change.device, change.serial
                 ) == 1L) { "操作标识冲突" }
                 db.exec("UPDATE log SET seq=? WHERE id=?", seq, change.id)
+                db.exec("DELETE FROM settings WHERE key=?", "sealed:" + change.id)
             }
             when (change.type) {
                 "catalog" -> if (existing == null) format.decodeFromString<List<Video>>(change.data).forEach(::applyVideo)
                 "event" -> touched.add(entity)
                 "link" -> regroup = true
                 "folder" -> updateFolder(entity)
+                "fingerprint" -> applyFingerprint(format.decodeFromString(change.data))
             }
             last = seq
         }

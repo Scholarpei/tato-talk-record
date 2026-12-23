@@ -1,0 +1,140 @@
+package tato
+
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Rect
+import android.media.MediaMetadataRetriever
+import android.net.Uri
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
+import java.io.File
+import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+
+private const val FRAMES = 14
+private const val INTERVAL_MS = 150
+private val decoders = Semaphore(2)
+private val generating = mutableSetOf<String>()
+
+/** A short filmstrip lets the visible wall animate without one live player per tile. */
+@Composable
+fun LoopPreview(vm: LibraryViewModel, video: Video, animate: Boolean) {
+    val app = vm.app
+    var strip by remember(video.fileId) { mutableStateOf<Bitmap?>(null) }
+    var frame by remember(video.fileId) { mutableIntStateOf(0) }
+    val owner = LocalLifecycleOwner.current
+    LaunchedEffect(animate, video.fileId, vm.previewNetwork, owner) {
+        if (!animate) {
+            strip = null
+            frame = 0
+            return@LaunchedEffect
+        }
+        owner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            val online = vm.previewNetwork == "all" || (vm.previewNetwork == "wifi" && !app.metered)
+            strip = withContext(Dispatchers.IO) {
+                val target = File(app.previewDir, "v1-" + video.fileId + ".jpg")
+                if (target.isFile) {
+                    target.setLastModified(System.currentTimeMillis())
+                    BitmapFactory.decodeFile(target.path)?.let { return@withContext it }
+                    target.delete()
+                }
+                if (!online && app.library.item(video.rowId)?.url?.startsWith("content:") != true) return@withContext null
+                decoders.withPermit {
+                    ensureActive()
+                    if (!synchronized(generating) { generating.add(video.fileId) }) return@withPermit null
+                    try {
+                        val ticket = app.media.previewTicket(online)
+                        try {
+                            makeStrip(app, video, target, ticket)
+                        } finally {
+                            app.media.finishPreview(ticket)
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        null
+                    } finally {
+                        synchronized(generating) { generating.remove(video.fileId) }
+                    }
+                }
+            }
+            if (strip != null) while (isActive) {
+                delay(INTERVAL_MS.toLong())
+                frame = (frame + 1) % FRAMES
+            }
+        }
+    }
+    val sheet = strip ?: return
+    val tileHeight = sheet.height / FRAMES
+    val image = remember(sheet, frame) {
+        Bitmap.createBitmap(sheet, 0, frame * tileHeight, sheet.width, tileHeight).asImageBitmap()
+    }
+    Image(image, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+}
+
+private suspend fun makeStrip(app: RecordApp, video: Video, file: File, ticket: ReadTicket): Bitmap? {
+    val (source, url) = app.media.locate(video) ?: return null
+    val retriever = MediaMetadataRetriever()
+    var lease: Bridge.Lease? = null
+    val temp = File(file.parentFile, file.name + ".tmp")
+    try {
+        if (url.startsWith("content:")) retriever.setDataSource(app, Uri.parse(url))
+        else {
+            lease = app.bridge.lease(source, url, ticket, sequential = false)
+            retriever.setDataSource(lease.url, emptyMap())
+        }
+        val duration = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()
+            ?: video.duration
+        val step = if (duration > 0) minOf(duration / FRAMES, INTERVAL_MS.toLong()) else INTERVAL_MS.toLong()
+        val width = 168
+        val height = (width / video.ratio).toInt().coerceIn(90, 300)
+        val sheet = Bitmap.createBitmap(width, height * FRAMES, Bitmap.Config.RGB_565)
+        val canvas = Canvas(sheet)
+        val hashes = mutableListOf<String>()
+        for (index in 0 until FRAMES) {
+            currentCoroutineContext().ensureActive()
+            ticket.checkActive()
+            val bitmap = retriever.getScaledFrameAtTime(index * step * 1000, MediaMetadataRetriever.OPTION_CLOSEST,
+                width, height) ?: return null
+            canvas.drawBitmap(bitmap, null, Rect(0, index * height, width, (index + 1) * height), null)
+            if (index in listOf(2, 6, 10, 13)) {
+                val tiny = Bitmap.createScaledBitmap(bitmap, 9, 8, true)
+                val pixels = IntArray(72)
+                tiny.getPixels(pixels, 0, 9, 0, 0, 9, 8)
+                visualHash(pixels)?.let { hashes.add(it) }
+                if (tiny !== bitmap) tiny.recycle()
+            }
+            bitmap.recycle()
+        }
+        if (hashes.distinct().size >= 3) app.library.storeFingerprints(
+            listOf(Fingerprint(video.fileId, "frames-v1", hashes.joinToString("-")))
+        )
+        temp.outputStream().buffered().use { sheet.compress(Bitmap.CompressFormat.JPEG, 80, it) }
+        if (temp.renameTo(file)) trimPreviews(app.previewDir)
+        return sheet
+    } finally {
+        lease?.close()
+        retriever.release()
+        temp.delete()
+    }
+}
+
+private fun trimPreviews(dir: File) {
+    val files = dir.listFiles { file -> file.extension == "jpg" }.orEmpty()
+    var total = files.sumOf { it.length() }
+    if (total < 256L * 1024 * 1024) return
+    for (file in files.sortedBy { it.lastModified() }) {
+        val size = file.length()
+        if (file.delete()) total -= size
+        if (total < 230L * 1024 * 1024) break
+    }
+}

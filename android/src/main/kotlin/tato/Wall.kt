@@ -1,0 +1,264 @@
+package tato
+
+import android.app.DatePickerDialog
+import android.content.Intent
+import android.net.Uri
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.*
+import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.staggeredgrid.*
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.*
+import androidx.compose.material.icons.outlined.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.*
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.*
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import coil.compose.AsyncImage
+import java.time.*
+import java.time.format.DateTimeFormatter
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlin.math.abs
+
+fun dateLabel(time: Long): String = if (time == 0L) "未知日期" else
+    Instant.ofEpochMilli(time).atZone(ZoneId.systemDefault()).format(DateTimeFormatter.ofPattern("yyyy 年 M 月 d 日"))
+
+@OptIn(ExperimentalFoundationApi::class, ExperimentalMaterial3Api::class)
+@Composable
+fun Wall(vm: LibraryViewModel, saved: Boolean, covered: Boolean, open: (String) -> Unit) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val grid = rememberLazyStaggeredGridState()
+    val query = vm.query
+    val cards = vm.cards
+    var menu by remember { mutableStateOf<Card?>(null) }
+    var filterSheet by remember { mutableStateOf(false) }
+    var sourceMenu by remember { mutableStateOf(false) }
+    var searching by remember { mutableStateOf(false) }
+    var search by remember { mutableStateOf(query.text) }
+    val chosen = remember { mutableStateMapOf<String, Card>() }
+    var active by remember { mutableStateOf(emptySet<Int>()) }
+    var menuMode by remember { mutableStateOf(false) }
+    val inFront = !covered && chosen.isEmpty() && menu == null && !filterSheet && !sourceMenu
+    val isScrolling = grid.isScrollInProgress
+    val first by remember { derivedStateOf { grid.firstVisibleItemIndex } }
+    LaunchedEffect(vm.refreshId) {
+        if (vm.refreshId > 0 && cards.isNotEmpty()) grid.scrollToItem(0)
+    }
+    LaunchedEffect(query.text) { if (!searching) search = query.text }
+    LaunchedEffect(search) {
+        if (searching && search != query.text) {
+            delay(250)
+            vm.reload(vm.query.copy(text = search), true)
+        }
+    }
+    LaunchedEffect(grid) {
+        snapshotFlow {
+            val index = grid.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+            index to cards.size
+        }.distinctUntilChanged().collect { (index, size) ->
+            if (size > 0 && index >= size - 18) vm.more()
+        }
+    }
+    LaunchedEffect(inFront, isScrolling, vm.mode, cards.size, vm.columns, vm.refreshId) {
+        active = emptySet()
+        if (!inFront || isScrolling) return@LaunchedEffect
+        delay(300)
+        val info = grid.layoutInfo
+        val center = (info.viewportStartOffset + info.viewportEndOffset) / 2
+        val visible = info.visibleItemsInfo.sortedBy { abs(it.offset.y + it.size.height / 2 - center) }
+        active = if (vm.mode == ViewMode.SMART) visible.take(3).map { it.index }.toSet()
+                 else visible.map { it.index }.toSet()
+    }
+    BackHandler(chosen.isNotEmpty() || searching) {
+        if (chosen.isNotEmpty()) chosen.clear() else {
+            searching = false
+            search = ""
+            vm.reload(query.copy(text = ""), true)
+        }
+    }
+
+    Column(Modifier.fillMaxSize()) {
+        Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(start = 14.dp, end = 4.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            if (chosen.isNotEmpty()) {
+                Tool(Icons.Outlined.Close, "取消") { chosen.clear() }
+                Text("已选 " + chosen.values.distinctBy { it.groupId }.size + " 个内容", Modifier.weight(1f))
+                Tool(Icons.Outlined.DoneAll, "标为已看") { vm.act(chosen.values.toList(), Action.WATCH); chosen.clear() }
+                Tool(Icons.Outlined.VisibilityOff, "不感兴趣") { vm.act(chosen.values.toList(), Action.DISLIKE); chosen.clear() }
+                Tool(Icons.Outlined.BookmarkAdd, "收藏") { vm.act(chosen.values.toList(), Action.FAVORITE); chosen.clear() }
+            } else {
+                if (searching) {
+                    OutlinedTextField(search, { search = it }, singleLine = true,
+                        placeholder = { Text("说明、文件名、对话") }, modifier = Modifier.weight(1f),
+                        trailingIcon = { Tool(Icons.Outlined.Close, "关闭搜索") {
+                            searching = false; search = ""; vm.reload(query.copy(text = ""), true)
+                        } })
+                } else {
+                    val label = when {
+                        saved -> "收藏"
+                        query.dialogs.isEmpty() -> "全部对话"
+                        query.originalMessages -> vm.dialogs.find { it.id in query.dialogs }?.title ?: "当前对话"
+                        else -> vm.groups.find { it.dialogs == query.dialogs }?.title ?: "分组"
+                    }
+                    Row(Modifier.weight(1f).clickable { sourceMenu = true }, verticalAlignment = Alignment.CenterVertically) {
+                        Text(label, fontSize = 21.sp, fontWeight = FontWeight.Bold, maxLines = 1,
+                            overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+                        Icon(Icons.Outlined.ExpandMore, "切换对话", tint = Hint)
+                    }
+                    Tool(Icons.Outlined.Search, "搜索") { searching = true }
+                    Tool(Icons.Outlined.CalendarMonth, "日期", if (query.since > 0) Aqua else Ink) {
+                        val day = if (query.since == 0L) LocalDate.now()
+                            else Instant.ofEpochMilli(query.since).atZone(ZoneId.systemDefault()).toLocalDate()
+                        DatePickerDialog(context, { _, year, month, date -> vm.date(LocalDate.of(year, month + 1, date)) },
+                            day.year, day.monthValue - 1, day.dayOfMonth).show()
+                    }
+                }
+                Tool(Icons.Outlined.Tune, "筛选") { filterSheet = true }
+                Tool(Icons.Outlined.Add, "添加来源", Aqua) { open("source") }
+            }
+        }
+
+        val filters = if (saved) listOf(Filter.FAVORITE, Filter.LATER) else
+            listOf(Filter.ALL, Filter.FRESH, Filter.SEEN, Filter.RESUME, Filter.HISTORY, Filter.SKIPPED)
+        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp),
+            horizontalArrangement = Arrangement.spacedBy(20.dp)) {
+            filters.forEach { f ->
+                Column(Modifier.clickable { vm.reload(query.copy(filter = f), true) }.padding(top = 6.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text(f.label, color = if (f == query.filter) Aqua else Hint,
+                        fontWeight = if (f == query.filter) FontWeight.Bold else FontWeight.Normal)
+                    Spacer(Modifier.height(8.dp))
+                    Box(Modifier.width(24.dp).height(3.dp).background(if (f == query.filter) Aqua else Color.Transparent))
+                }
+            }
+        }
+        HorizontalDivider(color = Layer)
+        Row(Modifier.fillMaxWidth().heightIn(min = 45.dp).padding(start = 14.dp, end = 4.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            val whenSent = cards.getOrNull(first)?.video?.sent ?: 0L
+            Text(if (query.since > 0) dateLabel(query.since) + " ×" else if (whenSent == 0L) "视频库" else dateLabel(whenSent),
+                Modifier.weight(1f).clickable(enabled = query.since > 0) { vm.date(null) },
+                color = Hint, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Box {
+                TextButton(onClick = { menuMode = true }) {
+                    Text(if (vm.mode == ViewMode.SMART) "智能预览" else "动态封面墙", fontSize = 13.sp)
+                    Icon(Icons.Outlined.ExpandMore, null, Modifier.size(16.dp))
+                }
+                DropdownMenu(menuMode, { menuMode = false }) {
+                    DropdownMenuItem(text = { Text("智能预览") }, onClick = { vm.switchMode(ViewMode.SMART); menuMode = false })
+                    DropdownMenuItem(text = { Text("动态封面墙") }, onClick = { vm.switchMode(ViewMode.MOTION); menuMode = false })
+                }
+            }
+            Tool(Icons.Outlined.PlayCircleOutline, "连续播放") {
+                if (cards.isNotEmpty()) vm.playback = QueueState(first, true)
+            }
+            Tool(Icons.Outlined.Refresh, "刷新") { vm.reload() }
+        }
+
+        if (!vm.loaded || vm.loading && cards.isEmpty()) {
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
+        } else if (cards.isEmpty()) {
+            val initial = vm.dialogs.isEmpty()
+            Column(Modifier.fillMaxSize().padding(horizontal = 28.dp),
+                horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
+                Icon(if (initial) Icons.Outlined.VideoLibrary else Icons.Outlined.FilterAltOff, null,
+                    Modifier.size(52.dp), tint = Aqua)
+                Spacer(Modifier.height(18.dp))
+                Heading(if (initial) "添加你的第一组视频" else "没有匹配的视频")
+                Text(if (initial) "从聊天导出目录、系统分享或机器人开始。" else "可以更换日期、对话或观看状态。",
+                    color = Hint, modifier = Modifier.padding(vertical = 12.dp), fontSize = 14.sp)
+                Button(onClick = { if (initial) open("source") else vm.reload(Browse(), true) }) {
+                    Text(if (initial) "选择来源" else "清除筛选")
+                }
+                if (initial) TextButton(onClick = { open("sync") }) { Text("从同步服务器恢复") }
+            }
+        } else {
+            LazyVerticalStaggeredGrid(
+                columns = StaggeredGridCells.Fixed(vm.columns), state = grid,
+                modifier = Modifier.fillMaxSize().pointerInput(vm.columns) {
+                    var scale = 1f
+                    detectTransformGestures { _, _, zoom, _ ->
+                        scale *= zoom
+                        if (scale > 1.20f || scale < 0.83f) {
+                            val anchor = grid.firstVisibleItemIndex
+                            vm.changeColumns(vm.columns + if (scale > 1f) -1 else 1)
+                            scope.launch { grid.scrollToItem(anchor) }
+                            scale = 1f
+                        }
+                    }
+                }, contentPadding = PaddingValues(horizontal = 5.dp, vertical = 3.dp),
+                horizontalArrangement = Arrangement.spacedBy(3.dp), verticalItemSpacing = 3.dp
+            ) {
+                itemsIndexed(cards, key = { _, c -> c.video.rowId }) { index, card ->
+                    val selected = card.video.rowId in chosen
+                    VideoCard(vm, card, inFront && index in active && !isScrolling, selected,
+                        Modifier.combinedClickable(
+                            onClick = {
+                                if (chosen.isNotEmpty()) {
+                                    if (selected) chosen.remove(card.video.rowId) else chosen[card.video.rowId] = card
+                                } else vm.playback = QueueState(index, false)
+                            },
+                            onDoubleClick = { vm.act(listOf(card), Action.FAVORITE, !card.favorite) },
+                            onLongClick = { menu = card }
+                        )) { menu = card }
+                }
+            }
+        }
+    }
+    if (sourceMenu) ModalBottomSheet(onDismissRequest = { sourceMenu = false }) {
+        DialogsScreen(vm, { vm.reload(it, true); sourceMenu = false }) { sourceMenu = false; open("source") }
+    }
+    if (filterSheet) FilterSheet(vm) { filterSheet = false }
+    menu?.let { current ->
+        CardActions(vm, current, { menu = null }) { chosen[current.video.rowId] = current }
+    }
+}
+
+@Composable
+private fun VideoCard(vm: LibraryViewModel, card: Card, animate: Boolean, selected: Boolean,
+                      modifier: Modifier, sources: () -> Unit) {
+    val video = card.video
+    val poster by produceState<String?>(null, video.rowId, vm.botAccount) {
+        value = withContext(Dispatchers.IO) { runCatching { vm.app.media.address(video, true) }.getOrNull() }
+    }
+    val border = if (selected) Modifier.border(3.dp, Aqua) else Modifier
+    Box(modifier.fillMaxWidth().aspectRatio(video.ratio).clip(RoundedCornerShape(4.dp)).then(border).background(Layer)) {
+        if (poster != null) AsyncImage(poster, video.caption, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+        else Column(Modifier.align(Alignment.Center).padding(10.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+            Icon(Icons.Outlined.PlayCircle, null, tint = Hint)
+            Text(video.caption.ifBlank { video.fileName.ifBlank { video.chatName } }, color = Ink, fontSize = 11.sp,
+                maxLines = 2, lineHeight = 14.sp, overflow = TextOverflow.Ellipsis)
+        }
+        if (card.playable) LoopPreview(vm, video, animate)
+        Box(Modifier.fillMaxSize().background(Brush.verticalGradient(
+            listOf(Color.Black.copy(alpha = .24f), Color.Transparent, Color.Black.copy(alpha = .56f)))))
+        if (card.sources > 1) Text(card.sources.toString() + " 来源",
+            Modifier.align(Alignment.TopStart).clickable(onClick = sources).padding(5.dp),
+            fontSize = 10.sp, color = Color.White)
+        if (card.watched || selected) Icon(if (card.disliked) Icons.Outlined.VisibilityOff else Icons.Outlined.CheckCircle,
+            if (selected) "选中" else "已看", Modifier.align(Alignment.TopEnd).padding(4.dp).size(17.dp), tint = Aqua)
+        if (card.favorite) Icon(Icons.Outlined.Bookmark, "已收藏",
+            Modifier.align(Alignment.BottomStart).padding(4.dp).size(16.dp), tint = Color.White)
+        val label = when {
+            video.unavailable -> "来源失效"
+            !card.playable -> "仅目录"
+            video.duration > 0 -> durationText(video.duration)
+            else -> ""
+        }
+        Text(label, Modifier.align(Alignment.BottomEnd).padding(horizontal = 6.dp, vertical = 4.dp),
+            fontSize = 11.sp, lineHeight = 13.sp, fontWeight = FontWeight.Medium, color = Color.White)
+        if (card.progress > 0) Box(Modifier.align(Alignment.BottomStart).fillMaxWidth(card.progress).height(2.dp).background(Aqua))
+    }
+}

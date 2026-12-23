@@ -1,0 +1,294 @@
+package tato
+
+import android.app.Activity
+import android.content.pm.ActivityInfo
+import android.os.SystemClock
+import androidx.activity.compose.BackHandler
+import androidx.annotation.OptIn
+import androidx.compose.foundation.*
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.layout.*
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.outlined.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.*
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.ui.AspectRatioFrameLayout
+import androidx.media3.ui.PlayerView
+import kotlinx.coroutines.*
+import kotlin.math.abs
+
+@OptIn(UnstableApi::class)
+@Composable
+fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
+    val context = LocalContext.current
+    val activity = context as? Activity
+    val owner = LocalLifecycleOwner.current
+    val media = vm.app.media
+    val player = remember {
+        val buffer = DefaultLoadControl.Builder().setBufferDurationsMs(7000, 35000, 800, 1800)
+            .setPrioritizeTimeOverSizeThresholds(true).build()
+        ExoPlayer.Builder(context).setLoadControl(buffer).build()
+    }
+    var index by remember { mutableIntStateOf(queue.index) }
+    var attempt by remember { mutableIntStateOf(0) }
+    var help by remember { mutableStateOf<String?>(null) }
+    var changing by remember { mutableStateOf(false) }
+    var expanded by remember { mutableStateOf(false) }
+    var continuous by remember { mutableStateOf(queue.continuous) }
+    var playing by remember { mutableStateOf(false) }
+    var waiting by remember { mutableStateOf(true) }
+    var time by remember { mutableLongStateOf(0) }
+    var duration by remember { mutableLongStateOf(0) }
+    var seek by remember { mutableStateOf<Float?>(null) }
+    var current by remember { mutableStateOf<WatchSession?>(null) }
+    var lease by remember { mutableStateOf<Bridge.Lease?>(null) }
+    var speed by remember { mutableFloatStateOf(1f) }
+    var zoom by remember { mutableStateOf(false) }
+    val card = vm.cards.getOrNull(index)
+    if (card == null) {
+        LaunchedEffect(Unit) { vm.playback = null }
+        return
+    }
+    val video = card.video
+
+    fun save(end: Boolean = false) {
+        current?.checkpoint(end)?.let(vm::progress)
+    }
+    fun leave() {
+        save()
+        current = null
+        vm.playback = null
+    }
+    fun advance(direction: Int, skipDisliked: Boolean = true) {
+        if (changing) return
+        var target = index + direction
+        while (target in vm.cards.indices && skipDisliked && vm.cards[target].disliked) target += direction
+        if (target !in vm.cards.indices) {
+            vm.notice(if (direction > 0) "已到末尾" else "已是第一条")
+            if (direction > 0 && card.disliked) leave()
+            return
+        }
+        changing = true
+        save()
+        current = null
+        player.stop()
+        lease?.close()
+        media.prioritizePlayback()
+        index = target
+    }
+
+    DisposableEffect(player, owner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE) {
+                player.pause()
+                media.prioritizePlayback()
+                save()
+            }
+        }
+        owner.lifecycle.addObserver(observer)
+        onDispose {
+            owner.lifecycle.removeObserver(observer)
+            player.release()
+            lease?.close()
+            media.prioritizePlayback()
+            activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        }
+    }
+    BackHandler { leave() }
+
+    LaunchedEffect(video.rowId, attempt) {
+        changing = false
+        media.prioritizePlayback()
+        lease?.close()
+        player.stop()
+        current = null
+        waiting = true
+        help = null
+        time = 0
+        seek = null
+        duration = video.duration
+        if (index + 12 >= vm.cards.size) vm.more()
+        val target = withContext(Dispatchers.IO) { media.locate(video) }
+        if (target == null) {
+            waiting = false
+            help = if (video.unavailable) "原消息已失效，可查看其他来源" else "此设备缺少该视频的播放来源"
+            return@LaunchedEffect
+        }
+        val (source, address) = target
+        val playable = if (address.startsWith("content:")) address else {
+            vm.app.bridge.lease(source, address).also { lease = it }.url
+        }
+        val watch = withContext(Dispatchers.IO) { vm.library.session(video, vm.seconds * 1000L) }
+        current = watch
+        val listener = object : Player.Listener {
+            override fun onIsPlayingChanged(isPlaying: Boolean) {
+                if (watch !== current) return
+                playing = isPlaying
+                watch.sample(SystemClock.elapsedRealtime(), player.currentPosition, isPlaying, player.duration, player.playbackParameters.speed)
+            }
+            override fun onPlaybackStateChanged(state: Int) {
+                if (watch !== current) return
+                waiting = state == Player.STATE_BUFFERING
+                if (waiting) media.prioritizePlayback()
+                if (state == Player.STATE_ENDED && !changing) {
+                    save(true)
+                    if (continuous) advance(1)
+                }
+            }
+            override fun onPlayerError(error: PlaybackException) {
+                if (watch !== current) return
+                waiting = false
+                help = "播放失败，检查网络或重新选择来源"
+                media.prioritizePlayback()
+            }
+        }
+        player.addListener(listener)
+        try {
+            player.setMediaItem(MediaItem.fromUri(playable), if (card.completed) 0 else card.position)
+            player.prepare()
+            player.setPlaybackSpeed(speed)
+            player.playWhenReady = true
+            var lastWrite = 0L
+            var marked = card.watched
+            while (isActive && current === watch) {
+                delay(250)
+                time = player.currentPosition
+                if (player.duration > 0) duration = player.duration
+                watch.sample(SystemClock.elapsedRealtime(), time, player.isPlaying && seek == null, duration, player.playbackParameters.speed)
+                if (watch.elapsed - lastWrite >= 5000 || (!marked && watch.reached)) {
+                    lastWrite = watch.elapsed
+                    save()
+                    if (watch.reached) marked = true
+                }
+                val plan = PlaybackBudget.next(player.bufferedPosition - time, player.isPlaying,
+                    seek != null, duration > 0 && player.bufferedPosition >= duration, vm.app.metered)
+                media.preload(vm.cards.drop(index + 1).take(3).map { it.video }, plan)
+            }
+        } finally {
+            player.removeListener(listener)
+            vm.fingerprint(video)
+        }
+    }
+
+    fun toggle() {
+        if (player.isPlaying) {
+            player.pause()
+            save()
+        } else if (player.playbackState == Player.STATE_ENDED) {
+            attempt++
+        } else player.play()
+    }
+
+    Box(Modifier.fillMaxSize().background(Color.Black)) {
+        AndroidView(factory = { PlayerView(it).apply {
+            useController = false
+            this.player = player
+            keepScreenOn = true
+        } }, modifier = Modifier.fillMaxSize(), update = {
+            it.resizeMode = if (zoom) AspectRatioFrameLayout.RESIZE_MODE_ZOOM else AspectRatioFrameLayout.RESIZE_MODE_FIT
+        })
+        Box(Modifier.fillMaxSize().pointerInput(video.rowId, card.favorite) {
+            detectTapGestures(
+                onTap = { toggle() },
+                onDoubleTap = { vm.act(listOf(card), Action.FAVORITE, !card.favorite) },
+                onLongPress = { player.setPlaybackSpeed(2f) },
+                onPress = { tryAwaitRelease(); player.setPlaybackSpeed(speed) }
+            )
+        }.pointerInput(video.rowId) {
+            var drag = 0f
+            detectVerticalDragGestures(
+                onDragStart = { drag = 0f },
+                onDragEnd = { if (abs(drag) > 65.dp.toPx()) advance(if (drag < 0) 1 else -1, drag < 0) }
+            ) { _, delta -> drag += delta }
+        })
+        Row(Modifier.fillMaxWidth().statusBarsPadding().background(Color.Black.copy(alpha = .36f)),
+            verticalAlignment = Alignment.CenterVertically) {
+            Tool(Icons.AutoMirrored.Outlined.ArrowBack, "返回") { leave() }
+            Text((index + 1).toString() + " / " + vm.cards.size, Modifier.weight(1f))
+            TextButton(onClick = { continuous = !continuous }) { Text(if (continuous) "连续播放中" else "连续播放") }
+            Tool(Icons.Outlined.MoreVert, "更多") { expanded = true }
+        }
+        if (waiting) CircularProgressIndicator(Modifier.align(Alignment.Center))
+        else if (help != null) {
+            Column(Modifier.align(Alignment.Center).padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                Text(help.orEmpty())
+                Row {
+                    TextButton(onClick = { attempt++ }) { Text("重试") }
+                    TextButton(onClick = { expanded = true }) { Text("查看来源") }
+                    TextButton(onClick = { advance(1) }) { Text("下一条") }
+                }
+            }
+        } else if (!playing && seek == null) {
+            Icon(Icons.Outlined.PlayCircle, "播放", Modifier.align(Alignment.Center).size(66.dp), tint = Color.White)
+        }
+        Column(Modifier.align(Alignment.BottomCenter).navigationBarsPadding()
+            .background(Color.Black.copy(alpha = .48f)).padding(horizontal = 12.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text(video.chatName, fontWeight = androidx.compose.ui.text.font.FontWeight.Bold,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(video.caption.ifBlank { video.fileName.ifBlank { dateLabel(video.sent) } },
+                        style = MaterialTheme.typography.bodySmall, color = Hint, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                }
+                Tool(if (card.favorite) Icons.Outlined.Bookmark else Icons.Outlined.BookmarkBorder, "收藏",
+                    if (card.favorite) Aqua else Ink) { vm.act(listOf(card), Action.FAVORITE, !card.favorite) }
+                FilledTonalButton(enabled = !changing, onClick = {
+                    if (changing) return@FilledTonalButton
+                    changing = true
+                    player.pause()
+                    save()
+                    vm.act(listOf(card), Action.DISLIKE, onFailure = { changing = false }, onDone = {
+                        changing = false
+                        if (index == vm.cards.lastIndex) leave() else advance(1)
+                    })
+                }) { Text("不感兴趣") }
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(durationText((seek?.toLong() ?: time).coerceAtLeast(1)), style = MaterialTheme.typography.labelSmall)
+                Slider(value = (seek ?: time.toFloat()).coerceIn(0f, duration.coerceAtLeast(1).toFloat()),
+                    valueRange = 0f..duration.coerceAtLeast(1).toFloat(), enabled = duration > 0,
+                    onValueChange = { seek = it; media.prioritizePlayback() }, onValueChangeFinished = {
+                        seek?.toLong()?.let { target ->
+                            current?.sample(SystemClock.elapsedRealtime(), target, false, discontinuity = true)
+                            player.seekTo(target)
+                        }
+                        seek = null
+                    }, modifier = Modifier.weight(1f))
+                Text(durationText(duration), style = MaterialTheme.typography.labelSmall)
+            }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                Tool(Icons.Outlined.SkipPrevious, "上一条") { advance(-1, false) }
+                Tool(if (playing) Icons.Outlined.Pause else Icons.Outlined.PlayArrow, "播放或暂停") { toggle() }
+                Tool(Icons.Outlined.SkipNext, "下一条") { advance(1) }
+                TextButton(onClick = {
+                    speed = when (speed) { 1f -> 1.25f; 1.25f -> 1.5f; 1.5f -> 2f; else -> 1f }
+                    player.setPlaybackSpeed(speed)
+                }) { Text(speed.toString() + "×") }
+                Tool(Icons.Outlined.AspectRatio, "画面适应") { zoom = !zoom }
+                Tool(Icons.Outlined.ScreenRotation, "切换横竖屏") {
+                    activity?.requestedOrientation = if (context.resources.configuration.orientation == 2)
+                        ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT else ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                }
+            }
+        }
+    }
+    if (expanded) CardActions(vm, card, { expanded = false }, null)
+}

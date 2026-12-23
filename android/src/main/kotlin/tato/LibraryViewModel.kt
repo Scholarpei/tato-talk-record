@@ -1,0 +1,351 @@
+package tato
+
+import android.app.Application
+import android.content.Intent
+import android.net.Uri
+import androidx.compose.runtime.*
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import java.io.IOException
+import java.time.LocalDate
+import java.time.ZoneId
+import java.util.UUID
+import kotlinx.coroutines.*
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.receiveAsFlow
+
+data class ImportPreview(
+    val dialogs: List<Dialog>,
+    val uri: Uri? = null,
+    val scope: String = "",
+    val items: List<Item> = emptyList()
+)
+
+data class Notice(val text: String, val undo: (() -> Unit)? = null)
+
+class LibraryViewModel(application: Application) : AndroidViewModel(application) {
+    val app = application as RecordApp
+    val library get() = app.library
+    val cards = mutableStateListOf<Card>()
+    var query by mutableStateOf(Browse())
+        private set
+    var dialogs by mutableStateOf<List<Dialog>>(emptyList())
+    var groups by mutableStateOf<List<Folder>>(emptyList())
+    var preview by mutableStateOf<ImportPreview?>(null)
+    var incoming by mutableStateOf<Incoming?>(null)
+    var busy by mutableStateOf("")
+    var loading by mutableStateOf(true)
+    var loaded by mutableStateOf(false)
+    var mode by mutableStateOf(ViewMode.SMART)
+    var columns by mutableIntStateOf(3)
+    var seconds by mutableIntStateOf(5)
+    var previewNetwork by mutableStateOf("wifi")
+    var botAccount by mutableStateOf("")
+    var paired by mutableStateOf(false)
+    var status by mutableStateOf("")
+    var playback by mutableStateOf<QueueState?>(null)
+    var refreshId by mutableIntStateOf(0)
+    val notices = Channel<Notice>(Channel.UNLIMITED)
+    val messages = notices.receiveAsFlow()
+    private var boundary: PageKey? = null
+    private var task: Job? = null
+    private var importing: Job? = null
+
+    init {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                library.setting("columns")?.toIntOrNull()?.let { columns = it.coerceIn(2, 4) }
+                library.setting("seconds")?.toIntOrNull()?.let { seconds = it.coerceIn(1, 300) }
+                if (library.setting("preview") == "MOTION") mode = ViewMode.MOTION
+                previewNetwork = library.setting("network") ?: "wifi"
+                botAccount = library.setting("bot").orEmpty()
+                paired = app.pairing() != null
+                app.enqueueSync()
+            }
+            reload()
+        }
+    }
+
+    fun notice(text: String, undo: (() -> Unit)? = null) {
+        notices.trySend(Notice(text, undo))
+    }
+
+    fun save(key: String, value: String) {
+        viewModelScope.launch(Dispatchers.IO) { library.set(key, value) }
+    }
+
+    fun changeColumns(count: Int) {
+        columns = count.coerceIn(2, 4)
+        save("columns", columns.toString())
+    }
+
+    fun switchMode(next: ViewMode) {
+        mode = next
+        save("preview", next.name)
+    }
+
+    fun reload(next: Browse = query, resetPosition: Boolean = false) {
+        task?.cancel()
+        query = next
+        boundary = null
+        loading = true
+        task = viewModelScope.launch {
+            try {
+                val (page, allDialogs, folders) = withContext(Dispatchers.IO) {
+                    Triple(library.page(next), library.dialogs(), library.folders())
+                }
+                cards.clear()
+                cards.addAll(page.items)
+                dialogs = allDialogs
+                groups = folders
+                boundary = page.next
+                loaded = true
+                if (resetPosition) refreshId++
+            } finally {
+                if (isActive) loading = false
+            }
+        }
+    }
+
+    fun more() {
+        if (loading) return
+        val key = boundary ?: return
+        loading = true
+        task = viewModelScope.launch {
+            try {
+                val result = withContext(Dispatchers.IO) { library.page(query, key) }
+                val existing = cards.mapTo(hashSetOf()) { if (query.originalMessages) it.video.rowId else it.groupId }
+                cards.addAll(result.items.filter { (if (query.originalMessages) it.video.rowId else it.groupId) !in existing })
+                boundary = result.next
+            } finally {
+                if (isActive) loading = false
+            }
+        }
+    }
+
+    fun date(day: LocalDate?) {
+        val zone = ZoneId.systemDefault()
+        reload(query.copy(
+            since = day?.atStartOfDay(zone)?.toInstant()?.toEpochMilli() ?: 0L,
+            until = day?.plusDays(1)?.atStartOfDay(zone)?.toInstant()?.toEpochMilli() ?: Long.MAX_VALUE
+        ), true)
+    }
+
+    fun share(intent: Intent) {
+        launchTask("正在检查分享") {
+            val data = withContext(Dispatchers.IO) { receive(app, intent) }
+            if (data == null || (data.json == null && data.items.isEmpty())) notice("请选择视频、目录或 Tato 原消息链接")
+            else incoming = data
+        }
+    }
+
+    fun inspect(uri: Uri, scope: String) {
+        launchTask("正在读取目录") {
+            val stats = withContext(Dispatchers.IO) {
+                val counts = mutableMapOf<String, Dialog>()
+                read(uri, scope) { page ->
+                    page.forEach { item ->
+                        val v = item.video
+                        val prior = counts[v.dialogId]
+                        counts[v.dialogId] = Dialog(v.dialogId, v.chatName, (prior?.total ?: 0) + 1, 0)
+                    }
+                }
+                counts.values.toList()
+            }
+            if (stats.isEmpty()) notice("文件中没有识别到视频记录")
+            else preview = ImportPreview(stats, uri, scope)
+        }
+    }
+
+    private fun read(uri: Uri, scope: String, callback: (List<Item>) -> Unit) {
+        val input = app.contentResolver.openInputStream(uri) ?: throw IOException()
+        CatalogImport.read(input, "import:" + scope.trim().ifBlank { "personal" }) { batch ->
+            if (Thread.currentThread().isInterrupted) throw CancellationException()
+            callback(batch)
+        }
+    }
+
+    fun addItems(items: List<Item>) {
+        launchTask("正在保存") {
+            val added = withContext(Dispatchers.IO) {
+                library.ingest(items).also { app.enqueueSync() }
+            }
+            notice("已更新 " + added + " 个视频")
+            reload(Browse(), true)
+        }
+    }
+
+    fun importDialogs(source: ImportPreview, selected: Set<String>, since: Long) {
+        preview = null
+        launchTask("正在建立索引") {
+            val added = withContext(Dispatchers.IO) {
+                val context = currentCoroutineContext()
+                var count = 0
+                val commit = { batch: List<Item> ->
+                    context.ensureActive()
+                    val chosen = batch.filter { it.video.dialogId in selected && it.video.sent >= since }
+                    count += library.ingest(chosen)
+                }
+                if (source.uri != null) read(source.uri, source.scope, commit) else commit(source.items)
+                app.enqueueSync()
+                count
+            }
+            notice("本次更新 " + added + " 个视频")
+            reload(Browse(), true)
+        }
+    }
+
+    fun bot(token: String? = null) {
+        launchTask("正在读取机器人可见的新消息") {
+            val batch = withContext(Dispatchers.IO) {
+                val access = token ?: app.secrets.read(botAccount) ?: throw IOException()
+                val bot = TatoBot(access.trim())
+                val identity = bot.identity()
+                if (token != null) {
+                    app.secrets.save(identity.account, access.trim())
+                    if (botAccount.isNotBlank() && botAccount != identity.account) app.secrets.save(botAccount, null)
+                    library.set("bot", identity.account)
+                    botAccount = identity.account
+                }
+                bot.updates(identity.account)
+            }
+            val stats = batch.items.groupBy { it.video.dialogId }.map { (id, rows) ->
+                Dialog(id, rows.first().video.chatName, rows.size, 0)
+            }
+            if (stats.isEmpty()) notice("本次没有机器人可见的视频")
+            else preview = ImportPreview(stats, items = batch.items)
+        }
+    }
+
+    fun forgetBot() = launchTask("正在断开") {
+        withContext(Dispatchers.IO) {
+            app.secrets.save(botAccount, null)
+            library.set("bot", "")
+            app.media.forgetAddresses()
+            app.media.cache.clear()
+            app.previewDir.listFiles()?.forEach { it.delete() }
+        }
+        botAccount = ""
+        notice("已断开机器人")
+    }
+
+    fun sync(base: String = "", code: String = "", key: String = "", backup: Boolean = false) {
+        launchTask(if (backup) "正在提交备份" else "正在同步") {
+            val result = withContext(Dispatchers.IO) {
+                val credentials = if (base.isNotBlank()) {
+                    SyncClient.pair(library, base.trim(), code.trim(), key.trim(), android.os.Build.MODEL).also {
+                        library.set("linked", "1")
+                        app.connect(it)
+                        paired = true
+                    }
+                } else app.pairing() ?: error("请先配对")
+                val client = SyncClient(library, credentials)
+                if (backup) {
+                    client.backup()
+                    "备份请求已提交"
+                } else {
+                    val version = client.sync()
+                    library.set("lastSync", System.currentTimeMillis().toString())
+                    "已同步至版本 " + version
+                }
+            }
+            status = result
+            notice(result)
+            reload()
+        }
+    }
+
+    fun group(title: String, members: Set<String>, existing: Folder? = null) {
+        val folder = Folder(existing?.id ?: UUID.randomUUID().toString(), title.trim(), members, members.isEmpty())
+        launchTask("正在保存分组") {
+            groups = withContext(Dispatchers.IO) {
+                library.saveFolder(folder)
+                app.enqueueSync()
+                library.folders()
+            }
+        }
+    }
+
+    fun act(items: Collection<Card>, action: Action, value: Boolean = true, text: String = "",
+            onFailure: () -> Unit = {}, onDone: () -> Unit = {}) {
+        val ids = items.mapTo(hashSetOf()) { it.groupId }
+        viewModelScope.launch {
+            val result = try {
+                withContext(Dispatchers.IO) {
+                    library.act(items.map { it.video.fileId }, action, value, text).also { app.enqueueSync() }
+                }
+            } catch (_: Exception) {
+                notice("未能保存，请重试")
+                onFailure()
+                return@launch
+            }
+            fun transform(c: Card): Card = when (action) {
+                Action.WATCH -> c.copy(watched = true)
+                Action.RESET -> c.copy(watched = false, disliked = false, position = 0, completed = false)
+                Action.DISLIKE -> c.copy(watched = true, disliked = true)
+                Action.FAVORITE -> c.copy(favorite = value)
+                Action.LATER -> c.copy(later = value)
+                Action.TAGS -> c.copy(tags = text)
+                else -> c
+            }
+            for (i in cards.indices) if (cards[i].groupId in ids) cards[i] = transform(cards[i])
+            onDone()
+            if (action == Action.DISLIKE) notice("已标记看过并跳过") {
+                viewModelScope.launch {
+                    withContext(Dispatchers.IO) { library.undoDislike(result); app.enqueueSync() }
+                    reload()
+                }
+            }
+        }
+    }
+
+    fun progress(event: Event) {
+        viewModelScope.launch {
+            val watched = withContext(Dispatchers.IO) {
+                library.record(event)
+                app.enqueueSync()
+                library.watched(event.file)
+            }
+            for (i in cards.indices) {
+                val card = cards[i]
+                if (card.video.fileId == event.file) {
+                    cards[i] = card.copy(watched = watched, position = event.position, completed = event.completed)
+                }
+            }
+        }
+    }
+
+    fun fingerprint(video: Video) {
+        viewModelScope.launch(Dispatchers.IO) {
+            library.storeFingerprints(app.media.cache.fingerprints(video))
+        }
+    }
+
+    fun launchTask(title: String, work: suspend () -> Unit) {
+        if (busy.isNotEmpty()) return
+        busy = title
+        importing = viewModelScope.launch {
+            try {
+                work()
+            } catch (failure: CancellationException) {
+                throw failure
+            } catch (failure: Exception) {
+                notice(when (failure) {
+                    is BotFailure -> failure.message.orEmpty()
+                    is SecurityException -> "读取权限已过期，请重新选择来源"
+                    is IOException -> "连接或读取失败，请检查来源和授权"
+                    else -> "操作未完成，请检查文件格式、设备配对和密钥"
+                })
+            } finally {
+                busy = ""
+            }
+        }
+    }
+
+    fun cancelTask() {
+        importing?.cancel()
+        reload()
+    }
+}
+
+data class QueueState(val index: Int, val continuous: Boolean)

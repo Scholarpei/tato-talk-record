@@ -1,0 +1,8 @@
+<resources>
+    <style name="Theme.Record" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#10151F</item>
+        <item name="android:colorAccent">#70D6E5</item>
+        <item name="android:statusBarColor">#10151F</item>
+        <item name="android:navigationBarColor">#10151F</item>
+    </style>
+</resources>
