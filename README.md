@@ -18,7 +18,7 @@
 
 - 用户主动选择的 JSON 或 JSONL 视频目录，包括带 messages 的聊天导出、带 chats.list 的多对话导出及 history 风格的文本索引。
 - [Potato Bot API](https://www.potato.im/api/bot) 仅覆盖该机器人可见的新消息。平台对 getFile 文件大小和访问权限有限制。需要独立配置有权接收消息的机器人。
-- [Potato OAuth 登录](https://www.potato.im/api/loginSDK?lang=zh) 可绑定账号身份。公开文档目前没有个人对话历史和媒体读取接口，因此登录成功后仍需官方历史授权、导出目录或 Bot 来源。
+- 个人账号由 Android 应用内的只读来源模块接入。登录会话只保存在设备私有空间，目录和观看状态可独立同步，Windows 不是运行前提。当前路线见 [Android 真实个人账号来源](specs/01a-personal-account.md)。
 - 具备有效 HTTPS 媒体地址的条目可按需读取。只有文字的记录可查找、标记及使用已有的原消息链接。普通账号全量历史的直接接入仍待授权接口验证。
 
 视频地址及封面地址只存在导入设备。跨端同步目录后，在新设备连接对应来源或重新导入同一份有地址的目录即可关联本地播放地址。
