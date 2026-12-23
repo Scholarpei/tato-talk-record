@@ -1,0 +1,12 @@
+services:
+  sync:
+    environment:
+      TATO_BACKUP_RECIPIENT: ${TATO_BACKUP_RECIPIENT:?Set the age public recipient}
+      TATO_GITHUB_REPO: ${TATO_GITHUB_REPO:?Set a private owner/repo}
+      TATO_GITHUB_TOKEN_FILE: /run/secrets/github
+    secrets:
+      - github
+
+secrets:
+  github:
+    file: ${TATO_GITHUB_TOKEN_FILE:?Set the path of the token file}

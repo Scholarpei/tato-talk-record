@@ -1,0 +1,91 @@
+package tato
+
+import java.io.File
+import java.net.ServerSocket
+import java.nio.file.Files
+import java.util.concurrent.TimeUnit
+import kotlin.test.*
+import org.junit.Assume.assumeTrue
+
+class SyncTest {
+    @Test fun encryptedPayloadIsBoundToOperationAndKey() {
+        Library(":memory:").use { library ->
+            library.ingest(listOf(Item(Video("user", "a", "敏感标题", "1", 3), "https://invalid.local/?local-only")))
+            val change = library.pending().single()
+            val cipher = LibraryCipher(newLibraryKey())
+            val envelope = library.sealed(change, cipher)
+            assertEquals(envelope, library.sealed(change, cipher))
+            assertFalse(envelope.blob.contains("敏感标题"))
+            assertEquals(change, cipher.open(envelope).change)
+            assertFails { cipher.open(envelope.copy(kind = "user")) }
+            assertFails { LibraryCipher(newLibraryKey()).open(envelope) }
+        }
+    }
+
+    @Test fun twoRealClientsAndServer() {
+        val ext = if (System.getProperty("os.name").startsWith("Windows")) ".exe" else ""
+        val exe = File("../server/target/debug/tato-sync$ext").absoluteFile
+        assumeTrue("Build server first", exe.isFile)
+        val base = Files.createTempDirectory("sync-e2e").toFile()
+        val port = ServerSocket(0).use { it.localPort }
+        val host = "127.0.0.1:$port"
+        fun start(vararg args: String): Process = ProcessBuilder(
+            exe.absolutePath, "--data", base.path, *args
+        ).apply {
+            environment().keys.removeAll { it.startsWith("TATO_") }
+            redirectError(ProcessBuilder.Redirect.INHERIT)
+        }.start()
+        fun code(): String {
+            val child = start("pair", "--admin")
+            val code = child.inputStream.bufferedReader().readLine()
+            check(child.waitFor(10, TimeUnit.SECONDS) && child.exitValue() == 0)
+            return code
+        }
+        val server = start("serve", "--bind", host)
+        try {
+            check(server.inputStream.bufferedReader().readLine().contains("Listening"))
+            val key = newLibraryKey()
+            val endpoint = "http://$host"
+            Library(":memory:").use { a ->
+                Library(":memory:").use { b ->
+                    val phone = SyncClient(a, SyncClient.pair(a, endpoint, code(), key, "Android"))
+                    val win = SyncClient(b, SyncClient.pair(b, endpoint, code(), key, "Windows"))
+                    val items = (1..150).map { i ->
+                        Item(Video("personal", "A", "示例对话", i.toString(), i.toLong(),
+                            mediaId = "media$i", caption = "本地目录 $i"), "https://example.invalid/not-synced")
+                    }
+                    a.ingest(items)
+                    repeat(140) { i -> a.act(listOf(items[i].video.fileId), Action.WATCH) }
+                    assertEquals(143L, phone.sync())
+                    assertEquals(143L, win.sync())
+                    assertEquals(10, b.page(Browse(Filter.FRESH)).items.size)
+                    assertFalse(b.page().items.first().playable)
+                    val video = items[3].video
+                    val stale = a.session(video)
+                    b.act(listOf(video.fileId), Action.RESET)
+                    b.act(listOf(video.fileId), Action.FAVORITE)
+                    win.sync()
+                    a.record(Event(Action.PROGRESS, video.fileId, 300, stale.epoch, true, session = stale.id,
+                        elapsed = 25000, position = 25000))
+                    phone.sync()
+                    win.sync()
+                    assertFalse(b.watched(video.fileId))
+                    assertEquals(video.fileId, a.page(Browse(Filter.FAVORITE)).items.single().video.fileId)
+                    assertEquals(2, phone.devices().size)
+                    phone.revoke(b.device)
+                    assertFails { win.sync() }
+                    assertEquals(0L, a.backlog())
+                }
+            }
+        } finally {
+            server.destroyForcibly()
+            server.waitFor(5, TimeUnit.SECONDS)
+            for (file in listOf("directory.sqlite", "directory.sqlite-shm", "directory.sqlite-wal")) {
+                base.resolve(file).delete()
+            }
+            base.resolve("local").listFiles().orEmpty().forEach { it.delete() }
+            base.resolve("local").delete()
+            base.delete()
+        }
+    }
+}
