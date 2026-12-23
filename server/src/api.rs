@@ -64,6 +64,8 @@ struct Pair {
     device: String,
     name: String,
     key_id: String,
+    #[serde(default)]
+    generation: String,
 }
 
 async fn pair(State(store): State<Store>, Json(body): Json<Pair>) -> Reply {
@@ -86,6 +88,11 @@ async fn pair(State(store): State<Store>, Json(body): Json<Pair>) -> Reply {
             .optional()?
             .ok_or(Error::Auth)?;
         let key = value(db, "key_id")?;
+        let generation = value(db, "generation")?;
+        let restored_from = value(db, "restored_from")?;
+        if !body.generation.is_empty() && body.generation != generation && body.generation != restored_from {
+            return Err(Error::Conflict);
+        }
         if !key.is_empty() && key != body.key_id {
             return Err(Error::Conflict);
         }
@@ -97,7 +104,8 @@ async fn pair(State(store): State<Store>, Json(body): Json<Pair>) -> Reply {
             params![body.device, body.name, checksum(token.as_bytes()), admin],
         )?;
         Ok(Json(
-            json!({"generation":value(db,"generation")?,"token":token,"admin":admin}),
+            json!({"generation":generation, "token":token,"admin":admin,
+                "restoredFrom":restored_from,"restoredHead":value(db,"restored_head")?.parse::<i64>().unwrap_or(0)}),
         ))
     })
 }

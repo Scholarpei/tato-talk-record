@@ -65,7 +65,9 @@ data class Video(
     val fileId by lazy {
         // Only a provider-scoped stable reference may identify a cross-chat file.
         val reference = mediaId.ifBlank { origin }
-        digest(account, reference, version.toString(), size.toString(), duration.toString())
+        // Device pickers may report duration only after the first local probe.
+        val lengthHint = if (account == "share" && chat == "device") 0 else duration
+        digest(account, reference, version.toString(), size.toString(), lengthHint.toString())
     }
     val rowId by lazy { digest(origin, fileId) }
     val ratio: Float
@@ -100,6 +102,7 @@ enum class Filter(val label: String) {
     FAVORITE("收藏"), LATER("稍后看"), HISTORY("历史"), SKIPPED("不感兴趣")
 }
 
+@Serializable
 data class Browse(
     val filter: Filter = Filter.ALL,
     val dialogs: Set<String> = emptySet(),
@@ -116,6 +119,7 @@ data class Browse(
 )
 
 data class Dialog(val id: String, val title: String, val total: Int, val fresh: Int)
+@Serializable
 data class PageKey(val sortValue: Long, val id: String)
 data class CardPage(val items: List<Card>, val next: PageKey?)
 

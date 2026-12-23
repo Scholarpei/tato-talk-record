@@ -2,8 +2,10 @@ package tato
 
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
+import java.time.YearMonth
+import java.time.ZoneId
 
-class Library(path: String) : AutoCloseable {
+class Library(private val path: String) : AutoCloseable {
     internal val db = Sql(path)
     internal val syncLock = Any()
     val device: String = db.setting("device") ?: newId().also { db.save("device", it) }
@@ -15,10 +17,50 @@ class Library(path: String) : AutoCloseable {
     fun set(name: String, value: String) = db.save("pref:$name", value)
 
     @Synchronized
+    fun rememberView(query: Browse, anchor: PageKey?) = db.transaction {
+        db.save("last_view", format.encodeToString(query))
+        val key = "anchor:" + digest(format.encodeToString(query))
+        if (anchor == null) db.exec("DELETE FROM settings WHERE key=?", key)
+        else db.save(key, format.encodeToString(anchor))
+    }
+
+    @Synchronized
+    fun lastView(): Browse = db.setting("last_view")?.let {
+        runCatching { format.decodeFromString<Browse>(it) }.getOrNull()
+    } ?: Browse()
+
+    @Synchronized
+    fun savedAnchor(query: Browse): PageKey? = db.setting("anchor:" + digest(format.encodeToString(query)))?.let {
+        runCatching { format.decodeFromString<PageKey>(it) }.getOrNull()
+    }
+
+    @Synchronized
     fun cursor() = db.setting("cursor")?.toLong() ?: 0L
 
     @Synchronized
     fun generation() = db.setting("generation").orEmpty()
+
+    @Synchronized
+    internal fun verifyBaseline(items: List<Confirmed>) {
+        for ((sequence, change) in items) {
+            check(db.number(
+                "SELECT COUNT(*) FROM log WHERE seq=? AND id=? AND data=? AND type=? AND device=? AND serial=?",
+                sequence, change.id, change.data, change.type, change.device, change.serial
+            ) == 1L) { "本机和恢复点的历史存在冲突" }
+        }
+    }
+
+    @Synchronized
+    internal fun adoptRestore(pair: Pairing, verified: Long) {
+        check(generation().isNotBlank() && generation() == pair.restoredFrom)
+        check(verified == minOf(cursor(), pair.restoredHead))
+        if (path != ":memory:") db.exec("VACUUM INTO ?", path + ".before-restore-" + newId())
+        db.transaction {
+            db.exec("UPDATE log SET seq=NULL WHERE seq>?", verified)
+            db.save("cursor", verified.toString())
+            db.save("generation", pair.generation)
+        }
+    }
 
     @Synchronized
     fun backlog() = db.number("SELECT COUNT(*) FROM log WHERE seq IS NULL")
@@ -61,7 +103,20 @@ class Library(path: String) : AutoCloseable {
                 db.exec("INSERT OR REPLACE INTO addresses VALUES(?,?,?)", v.rowId, item.url, item.poster)
             }
         }
-        updated.chunked(64).forEach { add("catalog", format.encodeToString(it)) }
+        var bytes = 0
+        val batch = mutableListOf<Video>()
+        for (item in updated) {
+            val length = format.encodeToString(item).toByteArray().size
+            require(length <= 1_000_000) { "条目超出同步限制" }
+            if (batch.size >= 64 || bytes + length > 1_000_000) {
+                add("catalog", format.encodeToString(batch))
+                batch.clear()
+                bytes = 0
+            }
+            batch.add(item)
+            bytes += length
+        }
+        if (batch.isNotEmpty()) add("catalog", format.encodeToString(batch))
         if (page != null) {
             db.exec("INSERT OR REPLACE INTO progress VALUES(?,?,?)", scope, page.next.orEmpty(), page.complete)
         }
@@ -72,6 +127,16 @@ class Library(path: String) : AutoCloseable {
     fun boundary(scope: String) = db.rows("SELECT boundary,finished FROM progress WHERE scope=?", scope) {
         getText(0) to getBoolean(1)
     }.firstOrNull()
+
+    @Synchronized
+    fun deviceMessage(address: String): String {
+        val existing = db.string(
+            """SELECT json_extract(c.video,'$.message') FROM addresses a JOIN clips c ON c.id=a.id
+               WHERE a.url=? AND c.active=1 AND json_extract(c.video,'$.account')='share'
+               AND json_extract(c.video,'$.chat')='device' LIMIT 1""", address
+        )
+        return existing ?: digest(device, address)
+    }
 
     private fun applyVideo(v: Video): Boolean {
         val raw = format.encodeToString(v)
@@ -124,6 +189,10 @@ class Library(path: String) : AutoCloseable {
     @Synchronized
     fun page(query: Browse = Browse(), key: PageKey? = null, count: Int = 80) =
         db.selectCards(query, key, count.coerceIn(1, 500))
+
+    @Synchronized
+    fun calendar(query: Browse, month: YearMonth, zone: ZoneId = ZoneId.systemDefault()): Map<Int, DayCount> =
+        db.monthCounts(query, month, zone)
 
     @Synchronized
     fun currentEpoch(file: String) = db.string("SELECT epoch FROM state WHERE file=?", file).orEmpty()

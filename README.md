@@ -1,6 +1,18 @@
-# Tato Talk Record
+# 映迹 · Tato Talk Record
 
 面向多个对话的个人视频目录。聚合墙按内容合并重复来源，在原对话中保留每条消息。播放进度按文件记录，已看、收藏和「不感兴趣」在确认相同的内容之间共享。
+
+## 怎么用
+
+1. 安卓在视频库右上角点「＋」，导入已有目录、从系统选择视频，或连接专用 Tato 机器人。在其他应用里也可以用系统分享菜单把视频或原消息链接发到映迹。
+2. 在「全部对话」浏览聚合内容，进入「对话」查看原群记录。日历显示各天已索引的未看数和总数。按文件名、说明、来源、日期范围和标签筛选。
+3. 默认智能预览只播放视口中间的少量短片。点「智能预览」可切换为「动态封面墙」。预览不计观看。正式播放默认累计 5 秒标记已看，点「不感兴趣」立即记为已看并切换。
+4. 长按卡片选择「收藏到」，或点播放器里的书签。可以现场新建多个收藏夹，勾选后点「完成」。双击未收藏卡片快速加入默认收藏。「全部收藏」按视频去重。删除收藏夹时，独有成员会转入默认收藏。
+5. Windows 可右键卡片编辑收藏夹，左栏进入各列表。播放器内用空格暂停，A 和 D 换片，S 跳过并标记，W 和 U 设已看或未看，F 全屏，Esc 返回。
+
+「我的 → 浏览与播放」可设置列数、预览网络、有效观看时长和 1、2、4 路分块读取。正式播放缓冲不足时会暂停后续视频预取。实际吞吐受媒体来源和网络影响。
+
+两端均可独立使用。跨设备同步需要部署 [个人同步服务](server/README.md)。首次配对时单独保管目录恢复密钥，其他设备使用同一密钥。GitHub 定期备份单独配置私有仓库和 age 收件人。
 
 ## 数据来源
 
@@ -10,9 +22,19 @@
 
 视频地址及封面地址只存在导入设备。跨端同步目录后，在新设备连接对应来源或重新导入同一份有地址的目录即可关联本地播放地址。
 
-## 开发
+## 构建
 
-JDK 21，目标字节码 17。Windows 独立运行共享模块测试用 `./gradlew.bat -PcoreOnly :core:test`。详见 [开发顺序和验收用例](specs/README.md)。
+使用 JDK 21，目标字节码 17。Android 需要 SDK Platform 35 和 Build-Tools 35.0.1，设置 ANDROID_HOME 或在未提交的 local.properties 指定 sdk.dir。桌面构建可独立进行。
+
+~~~powershell
+./gradlew.bat -PcoreOnly :core:test
+./gradlew.bat -PandroidOnly :android:assembleDebug
+./gradlew.bat -PdesktopOnly :desktop:createDistributable
+~~~
+
+Windows 端在「播放器和缓存」选择 64 位 libmpv-2.dll，或在本机设置 TATO_LIBMPV。动态预览使用 PATH 上的 ffmpeg。目录默认位于当前用户的 LocalAppData/TatoRecord，可用 TATO_RECORD_DIR 指定隔离目录。
+
+先在 server 目录构建 Rust 服务可启用双客户端联调测试。设置 TATO_BENCH=1 启用 10 万条目录性能测试。设置 TATO_TEST_MPV 和 TATO_TEST_CLIP 可验证 libmpv 实际播放、暂停和拖动。详见 [开发规格和验收用例](specs/README.md)。
 
 ### 目录示例
 

@@ -1,6 +1,52 @@
 package tato
 
 import kotlinx.serialization.decodeFromString
+import java.time.YearMonth
+import java.time.ZoneId
+
+data class DayCount(val total: Int, val fresh: Int)
+
+fun PageKey.inclusiveBoundary(oldest: Boolean): PageKey {
+    // Row IDs are fixed-length hexadecimal. Choose the adjacent lexical edge so
+    // even thousands of messages at the same timestamp resume on the right item.
+    return copy(id = if (oldest) id.dropLast(1) else id + "~")
+}
+
+internal fun Sql.monthCounts(query: Browse, month: YearMonth, zone: ZoneId): Map<Int, DayCount> {
+    val boundaries = (1..month.lengthOfMonth()).map { day ->
+        val local = month.atDay(day)
+        Triple(day, local.atStartOfDay(zone).toInstant().toEpochMilli(),
+            local.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli())
+    }
+    val ranges = boundaries.joinToString { "(?,?,?)" }
+    val args = mutableListOf<Any?>()
+    for ((day, from, until) in boundaries) {
+        args.add(day)
+        args.add(from)
+        args.add(until)
+    }
+    val filters = mutableListOf("c.active=1")
+    if (query.dialogs.isNotEmpty()) {
+        filters.add("c.dialog IN (" + query.dialogs.joinToString { "?" } + ")")
+        args.addAll(query.dialogs)
+    }
+    if (query.listId.isNotEmpty()) {
+        filters.add("f.cluster IN (SELECT cluster FROM saved WHERE list=?)")
+        args.add(query.listId)
+    }
+    if (query.filter == Filter.FAVORITE) filters.add("f.cluster IN (SELECT cluster FROM saved)")
+    if (query.filter == Filter.LATER) filters.add("s.later=1")
+    if (query.availableOnly) filters.add("c.unavailable=0")
+    val identity = if (query.originalMessages) "c.id" else "f.cluster"
+    return rows("""
+        WITH calendar(day,start,finish) AS (VALUES $ranges)
+        SELECT day,COUNT(DISTINCT $identity),COUNT(DISTINCT CASE WHEN COALESCE(s.watched,0)=0 THEN $identity END)
+        FROM calendar CROSS JOIN clips c INDEXED BY clips_date
+        JOIN files f ON f.id=c.file LEFT JOIN shared s ON s.cluster=f.cluster
+        WHERE c.sent>=calendar.start AND c.sent<calendar.finish AND ${filters.joinToString(" AND ")}
+        GROUP BY calendar.day
+    """, *args.toTypedArray()) { getInt(0) to DayCount(getInt(1), getInt(2)) }.toMap()
+}
 
 internal fun Sql.selectCards(query: Browse, cursor: PageKey?, count: Int): CardPage {
     val args = mutableListOf<Any?>()

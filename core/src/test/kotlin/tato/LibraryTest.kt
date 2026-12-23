@@ -61,6 +61,17 @@ class LibraryTest {
         assertEquals(1, lib.page(Browse(since = 200L)).items.size)
     }
 
+    @Test fun savedAnchorIncludesTheExactRowEvenInTimestampTies() = Library(":memory:").use { lib ->
+        lib.ingest((1..125).map { Item(x.copy(message = it.toString(), mediaId = it.toString())) })
+        for (oldest in listOf(true, false)) {
+            val query = Browse(oldest = oldest)
+            val row = lib.page(query, count = 125).items[103]
+            lib.rememberView(query, PageKey(row.video.sent, row.video.rowId))
+            val marker = lib.savedAnchor(lib.lastView())!!
+            assertEquals(row, lib.page(query, marker.inclusiveBoundary(oldest)).items.first())
+        }
+    }
+
     @Test fun sessionsAccumulateAcrossRestartAndReset() {
         val path = Files.createTempFile("tato", ".sqlite")
         try {
@@ -93,6 +104,20 @@ class LibraryTest {
         lib.relate(x.fileId, y.fileId, false)
         assertEquals(2, lib.page(Browse(Filter.LATER)).items.size)
         assertEquals(x.fileId, lib.page(Browse(Filter.FAVORITE)).items.single().video.fileId)
+    }
+
+    @Test fun monthlyCountsHonorLocalMidnightAndGroupDuplicates() = Library(":memory:").use { db ->
+        val zone = java.time.ZoneId.of("Asia/Shanghai")
+        val day = java.time.LocalDate.of(2026, 12, 20)
+        val midnight = day.atStartOfDay(zone).toInstant().toEpochMilli()
+        val month = java.time.YearMonth.from(day)
+        db.ingest(listOf(x.copy(sent = midnight - 1), transfer.copy(sent = midnight),
+            forward.copy(sent = midnight), y.copy(sent = midnight + 1)).map { Item(it) })
+        db.act(listOf(x.fileId), Action.WATCH)
+        val days = db.calendar(Browse(), month, zone)
+        assertEquals(DayCount(1,0), days[19])
+        assertEquals(DayCount(2,1), days[20])
+        assertEquals(DayCount(3,1), db.calendar(Browse(originalMessages = true), month, zone)[20])
     }
 
     private fun progress(session: String, ms: Long) =

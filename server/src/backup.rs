@@ -319,6 +319,7 @@ pub fn restore(target: &Path, folder: &Path, identity: &Path) -> Result<(), Fail
             return Err("wrong restored sequence".into());
         }
         put(&tx, "restored_from", &m.generation)?;
+        put(&tx, "restored_head", &m.head.to_string())?;
         tx.commit()?;
         db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
         Ok(())
@@ -401,6 +402,10 @@ fn perform(store: &Store, full: bool) -> Result<(), Failure> {
         .backup_lock
         .try_lock()
         .map_err(|_| "backup already running")?;
+    {
+        let db = store.database.lock().map_err(|_| "storage unavailable")?;
+        put(&db, "backup_status", "running")?;
+    }
     let lock = fs::OpenOptions::new()
         .create(true)
         .truncate(false)

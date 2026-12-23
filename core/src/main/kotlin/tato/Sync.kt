@@ -18,7 +18,8 @@ import okhttp3.RequestBody.Companion.toRequestBody
 
 @Serializable
 data class Pairing(
-    val base: String, val token: String, val libraryKey: String, val generation: String, val admin: Boolean
+    val base: String, val token: String, val libraryKey: String, val generation: String, val admin: Boolean,
+    val restoredFrom: String = "", val restoredHead: Long = 0
 ) {
     override fun toString(): String = "Pairing([private])"
 }
@@ -31,6 +32,16 @@ internal data class SyncPage(val generation: String, val head: Long, val records
 
 @Serializable
 data class Device(val id: String, val name: String, val admin: Boolean)
+
+@Serializable
+data class ServerStatus(val generation: String, val head: Long, val last_backup: String, val backup_status: String) {
+    val backupLabel: String get() = when (backup_status) {
+        "verified" -> "最近校验通过 " + last_backup.take(15)
+        "failed" -> "最近备份失败，请检查服务器配置"
+        "running" -> "备份正在进行"
+        else -> "尚无已校验的备份"
+    }
+}
 
 private val encoder = Base64.getUrlEncoder().withoutPadding()
 private val decoder = Base64.getUrlDecoder()
@@ -93,19 +104,21 @@ class SyncClient(private val library: Library, private val credentials: Pairing)
                 put("device", library.device)
                 put("name", name.take(64))
                 put("key_id", digest("library", key))
+                put("generation", library.generation())
             }
             val data = format.parseToJsonElement(call(base, "devices/pair", payload = body.toString())).jsonObject
             val generation = data.getValue("generation").jsonPrimitive.content
-            check(library.generation() in setOf("", generation)) { "本地目录属于其他同步世代，请先对账" }
+            val previous = data["restoredFrom"]?.jsonPrimitive?.content.orEmpty()
+            check(library.generation() in setOf("", generation, previous)) { "本地目录属于其他同步世代，请先对账" }
             return Pairing(base, data.getValue("token").jsonPrimitive.content, key, generation,
-                data.getValue("admin").jsonPrimitive.boolean)
+                data.getValue("admin").jsonPrimitive.boolean, previous, data["restoredHead"]?.jsonPrimitive?.long ?: 0L)
         }
     }
 
     private fun api(route: String, payload: String? = null, delete: Boolean = false) =
         call(credentials.base, route, credentials.token, payload, delete)
 
-    fun status() = format.parseToJsonElement(api("status")).jsonObject
+    fun status(): ServerStatus = format.decodeFromString(api("status"))
     fun devices(): List<Device> = format.decodeFromString(api("devices"))
     fun revoke(id: String) {
         require(id.matches(Regex("[A-Za-z0-9-]+")))
@@ -113,14 +126,38 @@ class SyncClient(private val library: Library, private val credentials: Pairing)
     }
     fun backup() { api("backups", "{}") }
 
+    fun needsReconciliation() = library.generation().let { it.isNotBlank() && it != credentials.generation }
+
+    /** Verify the restored prefix before returning later local operations to the outbox. */
+    fun reconcile() = synchronized(library.syncLock) {
+        check(needsReconciliation() && credentials.restoredFrom == library.generation())
+        val through = minOf(library.cursor(), credentials.restoredHead)
+        var after = 0L
+        while (after < through) {
+            val page = format.decodeFromString<SyncPage>(
+                api("snapshot?generation=" + credentials.generation + "&after=$after&through=$through")
+            )
+            check(page.generation == credentials.generation && page.head == through && page.records.isNotEmpty())
+            val records = page.records.map(cipher::open)
+            for (record in records) {
+                check(record.seq == after + 1)
+                after = record.seq
+            }
+            library.verifyBaseline(records)
+        }
+        library.adoptRestore(credentials, after)
+        sync()
+    }
+
     private fun pull(): Long {
         var target: Long? = null
         while (true) {
             val before = library.cursor()
             val generation = credentials.generation
             require(generation.matches(Regex("[a-zA-Z0-9_-]+")))
+            val fixed = target?.let { "&through=$it" }.orEmpty()
             val page = format.decodeFromString<SyncPage>(
-                api("changes?generation=$generation&after=$before&limit=128")
+                api("changes?generation=$generation&after=$before&limit=128$fixed")
             )
             check(page.generation == generation && page.head >= before) { "远端已恢复，请先对账" }
             if (target == null) target = page.head
@@ -132,6 +169,7 @@ class SyncClient(private val library: Library, private val credentials: Pairing)
 
     /** Limit one round to items present at start. New local actions stay in the next outbox batch. */
     fun sync(): Long = synchronized(library.syncLock) {
+        check(!needsReconciliation()) { "请核对恢复点再继续同步" }
         pull()
         var pending = library.backlog()
         while (pending > 0) {
