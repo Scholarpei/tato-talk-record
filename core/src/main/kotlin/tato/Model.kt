@@ -1,0 +1,156 @@
+package tato
+
+import java.security.MessageDigest
+import java.util.UUID
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+
+val format = Json {
+    ignoreUnknownKeys = true
+    encodeDefaults = true
+}
+
+internal fun newId(): String = UUID.randomUUID().toString()
+
+fun digest(vararg parts: String): String {
+    val hash = MessageDigest.getInstance("SHA-256")
+    for (part in parts) {
+        val bytes = part.toByteArray()
+        hash.update(bytes.size.toString().toByteArray())
+        hash.update(':'.code.toByte())
+        hash.update(bytes)
+    }
+    return hash.digest().hex()
+}
+
+internal fun ByteArray.hex(): String = buildString(size * 2) {
+    val digits = "0123456789abcdef"
+    for (byte in this@hex) {
+        val value = byte.toInt() and 255
+        append(digits[value ushr 4])
+        append(digits[value and 15])
+    }
+}
+
+@Serializable
+data class Video(
+    val account: String,
+    val chat: String,
+    val chatName: String,
+    val message: String,
+    val sent: Long,
+    val slot: Int = 0,
+    val version: Long = 0,
+    val edited: Long = sent,
+    val caption: String = "",
+    val fileName: String = "",
+    val sender: String = "",
+    val width: Int = 0,
+    val height: Int = 0,
+    val duration: Long = 0,
+    val size: Long = 0,
+    val mediaId: String = "",
+    val thumbId: String = "",
+    val post: String = "",
+    val unavailable: Boolean = false
+) {
+    init {
+        require(account.isNotBlank() && chat.isNotBlank() && message.isNotBlank())
+        require(size >= 0 && duration >= 0 && sent >= 0 && slot >= 0 && version >= 0)
+        require(width in 0..100_000 && height in 0..100_000)
+    }
+
+    val dialogId by lazy { digest(account, chat) }
+    val origin by lazy { digest(account, chat, message, slot.toString()) }
+    val fileId by lazy {
+        // Only a provider-scoped stable reference may identify a cross-chat file.
+        val reference = mediaId.ifBlank { origin }
+        digest(account, reference, version.toString(), size.toString(), duration.toString())
+    }
+    val rowId by lazy { digest(origin, fileId) }
+    val ratio: Float
+        get() = if (width > 0 && height > 0) (width.toFloat() / height).coerceIn(0.52f, 1.8f) else 0.76f
+}
+
+// Local addresses are deliberately excluded from the serializable directory.
+data class Item(val video: Video, val url: String = "", val poster: String = "")
+
+data class Card(
+    val video: Video,
+    val watched: Boolean,
+    val disliked: Boolean,
+    val favorite: Boolean,
+    val later: Boolean,
+    val position: Long,
+    val completed: Boolean,
+    val sources: Int,
+    val tags: String,
+    val groupId: String,
+    val playable: Boolean
+) {
+    val progress: Float get() = when {
+        completed -> 1f
+        video.duration == 0L -> 0f
+        else -> (position.toFloat() / video.duration).coerceIn(0f, 1f)
+    }
+}
+
+enum class Filter(val label: String) {
+    ALL("全部"), FRESH("未看"), SEEN("已看"), RESUME("观看中"),
+    FAVORITE("收藏"), LATER("稍后看"), HISTORY("历史"), SKIPPED("不感兴趣")
+}
+
+data class Browse(
+    val filter: Filter = Filter.ALL,
+    val dialogs: Set<String> = emptySet(),
+    val originalMessages: Boolean = false,
+    val text: String = "",
+    val since: Long = 0,
+    val until: Long = Long.MAX_VALUE,
+    val minDuration: Long = 0,
+    val maxDuration: Long = Long.MAX_VALUE,
+    val oldest: Boolean = false,
+    val availableOnly: Boolean = false,
+    val tag: String = ""
+)
+
+data class Dialog(val id: String, val title: String, val total: Int, val fresh: Int)
+data class PageKey(val sortValue: Long, val id: String)
+data class CardPage(val items: List<Card>, val next: PageKey?)
+
+enum class ViewMode { SMART, MOTION }
+enum class Action {
+    WATCH, RESET, DISLIKE, UNDO_DISLIKE, FAVORITE, LATER, TAGS, PROGRESS, MERGE, SEPARATE
+}
+
+@Serializable
+data class Event(
+    val action: Action,
+    val file: String,
+    val time: Long,
+    val epoch: String = "",
+    val value: Boolean = false,
+    val text: String = "",
+    val session: String = "",
+    val position: Long = 0,
+    val elapsed: Long = 0,
+    val completed: Boolean = false,
+    val origin: String = "",
+    val threshold: Long = 0
+)
+
+@Serializable
+data class Folder(val id: String, val title: String, val dialogs: Set<String>, val deleted: Boolean = false)
+
+@Serializable
+data class Change(
+    val id: String,
+    val device: String,
+    val serial: Long,
+    val known: Long,
+    val type: String,
+    val data: String,
+    val schema: Int = 1
+)
+
+data class Confirmed(val seq: Long, val change: Change)

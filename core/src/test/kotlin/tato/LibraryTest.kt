@@ -1,0 +1,128 @@
+package tato
+
+import java.nio.file.Files
+import kotlin.test.*
+
+class LibraryTest {
+    private val x = Video("export:user", "group:A", "原群", "101", 300, caption = "海岸 100%", mediaId = "X")
+    private val transfer = x.copy(message = "102", sent = 200, caption = "转发")
+    private val forward = x.copy(chat = "group:B", chatName = "新群", message = "202", sent = 100, caption = "风景")
+    private val y = forward.copy(message = "101", sent = 100, mediaId = "Y", caption = "海的女儿")
+    private val items = listOf(x, transfer, forward, y).map { Item(it, "https://source.invalid/private?local=1") }
+
+    @Test fun deduplicatedWallAndOriginalGroup() = Library(":memory:").use { lib ->
+        assertEquals(4, lib.ingest(items))
+        assertEquals(0, lib.ingest(items))
+        assertEquals(2, lib.page().items.size)
+        val card = lib.page().items.first()
+        assertEquals(3, card.sources)
+        assertTrue(card.playable)
+        assertEquals(x, card.video)
+        assertEquals(2, lib.page(Browse(dialogs = setOf(x.dialogId), originalMessages = true)).items.size)
+        val undo = lib.act(listOf(x.fileId), Action.DISLIKE)
+        assertEquals(y, lib.page(Browse(Filter.FRESH)).items.single().video)
+        assertEquals(listOf(0, 1), lib.dialogs().map { it.fresh })
+        assertEquals(forward, lib.page(Browse(text = "景")).items.single().video)
+        assertEquals(x, lib.page(Browse(text = "海 100%")).items.single().video)
+        assertTrue(lib.pending().none { it.data.contains("private?") })
+        lib.undoDislike(undo)
+        assertEquals(2, lib.page(Browse(Filter.FRESH)).items.size)
+    }
+
+    @Test fun editingAndRemovalRetainHistory() = Library(":memory:").use { lib ->
+        lib.ingest(items.take(1))
+        lib.act(listOf(x.fileId), Action.WATCH)
+        lib.ingest(listOf(Item(x.copy(edited = 301, caption = "更新"))))
+        assertTrue(lib.page().items.single().watched)
+        lib.ingest(listOf(Item(x.copy(edited = 302, unavailable = true))))
+        assertEquals(0, lib.ingest(items.take(1)))
+        assertFalse(lib.page().items.single().playable)
+        lib.ingest(listOf(Item(x.copy(edited = 303, mediaId = "replacement"))))
+        assertFalse(lib.page().items.single().watched)
+        assertEquals(x.fileId, lib.page(Browse(Filter.HISTORY)).items.single().video.fileId)
+        lib.ingest(listOf(Item(forward)))
+        assertEquals(1, lib.page(Browse(Filter.SEEN)).items.size)
+    }
+
+    @Test fun stableBoundaryAndOriginalRows() = Library(":memory:").use { lib ->
+        lib.ingest(items)
+        for (oldest in listOf(false, true)) {
+            val query = Browse(originalMessages = true, oldest = oldest)
+            var cursor: PageKey? = null
+            val seen = mutableSetOf<String>()
+            do {
+                val result = lib.page(query, cursor, 1)
+                assertTrue(seen.add(result.items.single().video.rowId))
+                cursor = result.next
+            } while (cursor != null)
+            assertEquals(4, seen.size)
+        }
+        assertEquals(2, lib.page(Browse(until = 200L)).items.size)
+        assertEquals(1, lib.page(Browse(since = 200L)).items.size)
+    }
+
+    @Test fun sessionsAccumulateAcrossRestartAndReset() {
+        val path = Files.createTempFile("tato", ".sqlite")
+        try {
+            Library(path.toString()).use { lib ->
+                lib.ingest(items)
+                lib.record(progress("one", 2000))
+                assertFalse(lib.page().items.first().watched)
+            }
+            Library(path.toString()).use { lib ->
+                lib.record(progress("two", 3000))
+                assertTrue(lib.page().items.first().watched)
+                lib.act(listOf(x.fileId), Action.RESET)
+                lib.record(progress("late", 60000))
+                assertFalse(lib.page().items.first().watched)
+                assertEquals(0, lib.page().items.first().position)
+                assertTrue(lib.page(Browse(Filter.HISTORY)).items.isNotEmpty())
+            }
+        } finally {
+            Files.deleteIfExists(path)
+        }
+    }
+
+    @Test fun sameFileDifferentSourceAndReversibleMerge() = Library(":memory:").use { lib ->
+        lib.ingest(items)
+        lib.act(listOf(x.fileId), Action.FAVORITE)
+        lib.relate(x.fileId, y.fileId, true)
+        assertEquals(1, lib.page().items.size)
+        assertTrue(lib.page().items.single().favorite)
+        lib.act(listOf(y.fileId), Action.LATER)
+        lib.relate(x.fileId, y.fileId, false)
+        assertEquals(2, lib.page(Browse(Filter.LATER)).items.size)
+        assertEquals(x.fileId, lib.page(Browse(Filter.FAVORITE)).items.single().video.fileId)
+    }
+
+    private fun progress(session: String, ms: Long) =
+        Event(Action.PROGRESS, x.fileId, 100, session = session, position = ms, elapsed = ms, threshold = 5000)
+
+    @Test fun twoOfflineDevicesConvergeAndIgnoreLateCheckpoints() {
+        Library(":memory:").use { a ->
+            Library(":memory:").use { b ->
+                a.ingest(items)
+                a.act(listOf(x.fileId), Action.WATCH)
+                val records = a.pending().mapIndexed { i, op -> Confirmed(i + 1L, op) }
+                b.accept("first", records)
+                a.accept("first", records)
+                assertEquals(0, a.backlog())
+                assertFalse(b.page().items.first().playable)
+                b.record(progress("offline", 50000))
+                a.act(listOf(x.fileId), Action.RESET)
+                a.act(listOf(y.fileId), Action.FAVORITE)
+                val tail = (a.pending() + b.pending()).mapIndexed { i, op -> Confirmed(3L + i, op) }
+                assertFails { a.accept("first", tail.drop(1)) }
+                assertEquals(2, a.cursor())
+                for (lib in listOf(a, b)) {
+                    lib.accept("first", tail)
+                    lib.accept("first", tail)
+                    assertEquals(0, lib.backlog())
+                    assertFalse(lib.page().items.first().watched)
+                    assertTrue(lib.page().items.last().favorite)
+                    assertFails { lib.accept("old", tail) }
+                }
+            }
+        }
+    }
+}
