@@ -81,6 +81,56 @@ class SyncTest {
                     win.sync()
                     assertFalse(b.watched(video.fileId))
                     assertEquals(video.fileId, a.page(Browse(Filter.FAVORITE)).items.single().video.fileId)
+                    // ID-05: both clients discover the same origin offline.
+                    val origin = Video("tato:test", "chat_1", "共享", "1", 500, mediaId = "doc-A",
+                        size = 500_000, duration = 16_000)
+                    val copy = origin.copy(chat = "chat_2", chatName = "重传", mediaId = "doc-B")
+                    a.ingest(listOf(Item(origin, "content://local")))
+                    a.act(listOf(origin.fileId), Action.WATCH)
+                    b.ingest(listOf(Item(origin)))
+                    b.act(listOf(origin.fileId), Action.FAVORITE)
+                    b.ingest(listOf(Item(copy)))
+                    b.record(Event(Action.PROGRESS, copy.fileId, 1001, session = "desktop", position = 3500,
+                        elapsed = 3500, origin = copy.rowId))
+                    a.storeFingerprints(listOf(Fingerprint(origin.fileId, "sha256", digest("bytes"),
+                        origin.rowId, origin.size, "0+500000")))
+                    b.storeFingerprints(listOf(Fingerprint(copy.fileId, "sha256", digest("bytes"),
+                        copy.rowId, copy.size, "0+500000")))
+                    phone.sync()
+                    win.sync()
+                    phone.sync()
+                    val fixture = Browse(dialogs = setOf(origin.dialogId, copy.dialogId))
+                    for (client in listOf(a, b)) {
+                        val merged = client.page(fixture).items.single()
+                        assertEquals(2, merged.sources)
+                        assertTrue(merged.favorite && merged.watched)
+                        assertEquals(3500L, merged.position)
+                        assertEquals(1, client.sources(origin.fileId).count { it.origin == origin.origin })
+                    }
+                    assertTrue(b.item(origin.rowId)?.url.isNullOrBlank())
+                    // ID-06: a group operation and a concurrent split both
+                    // survive server sequencing and repeated empty sync rounds.
+                    a.act(listOf(origin.fileId), Action.LATER)
+                    b.relate(origin.fileId, copy.fileId, false)
+                    win.sync()
+                    phone.sync()
+                    win.sync()
+                    val head = phone.sync()
+                    assertEquals(head, win.sync())
+                    assertEquals(0L, b.backlog())
+                    assertEquals(a.relationEvidence(), b.relationEvidence())
+                    for (client in listOf(a, b)) {
+                        val split = client.page(fixture).items.associateBy { it.video.fileId }
+                        assertEquals(2, split.size)
+                        assertTrue(split.values.all { it.later })
+                        val first = split.getValue(origin.fileId)
+                        val second = split.getValue(copy.fileId)
+                        assertTrue(first.favorite && first.watched)
+                        assertFalse(second.favorite || second.watched)
+                        assertEquals(0L, first.position)
+                        assertEquals(3500L, second.position)
+                        assertTrue(client.candidates().none { it.first.account == origin.account })
+                    }
                     assertEquals(2, phone.devices().size)
                     phone.revoke(b.device)
                     assertFails { win.sync() }

@@ -2,7 +2,12 @@ package tato
 
 import android.app.Activity
 import android.app.Instrumentation
+import android.content.Intent
 import android.graphics.BitmapFactory
+import android.widget.TextView
+import android.view.Gravity
+import android.view.WindowManager
+import java.security.MessageDigest
 import android.net.ConnectivityManager
 import android.os.Bundle
 import android.os.SystemClock
@@ -13,6 +18,8 @@ import java.io.File
 /** Explicit device-only runs. Report counts, never dialog contents, identifiers or native errors. */
 class AccountAcceptance : Instrumentation() {
     private lateinit var mode: String
+    private var group = ""
+    private var otherGroup = ""
     private val app get() = targetContext.applicationContext as RecordApp
     private val root get() = File(app.cacheDir, "account-acceptance")
     private val source by lazy { TatoSourceViewModel(app) }
@@ -22,16 +29,62 @@ class AccountAcceptance : Instrumentation() {
     private val results = Bundle()
     private var stage = "start"
 
+    // Keep only the test host in the foreground. Loading the production wall
+    // here would start previews and contaminate the network measurements.
+    override fun newActivity(cl: ClassLoader, className: String, intent: Intent): Activity {
+        if (className != MainActivity::class.java.name || intent.action != "tato.ACCEPTANCE") {
+            return super.newActivity(cl, className, intent)
+        }
+        return object : Activity() {
+            override fun onCreate(savedInstanceState: Bundle?) {
+                super.onCreate(savedInstanceState)
+                window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                setContentView(TextView(this).apply {
+                    gravity = Gravity.CENTER
+                    text = "映迹 · 正在验证视频来源\n测试记录保存在隔离目录"
+                    textSize = 18f
+                })
+            }
+        }
+    }
+
     override fun onCreate(arguments: Bundle?) {
         mode = arguments?.getString("mode").orEmpty()
+        group = arguments?.getString("group").orEmpty()
+        otherGroup = arguments?.getString("other").orEmpty()
         start()
     }
 
     override fun onStart() {
         try {
+            if (mode.startsWith("cross") || mode in setOf("identity", "album", "identityPlayback", "play", "seek")) {
+                stage = "foreground"
+                startActivitySync(Intent(app, MainActivity::class.java).setAction("tato.ACCEPTANCE")
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            }
             val online = app.getSystemService(ConnectivityManager::class.java).activeNetwork != null
             results.putBoolean("online", online)
-            if (mode == "cleanup") {
+            if (mode == "baseline" || mode == "upgrade") {
+                verifyUpgrade(app, results, mode == "baseline") { stage = it }
+            } else if (mode in setOf("cross", "crossEdit", "crossRecall", "crossPlayback",
+                    "crossRetained", "crossCapture", "crossUniqueRecall")) {
+                cross()
+            } else if (mode == "identityPlayback") {
+                stage = "identityGroup"
+                check(group.isNotBlank() && app.tatoMedia.ensureAccount() != null)
+                val dialog = source.parseDialogs(native.dialogs(config)).single {
+                    it.peerType != "user" && it.title.trim() == group
+                }
+                val rows = page(dialog, 0).videos.map { it.video }.sortedBy { it.message.toLong() }
+                check(rows.size == 8)
+                verifyIdentityPlayback(app, rows, results) { stage = it }
+            } else if (mode == "album" || mode == "identity") {
+                album()
+            } else if (mode in listOf("seed", "signedOut", "relogin", "replay")) {
+                check(app.packageName == "com.scholarpei.tatorecord.acceptance")
+                check(app.library.setting("linked") != "1")
+                if (mode == "seed") seed() else verifySaved()
+            } else if (mode == "cleanup") {
                 check(root.deleteRecursively())
                 app.deleteSharedPreferences("account-acceptance")
             } else {
@@ -52,6 +105,10 @@ class AccountAcceptance : Instrumentation() {
         } catch (failure: Throwable) {
             results.putString("failed", stage)
             results.putString("type", failure.javaClass.simpleName)
+            if (stage == "self" && failure.message in setOf("SELF_VECTOR", "SELF_FLAGS", "SELF_CONSTRUCTOR",
+                    "SESSION_MISSING", "NETWORK_OR_PROTOCOL", "SELF_UNAVAILABLE")) {
+                results.putString("category", failure.message)
+            }
             results.putInt("line", failure.stackTrace.firstOrNull {
                 it.className.startsWith("tato.AccountAcceptance")
             }?.lineNumber ?: 0)
@@ -63,15 +120,461 @@ class AccountAcceptance : Instrumentation() {
         stage = "login"
         check(TatoLoginViewModel(app).authorized)
         stage = "dialogs"
+        check(app.tatoMedia.ensureAccount() != null)
         val rows = source.parseDialogs(native.dialogs(config))
         results.putInt("dialogs", rows.size)
-        val indexed = app.library.dialogs().associate { it.id to it.total }
+        val indexed = app.library.dialogs().associate { it.id to it.origins }
         results.putInt("indexed", indexed.values.sum())
         return rows.filter { it.dialogId in indexed }.sortedByDescending { indexed[it.dialogId] }
     }
 
-    private fun page(dialog: TatoDialog, offset: Long) =
-        source.parseHistory(native.history(config, dialog, offset, 100))
+    private fun cross() {
+        stage = "crossDialogs"
+        check(group.isNotBlank() && otherGroup.isNotBlank() && group != otherGroup)
+        val account = checkNotNull(app.tatoMedia.ensureAccount())
+        val dialogs = source.parseDialogs(native.dialogs(config))
+        fun named(name: String): TatoDialog {
+            val matches = dialogs.filter { it.account == account && it.title.trim() == name && it.peerType != "user" }
+            results.putInt(if (name == group) "firstGroups" else "secondGroups", matches.size)
+            return matches.single()
+        }
+        val first = named(group)
+        val second = named(otherGroup)
+        stage = "crossPages"
+        val originals = page(first, 0).videos.map { it.video }.sortedBy { it.message.toLong() }
+        val latest = page(second, 0)
+        val target = latest.videos.map { it.video }.sortedBy { it.message.toLong() }
+        results.putInt("firstCount", originals.size)
+        results.putInt("secondCount", target.size)
+        check(originals.size == 8 && first.dialogId != second.dialogId)
+        val selected = originals.first()
+        val videoTwo = originals[1]
+        val firstThree = listOf(selected) + target.take(if (mode == "cross") 2 else 1)
+        results.putInt("forwardDocs", firstThree.distinctBy { it.mediaId }.size)
+        results.putInt("forwardDates", firstThree.distinctBy { it.version }.size)
+        results.putInt("forwardReadVersions", firstThree.distinctBy { it.referenceVersion }.size)
+        results.putInt("forwardFiles", firstThree.distinctBy { it.fileId }.size)
+        results.putInt("resolvable", target.count { app.tatoMedia.source(it) != null })
+        val key = digest("identity-acceptance", first.dialogId, second.dialogId)
+        val folder = File(root, "identity")
+        folder.mkdirs()
+        val saved = File(folder, "$key.sqlite")
+        if (mode != "cross") check(saved.isFile)
+        val before = app.library.backlog()
+        Library(saved.path).use { db ->
+            fun sanitized(v: Video): Video = v.copy(chatName = if (v.dialogId == first.dialogId) "A" else "B",
+                caption = digest("acceptance", v.caption), fileName = "", sender = "", post = "")
+            val originalRows = originals.map { Item(sanitized(it)) }
+            val secondRows = target.map { Item(sanitized(it)) }
+            val wall = Browse.dialog(second.dialogId)
+            val raw = Browse(originalMessages = true, dialogs = setOf(second.dialogId))
+            val existing = db.page(raw).items.map { it.video }.sortedBy { it.message.toLong() }
+            fun reconcile(library: Library): Int = reconcileTato(library, second,
+                latest, verify = app.tatoMedia::confirmedMissing)
+            when (mode) {
+                "cross" -> {
+                    stage = "crossSample"
+                    check(target.size >= 3 && target.take(3).all { it.dialogId == second.dialogId })
+                    val reupload = target[2]
+                    results.putBoolean("reuploadSameDoc", reupload.mediaId == videoTwo.mediaId)
+                    results.putBoolean("reuploadSameFile", reupload.fileId == videoTwo.fileId)
+                    results.putBoolean("reuploadSameMeta", reupload.size == videoTwo.size && reupload.duration == videoTwo.duration)
+                    results.putBoolean("hasCaption", reupload.caption.isNotBlank())
+                    results.putBoolean("captionA", reupload.caption.trim() == "ID03-A")
+                    results.putLong("reuploadEstimate", reupload.size)
+                    results.putLong("forwardEstimate", firstThree.distinctBy { it.fileId }.sumOf { it.size })
+                    results.putLong("comparisonEstimate", videoTwo.size + reupload.size)
+                    stage = "crossCapture"
+                    if (existing.isEmpty()) {
+                        db.ingest(originalRows + secondRows)
+                        db.set("editedRow", reupload.rowId)
+                        db.set("firstForward", target[0].rowId)
+                        db.set("secondForward", target[1].rowId)
+                        db.record(Event(Action.PROGRESS, reupload.fileId, System.currentTimeMillis(), position = 1200,
+                            elapsed = 1200, session = "caption", origin = reupload.rowId))
+                        db.act(listOf(selected.fileId), Action.WATCH)
+                        db.act(listOf(selected.fileId), Action.FAVORITE)
+                    }
+                    results.putInt("replayed", db.ingest(originalRows + secondRows))
+                    results.putInt("allCards", db.page().items.size)
+                    results.putInt("firstCards", db.page(Browse.dialog(first.dialogId)).items.size)
+                    results.putInt("secondCards", db.page(wall).items.size)
+                    results.putInt("secondOrigins", db.page(raw).items.size)
+                    results.putInt("firstVideoSources", db.sources(selected.fileId).size)
+                    results.putInt("forwardShared", db.page(raw).items.count { it.watched && it.favorite })
+                    results.putInt("forwardEdited", target.take(2).count { it.edited != it.sent })
+                    stage = "crossSingleLookup"
+                    results.putString("messageStatus", native.messageStatus(config, target[0]))
+                    check(db.page(raw).items.size == target.size && db.playhead(reupload.fileId).first == 1200L)
+                    check(db.ingest(originalRows + secondRows) == 0)
+                    if (firstThree.distinctBy { it.fileId }.size == 1) {
+                        Library(":memory:").use { isolated ->
+                            isolated.ingest(firstThree.map { Item(sanitized(it)) })
+                            val a = Browse.dialog(first.dialogId)
+                            val b = Browse.dialog(second.dialogId)
+                            check(isolated.page().items.single().sources == 3)
+                            check(isolated.page(a).items.size == 1 && isolated.page(b).items.size == 1)
+                            check(isolated.page(Browse(byDialog = true)).items.size == 2)
+                            check(isolated.sources(selected.fileId).size == 3)
+                            check(isolated.dialogs().map { it.origins }.sorted() == listOf(1, 2))
+                            isolated.act(listOf(selected.fileId), Action.FAVORITE)
+                            isolated.act(listOf(target[0].fileId), Action.WATCH)
+                            val undo = isolated.act(listOf(target[1].fileId), Action.DISLIKE)
+                            check(listOf(a, b, Browse()).all {
+                                val card = isolated.page(it).items.single()
+                                card.watched && card.disliked && card.favorite
+                            })
+                            isolated.undoDislike(undo)
+                            check(isolated.dialogs().all { it.fresh == 0 })
+                            results.putBoolean("id01", true)
+                        }
+                    }
+                }
+                "crossPlayback" -> {
+                    stage = "reupload"
+                    val again = target.single { it.rowId == db.setting("editedRow") }
+                    val files = listOf(videoTwo, again)
+                    check(files.all { it.size in 1..1_048_576 })
+                    verifyReupload(app, files, results) { stage = it }
+                }
+                "crossEdit" -> {
+                    stage = "captionEdit"
+                    val baseline = checkNotNull(db.item(checkNotNull(db.setting("editedRow")))).video
+                    val edited = secondRows.single { it.video.origin == baseline.origin }.video
+                    results.putBoolean("captionChanged", baseline.caption != edited.caption)
+                    results.putBoolean("captionB", edited.caption == digest("acceptance", "ID03-B"))
+                    results.putBoolean("editNewer", edited.edited > baseline.edited)
+                    results.putBoolean("sameFile", edited.fileId == baseline.fileId)
+                    results.putBoolean("sameRow", edited.rowId == baseline.rowId)
+                    results.putBoolean("sameSent", edited.sent == baseline.sent)
+                    results.putBoolean("sameDocumentDate", edited.version == baseline.version)
+                    check(edited.caption != baseline.caption || results.getBoolean("captionB"))
+                    db.ingest(secondRows)
+                    check(db.item(edited.rowId)?.video?.caption == edited.caption)
+                    check(db.playhead(edited.fileId).first == 1200L)
+                    check(db.ingest(listOf(Item(baseline))) == 0)
+                    results.putBoolean("progressKept", true)
+                }
+                "crossRecall" -> {
+                    stage = "withdrawal"
+                    val prior = checkNotNull(db.item(checkNotNull(db.setting("firstForward")))).video
+                    val other = checkNotNull(db.item(checkNotNull(db.setting("secondForward")))).video
+                    val missing = target.none { it.origin == prior.origin && !it.unavailable }
+                    results.putBoolean("absent", missing)
+                    check(missing && target.any { it.rowId == other.rowId && !it.unavailable })
+                    val status = native.messageStatus(config, prior)
+                    results.putString("messageStatus", status)
+                    results.putString("controlStatus", native.messageStatus(config, other))
+                    results.putBoolean("cachedPoster", app.tatoMedia.cachedPoster(prior) != null)
+                    results.putInt("existingSpans", app.media.cache.cachedSpans(prior).size)
+                    stage = "documentAccess"
+                    // Use the current signed-in source directly. No MediaAccess
+                    // fallback or cached bytes can turn a denial into success.
+                    val original = native.range(config, prior, 0, 65536)
+                    results.putInt("originalBytes", original?.size ?: 0)
+                    if (original != null) {
+                        val middle = prior.size / 2 / 4096 * 4096
+                        val sample = native.range(config, prior, middle, 65536)
+                        results.putInt("originalMiddle", sample?.size ?: 0)
+                    }
+                    stage = "withdrawalFallback"
+                    check(app.tatoMedia.confirmedMissing(prior, other))
+                    check(!app.tatoMedia.confirmedMissing(other, prior))
+                    Library(":memory:").use { fresh ->
+                        fresh.ingest(existing.map { Item(it.copy(unavailable = false)) } +
+                            listOf(Item(prior.copy(unavailable = false))))
+                        results.putInt("checkedPage", latest.scanned)
+                        results.putInt("localBefore", fresh.activeTato(prior.chat, prior.account).size)
+                        results.putBoolean("outsidePage", prior.message.toLong() < latest.oldestId)
+                        val reconciled = reconcile(fresh)
+                        results.putInt("reconciled", reconciled)
+                        check(reconciled >= 1)
+                        check(fresh.item(prior.rowId)?.video?.unavailable == true)
+                        check(reconcile(fresh) == 0)
+                        results.putBoolean("incremental", true)
+                    }
+                    reconcile(db)
+                    check(db.ingest(listOf(Item(prior.copy(unavailable = false)))) == 0)
+                    val fallback = db.fileSources(prior.fileId).firstOrNull { it.rowId == other.rowId }
+                    check(fallback != null && app.tatoMedia.source(fallback) != null)
+                    check(db.watched(prior.fileId) && db.savedIn(prior.fileId).isNotEmpty())
+                    val bytes = app.tatoMedia.readBlock(fallback, 0, minOf(65536L, fallback.size).toInt(), ReadTicket())
+                    results.putInt("fallbackBytes", bytes.size)
+                    results.putBoolean("sameHead", original?.contentEquals(bytes) == true)
+                    val persisted = checkNotNull(db.item(prior.rowId)).video
+                    check(persisted == prior.copy(unavailable = true) && db.page(raw).items.size == 3)
+                    check(db.page(wall).items.size == 2)
+                    check(db.playhead(checkNotNull(db.item(checkNotNull(db.setting("editedRow")))).video.fileId).first == 1200L)
+                    results.putBoolean("kept", true)
+                    results.putInt("retainedSources", db.sources(prior.fileId).size)
+                    results.putInt("unavailable", db.sources(prior.fileId).count { it.unavailable })
+                }
+                "crossRetained" -> {
+                    val prior = checkNotNull(db.item(checkNotNull(db.setting("firstForward")))).video
+                    check(prior.unavailable && target.none { it.origin == prior.origin })
+                    val cold = File(folder, "cold-" + prior.rowId)
+                    check(!cold.exists() || cold.deleteRecursively())
+                    try {
+                        verifyRetainedPlayback(app, prior, cold, results, offline = false) { stage = it }
+                        check(results.getBoolean("onlineEnded"))
+                        verifyRetainedPlayback(app, prior, cold, results, offline = true) { stage = it }
+                    } finally {
+                        check(cold.deleteRecursively())
+                    }
+                }
+                "crossCapture", "crossUniqueRecall" -> {
+                    val savedRow = checkNotNull(db.item(checkNotNull(db.setting("editedRow")))).video
+                    val other = checkNotNull(db.item(checkNotNull(db.setting("secondForward")))).video
+                    val cache = File(folder, "kept-" + savedRow.rowId)
+                    val count = (originals + target).count { it.mediaId == savedRow.mediaId }
+                    results.putInt("matchingDocuments", count)
+                    check(savedRow.caption == digest("acceptance", "ID03-B"))
+                    check(db.playhead(savedRow.fileId).first == 1200L)
+                    check(db.sources(savedRow.fileId).size == 1)
+                    val status = native.messageStatus(config, savedRow)
+                    results.putString("messageStatus", status)
+                    if (mode == "crossCapture") {
+                        stage = "beforeUniqueRecall"
+                        check(count == 1 && status == "present" && !savedRow.unavailable)
+                        check(target.single { it.rowId == savedRow.rowId }.caption.trim() == "ID03-B")
+                        check(app.tatoMedia.poster(savedRow) != null)
+                        if (db.savedIn(savedRow.fileId).isEmpty()) db.act(listOf(savedRow.fileId), Action.FAVORITE)
+                        verifyRetainedPlayback(app, savedRow, cache, results, offline = false) { stage = it }
+                        check(results.getBoolean("onlineEnded"))
+                    } else {
+                        stage = "afterUniqueRecall"
+                        check(count == 0 && target.any { it.rowId == other.rowId })
+                        check(app.tatoMedia.confirmedMissing(savedRow, other))
+                        check(reconcile(db) == if (savedRow.unavailable) 0 else 1)
+                        val retired = checkNotNull(db.item(savedRow.rowId)).video
+                        check(retired == savedRow.copy(unavailable = true))
+                        check(db.fileSources(retired.fileId).isEmpty())
+                        check(db.page(wall).items.size == 2 && db.page(raw).items.size == 3)
+                        check(db.page(Browse(Filter.HISTORY)).items.any { it.video.rowId == retired.rowId })
+                        results.putBoolean("incremental", true)
+                        val offlineProof = verifyRetainedPlayback(app, retired, cache, results, offline = true) { stage = it }
+                        stage = "rawOriginal"
+                        val head = native.range(config, retired, 0, 65536)
+                        val offset = retired.size / 2 / 4096 * 4096
+                        val middle = native.range(config, retired, offset, 65536)
+                        results.putInt("originalBytes", head?.size ?: 0)
+                        results.putInt("originalMiddle", middle?.size ?: 0)
+                        val cold = File(folder, "cold-" + retired.rowId)
+                        check(!cold.exists() || cold.deleteRecursively())
+                        try {
+                            val onlineProof = verifyRetainedPlayback(app, retired, cold, results, offline = false) { stage = it }
+                            if (onlineProof != null) {
+                                check(onlineProof == offlineProof)
+                                results.putBoolean("cacheMatch", true)
+                            }
+                        } finally {
+                            if (cold.exists()) check(cold.deleteRecursively())
+                        }
+                    }
+                    check(app.tatoMedia.cachedPoster(savedRow) != null && db.savedIn(savedRow.fileId).isNotEmpty())
+                    check(db.playhead(savedRow.fileId).first == 1200L)
+                    results.putBoolean("posterKept", true)
+                    results.putBoolean("favoriteKept", true)
+                    results.putBoolean("progressKept", true)
+                }
+            }
+        }
+        check(app.library.backlog() == before)
+        results.putBoolean("dailyUnchanged", true)
+    }
+
+    private fun album() {
+        stage = "group"
+        check(group.isNotBlank())
+        val scope = app.tatoMedia.ensureAccount() ?: error("No account")
+        val dialog = source.parseDialogs(native.dialogs(config)).single {
+            it.peerType != "user" && it.title.trim() == group
+        }
+        stage = "groupHistory"
+        val history = page(dialog, 0, 100)
+        val videos = history.videos.map { it.video }.sortedBy { it.message.toLong() }
+        results.putInt("scanned", history.scanned)
+        results.putInt("videos", videos.size)
+        results.putInt("messages", videos.distinctBy { it.message }.size)
+        results.putInt("thumbs", videos.count { it.thumbId.isNotBlank() })
+        val chat = "${dialog.peerType}_${dialog.peerId}"
+        check(dialog.account == scope && videos.all { it.account == scope && it.dialogId == dialog.dialogId })
+        results.putInt("indexedBefore", app.library.activeTato(chat, scope).size)
+        results.putInt("edited", videos.count { it.edited > it.sent })
+        results.putInt("documentEqualsSent", videos.count { it.version * 1000 == it.sent })
+        results.putInt("readVersionZero", videos.count { it.referenceVersion == 0 })
+        results.putLong("sampleBudget", videos.sumOf { minOf(it.size, PERSONAL_BLOCK.toLong()) +
+            minOf(it.size - (it.size / 2 / 4096) * 4096, PERSONAL_BLOCK.toLong()) })
+        results.putLong("distinctFileBytes", videos.distinctBy { it.fileId }.sumOf { it.size })
+        results.putLong("largestFile", videos.maxOf { it.size })
+        fun pattern(key: (Video) -> Any): String {
+            val keys = videos.map(key).distinct()
+            return videos.joinToString(",") { (keys.indexOf(key(it)) + 1).toString() }
+        }
+        results.putString("documents", pattern { it.mediaId })
+        results.putString("versions", pattern { it.version })
+        results.putString("metadata", pattern { listOf(it.size, it.duration, it.width, it.height) })
+        results.putString("times", pattern { it.sent })
+        results.putString("slots", videos.joinToString(",") { it.slot.toString() })
+        results.putString("resolved", videos.joinToString(",") {
+            if (app.tatoMedia.source(it) != null) "yes" else "no"
+        })
+        check(videos.size == 8)
+        stage = "overlap"
+        val recent = page(dialog, 0, 5)
+        val prior = page(dialog, videos[videos.size - 3].message.toLong(), 100)
+        Library(":memory:").use { scratch ->
+            val added = scratch.ingest(recent.videos) + scratch.ingest(prior.videos)
+            val original = Browse(originalMessages = true, dialogs = setOf(dialog.dialogId))
+            results.putInt("overlap", recent.videos.size + prior.videos.size - added)
+            results.putInt("origins", scratch.page(original).items.size)
+            results.putInt("cards", scratch.page().items.size)
+            results.putInt("dialogCards", scratch.page(Browse.dialog(dialog.dialogId)).items.size)
+            val candidates = scratch.candidates()
+            results.putInt("candidates", candidates.size)
+            check(candidates.any {
+                !it.combined && it.first.mediaId == it.second.mediaId && it.first.version != it.second.version
+            })
+            results.putInt("replayed", scratch.ingest(history.videos))
+            check(scratch.ingest(history.videos) == 0)
+            check(scratch.page(original).items.size == videos.size)
+        }
+        stage = "scopeGuard"
+        val wrong = videos.first().copy(account = "tato:" + digest("other account"))
+        check(!native.resolve(config, wrong) && native.range(config, wrong, 0, 4096) == null)
+        check(app.tatoMedia.source(wrong) == null && app.tatoMedia.poster(wrong) == null)
+        results.putBoolean("foreignRejected", true)
+        if (mode == "identity") return
+        val samples = mutableMapOf<String, String>()
+        var readBytes = 0L
+        for ((index, video) in videos.withIndex()) {
+            stage = "readSample${index + 1}"
+            check(app.tatoMedia.source(video) != null)
+            val amount = minOf(PERSONAL_BLOCK.toLong(), video.size).toInt()
+            val start = app.tatoMedia.readBlock(video, 0, amount, ReadTicket())
+            val middle = (video.size / 2 / 4096) * 4096
+            val length = minOf(PERSONAL_BLOCK.toLong(), video.size - middle).toInt()
+            val second = app.tatoMedia.readBlock(video, middle, length, ReadTicket())
+            val hash = MessageDigest.getInstance("SHA-256")
+            hash.update(start)
+            val signature = hash.digest(second)
+            samples[video.rowId] = android.util.Base64.encodeToString(signature, android.util.Base64.NO_WRAP)
+            readBytes += start.size + second.size
+            results.putLong("sampleBytes", readBytes)
+            results.putInt("readable", samples.size)
+        }
+        results.putString("samples", pattern { samples.getValue(it.rowId) })
+        stage = "thumbnails"
+        results.putInt("posters", videos.count { app.tatoMedia.poster(it) != null })
+        check(videos.distinctBy { it.message }.size == videos.size)
+        check(samples.values.groupingBy { it }.eachCount().values.sorted() == listOf(4, 4))
+        check(results.getString("samples") == "1,2,2,2,1,1,1,2")
+        check(results.getInt("indexedBefore") == app.library.activeTato(chat, scope).size)
+        check(results.getInt("posters") == videos.size)
+        check(results.getInt("photos") == 0 && results.getInt("gifImages") == 1)
+        check(results.getInt("animatedVideos") == 1 && results.getInt("animationMessages") == 2)
+        check(results.getInt("replayed") == 0 && results.getInt("overlap") > 0)
+    }
+
+    private fun page(dialog: TatoDialog, offset: Long, limit: Int = 100): NativeHistory {
+        val raw = native.history(config, dialog, offset, limit)
+        val response = org.json.JSONObject(raw)
+        if (mode in setOf("album", "identity") && limit == 100 && offset == 0L) {
+            val videoRows = response.optJSONArray("videos")
+            results.putInt("parsedVersions", (0 until (videoRows?.length() ?: 0)).count {
+                !videoRows!!.getJSONObject(it).isNull("reference_version")
+            })
+            results.putInt("photos", response.optInt("photos", -1))
+            results.putInt("gifImages", response.optInt("gif_images", -1))
+            results.putInt("animatedVideos", response.optInt("animated_videos", -1))
+            results.putInt("animationMessages", response.optInt("animation_messages", -1))
+        }
+        if (!response.optBoolean("ok")) {
+            val code = response.optString("code")
+            val category = when {
+                code.startsWith("FLOOD_WAIT") -> "rate_limit"
+                code.startsWith("NETWORK") -> "network"
+                code.startsWith("MEDIA_IO") -> "storage"
+                code in setOf("DIALOG_NOT_LOADED", "SESSION_MISSING", "LOGIN_FAILED") -> code
+                else -> "other"
+            }
+            results.putString("sourceError", category)
+        }
+        return source.parseHistory(raw, dialog.account)
+    }
+
+    private fun seed() {
+        stage = "freshLogin"
+        check(TatoLoginViewModel(app).authorized)
+        val rows = source.parseDialogs(native.dialogs(config))
+        results.putInt("dialogs", rows.size)
+        stage = "seed"
+        val library = app.library
+        check(library.dialogs().isEmpty())
+        for (dialog in rows.filter { it.peerType != "user" }.sortedByDescending { it.topMessage }.take(5)) {
+            val first = page(dialog, 0)
+            val sample = first.videos.map { it.video }.firstOrNull {
+                it.size > PERSONAL_BLOCK && it.thumbId.isNotBlank() && app.tatoMedia.poster(it) != null
+            } ?: continue
+            check(first.nextOffset > 0)
+            library.ingest(first.videos)
+            library.set("sample", sample.rowId)
+            library.set("dialog", dialog.key)
+            library.act(listOf(sample.fileId), Action.WATCH)
+            library.set("list", library.saveList("验收", include = listOf(sample.fileId)))
+            ScanStore(app).save(dialog.key, ScanCursor(highWatermark = first.newestId,
+                deepOffset = first.nextOffset, deepVideoMessages = first.videos.map { it.video.message }.toSet()))
+            results.putInt("saved", first.videos.size)
+            return
+        }
+        error("No sample")
+    }
+
+    private fun verifySaved() {
+        stage = "savedState"
+        val library = app.library
+        val sample = library.item(library.setting("sample")!!)!!.video
+        val key = library.setting("dialog")!!
+        val cursor = ScanStore(app).get(key)!!
+        check(cursor.deepOffset > 0 && sample.message in cursor.deepVideoMessages)
+        check(library.page().items.isNotEmpty() && library.watched(sample.fileId))
+        check(library.setting("list")!! in library.savedIn(sample.fileId))
+        check(BitmapFactory.decodeFile(app.tatoMedia.poster(sample)) != null)
+        results.putInt("retained", library.activeTato(sample.chat, sample.account).size)
+        if (mode == "signedOut") {
+            check(!TatoLoginViewModel(app).authorized && !config.exists())
+            check(app.tatoMedia.source(sample) == null)
+            return
+        }
+        val dialog = dialogs().single { it.key == key }
+        if (mode == "replay") {
+            stage = "replay"
+            val previous = library.setting("previousOffset")!!.toLong()
+            val replay = page(dialog, previous)
+            check(replay.nextOffset == cursor.deepOffset && replay.videos.isNotEmpty())
+            results.putInt("replayed", library.ingest(replay.videos))
+            check(results.getInt("replayed") == 0)
+            return
+        }
+        stage = "resolveOldAttachment"
+        check(app.tatoMedia.source(sample) != null)
+        val bytes = app.tatoMedia.readBlock(sample, 0, PERSONAL_BLOCK, ReadTicket())
+        results.putInt("restoredBytes", bytes.size)
+        stage = "resumeHistory"
+        val next = page(dialog, cursor.deepOffset)
+        check(next.scanned > 0 && next.nextOffset in 1 until cursor.deepOffset)
+        results.putInt("new", library.ingest(next.videos))
+        results.putInt("replayed", library.ingest(next.videos))
+        check(results.getInt("replayed") == 0)
+        library.set("previousOffset", cursor.deepOffset.toString())
+        ScanStore(app).save(key, cursor.copy(deepOffset = next.nextOffset,
+            deepVideoMessages = cursor.deepVideoMessages + next.videos.map { it.video.message }))
+        stage = "repeatRequest"
+        val replay = page(dialog, cursor.deepOffset)
+        check(replay.nextOffset == next.nextOffset)
+        results.putInt("refetched", library.ingest(replay.videos))
+        check(results.getInt("refetched") == 0)
+    }
 
     private fun history(library: Library) {
         val dialog = dialogs().first()
@@ -93,7 +596,7 @@ class AccountAcceptance : Instrumentation() {
         library.ingest(first.videos)
         library.ingest(second.videos)
         check(library.ingest(all) == 0)
-        check(library.activeTato(first.videos.first().video.chat).map { it.origin }.toSet() == origins)
+        check(library.activeTato(first.videos.first().video.chat, dialog.account).map { it.origin }.toSet() == origins)
         results.putInt("realConflicts", all.groupBy { it.video.origin }.count {
             it.value.map { item -> item.video.fileId }.distinct().size > 1
         })
@@ -102,7 +605,7 @@ class AccountAcceptance : Instrumentation() {
         Library(":memory:").use { scratch ->
             val newer = video.copy(version = video.version + 1)
             scratch.ingest(listOf(Item(newer), Item(video), Item(video.copy(slot = video.slot + 1))))
-            check(scratch.activeTato(video.chat).size == 2)
+            check(scratch.activeTato(video.chat, video.account).size == 2)
             check(scratch.candidates().any { it.reason.contains("附件位置") })
             check(scratch.ingest(listOf(Item(video))) == 0)
         }
@@ -152,7 +655,7 @@ class AccountAcceptance : Instrumentation() {
     private fun play() {
         stage = "queue"
         val queue = app.library.page(count = 200).items.map { it.video }.filter {
-            it.account == "tato" && !it.unavailable && it.size > PERSONAL_BLOCK && it.thumbId.isNotBlank()
+            it.account.isTatoAccount && !it.unavailable && it.size > PERSONAL_BLOCK && it.thumbId.isNotBlank()
         }
         val current = queue.first { it.size > 100L * 1024 * 1024 && it.duration > 90000 }
         val upcoming = queue.filter { it.fileId != current.fileId }.distinctBy { it.fileId }.take(3)

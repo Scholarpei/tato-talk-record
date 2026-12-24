@@ -69,6 +69,7 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
     var changing by remember { mutableStateOf(false) }
     var expanded by remember { mutableStateOf(false) }
     var continuous by remember { mutableStateOf(queue.continuous) }
+    var explicitPlay by remember { mutableStateOf(!queue.continuous) }
     var playing by remember { mutableStateOf(false) }
     var waiting by remember { mutableStateOf(true) }
     var time by remember { mutableLongStateOf(0) }
@@ -83,12 +84,16 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
     var throughput by remember { mutableStateOf("0.0") }
     var speed by remember { mutableFloatStateOf(1f) }
     var zoom by remember { mutableStateOf(false) }
-    val card = vm.cards.getOrNull(index)
+    val cards = queue.review?.let { listOf(it) } ?: vm.cards
+    val card = cards.getOrNull(index)
     if (card == null) {
         LaunchedEffect(Unit) { vm.leavePlayer() }
         return
     }
-    val video = card.video
+    var selectedVersion by remember(card.video.rowId) { mutableStateOf<Video?>(null) }
+    val video = selectedVersion ?: card.video
+    val failedSources = remember(video.rowId) { mutableSetOf<String>() }
+    var retryAt by remember(video.rowId) { mutableStateOf<Long?>(null) }
 
     fun save(end: Boolean = false) {
         current?.checkpoint(end)?.let(vm::progress)
@@ -98,11 +103,11 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
         current = null
         vm.leavePlayer()
     }
-    fun advance(direction: Int, skipDisliked: Boolean = true) {
+    fun advance(direction: Int, skipDisliked: Boolean = true, automatic: Boolean = false) {
         if (changing) return
         var target = index + direction
-        while (target in vm.cards.indices && skipDisliked && vm.cards[target].disliked) target += direction
-        if (target !in vm.cards.indices) {
+        while (target in cards.indices && skipDisliked && cards[target].disliked) target += direction
+        if (target !in cards.indices) {
             vm.notice(if (direction > 0) "已到末尾" else "已是第一条")
             if (direction > 0 && card.disliked) leave()
             return
@@ -113,6 +118,7 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
         player.stop()
         lease?.close()
         media.prioritizePlayback()
+        explicitPlay = !automatic
         index = target
     }
 
@@ -149,23 +155,40 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
         help = null
         time = 0
         bufferedUntil = 0
-        cachedSpans = withContext(Dispatchers.IO) { vm.app.media.cache.cachedSpans(video) }
+        cachedSpans = emptyList()
         seek = null
         duration = video.duration
-        if (index + 12 >= vm.cards.size) vm.more()
-        val target = withContext(Dispatchers.IO) { runCatching { media.locate(video) }.getOrNull() }
+        if (queue.review == null && index + 12 >= cards.size) vm.more()
+        val excluded = failedSources.toSet()
+        val retained = explicitPlay
+        val target = withContext(Dispatchers.IO) {
+            runCatching { media.locate(video, excluded, allowRetained = retained) }.getOrNull()
+        }
         if (target == null) {
             waiting = false
-            help = if (video.unavailable) "原消息已失效，可查看其他来源" else "此设备缺少该视频的播放来源"
+            help = when {
+                excluded.isNotEmpty() -> "同一文件的可用来源均读取失败"
+                video.unavailable && !retained -> "原消息已失效，点按重试可尝试播放保留的文件"
+                video.unavailable -> "原消息已失效，当前无法读取文件。本地记录已保留。"
+                else -> "此设备缺少该视频的播放来源"
+            }
             return@LaunchedEffect
         }
         val (source, address) = target
+        when {
+            address == "cache:" -> vm.notice("原消息已失效，正在播放本机缓存")
+            source.unavailable -> vm.notice("原消息已失效，原视频仍可读取")
+            source.rowId != video.rowId -> vm.notice("已切换到同一文件的其他来源")
+        }
+        cachedSpans = withContext(Dispatchers.IO) { media.cache.cachedSpans(source) }
         val playable = if (address.startsWith("content:")) address else {
             // Bound the first batch to 8 MiB on large clips, 2 MiB otherwise.
             val startup = vm.app.startupLanes(source)
             vm.app.bridge.lease(source, address, startupLanes = startup).also { lease = it }.url
         }
-        val watch = withContext(Dispatchers.IO) { vm.library.session(video, vm.seconds * 1000L) }
+        val (watch, resume) = withContext(Dispatchers.IO) {
+            vm.library.session(source, vm.seconds * 1000L) to vm.library.playhead(source.fileId)
+        }
         current = watch
         val listener = object : Player.Listener {
             override fun onIsPlayingChanged(isPlaying: Boolean) {
@@ -179,14 +202,22 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
                 if (waiting) media.prioritizePlayback()
                 if (state == Player.STATE_ENDED && !changing) {
                     save(true)
-                    if (continuous) advance(1)
+                    if (continuous) advance(1, automatic = true)
                 }
             }
             override fun onPlayerError(error: PlaybackException) {
                 if (watch !== current) return
-                waiting = false
-                help = "播放失败，检查网络或重新选择来源"
+                TatoDiagnostics.error("player", "media3 playback error code=${error.errorCode}", error)
                 media.prioritizePlayback()
+                if (error.errorCode in 2000..2999 && card.sources > 1 && failedSources.add(source.rowId)) {
+                    retryAt = player.currentPosition.coerceAtLeast(0)
+                    save()
+                    current = null
+                    attempt++
+                } else {
+                    waiting = false
+                    help = "播放失败，检查网络或重新选择来源"
+                }
             }
         }
         player.addListener(listener)
@@ -194,7 +225,9 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
             val ticket = lease?.ticket
             var sampleStart = SystemClock.elapsedRealtime()
             var sampleBytes = 0L
-            player.setMediaItem(MediaItem.fromUri(playable), if (card.completed) 0 else card.position)
+            val start = retryAt ?: if (resume.second) 0L else resume.first
+            retryAt = null
+            player.setMediaItem(MediaItem.fromUri(playable), start)
             player.prepare()
             player.setPlaybackSpeed(speed)
             player.playWhenReady = true
@@ -220,7 +253,7 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
                 }
                 if (clock - lastCacheScan >= 750) {
                     lastCacheScan = clock
-                    cachedSpans = withContext(Dispatchers.IO) { vm.app.media.cache.cachedSpans(video) }
+                    cachedSpans = withContext(Dispatchers.IO) { vm.app.media.cache.cachedSpans(source) }
                 }
                 watch.sample(SystemClock.elapsedRealtime(), time, player.isPlaying && seek == null, duration, player.playbackParameters.speed)
                 if (watch.elapsed - lastWrite >= 5000 || (!marked && watch.reached)) {
@@ -230,13 +263,13 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
                 }
                 val plan = PlaybackBudget.next(player.bufferedPosition - time, player.isPlaying,
                     seek != null, duration > 0 && player.bufferedPosition >= duration, vm.app.metered)
-                val upcoming = vm.cards.asSequence().drop(index + 1).filterNot { it.disliked }
+                val upcoming = cards.asSequence().drop(index + 1).filterNot { it.disliked }
                     .take(3).map { it.video }.toList()
                 media.preload(upcoming, plan)
             }
         } finally {
             player.removeListener(listener)
-            vm.fingerprint(video)
+            vm.fingerprint(source)
         }
     }
 
@@ -274,7 +307,7 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
         Column(Modifier.fillMaxWidth().statusBarsPadding().background(Color.Black.copy(alpha = .6f))) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Tool(Icons.AutoMirrored.Outlined.ArrowBack, "返回") { leave() }
-                Text("${index + 1} / ${vm.cards.size}", Modifier.weight(1f), color = Ink)
+                Text("${index + 1} / ${cards.size}", Modifier.weight(1f), color = Ink)
                 TextButton(onClick = { continuous = !continuous }) { Text(if (continuous) "连续播放中" else "连续播放") }
                 Tool(Icons.Outlined.MoreVert, "更多") { expanded = true }
             }
@@ -290,7 +323,7 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
             Column(Modifier.align(Alignment.Center).padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                 Text(help.orEmpty())
                 Row {
-                    TextButton(onClick = { attempt++ }) { Text("重试") }
+                    TextButton(onClick = { explicitPlay = true; failedSources.clear(); attempt++ }) { Text("重试") }
                     TextButton(onClick = { expanded = true }) { Text("查看来源") }
                     TextButton(onClick = { advance(1) }) { Text("下一条") }
                 }
@@ -316,7 +349,7 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
                     save()
                     vm.act(listOf(card), Action.DISLIKE, onFailure = { changing = false }, onDone = {
                         changing = false
-                        if (index == vm.cards.lastIndex) leave() else advance(1)
+                        if (index == cards.lastIndex) leave() else advance(1)
                     })
                 }) { Text("不感兴趣") }
             }
@@ -357,7 +390,20 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
             }
         }
     }
-    if (expanded) CardActions(vm, card, { expanded = false }, null)
+    if (expanded) CardActions(vm, card.copy(video = video), { expanded = false }, choose = null,
+        playVersion = { target ->
+            save()
+            current = null
+            player.stop()
+            lease?.close()
+            media.prioritizePlayback()
+            explicitPlay = true
+            if (target.rowId == video.rowId) {
+                failedSources.clear()
+                attempt++
+            }
+            selectedVersion = target
+        })
 }
 
 @Composable

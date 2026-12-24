@@ -18,7 +18,7 @@
 
 - 用户主动选择的 JSON 或 JSONL 视频目录，包括带 messages 的聊天导出、带 chats.list 的多对话导出及 history 风格的文本索引。
 - [Potato Bot API](https://www.potato.im/api/bot) 仅覆盖该机器人可见的新消息。平台对 getFile 文件大小和访问权限有限制。需要独立配置有权接收消息的机器人。
-- 个人账号由 Android 应用内的只读来源模块接入。当前已实现邮箱验证码登录入口和本机会话保存，历史分页与媒体范围会在下一阶段接入。登录会话只保存在设备私有空间，目录和观看状态可独立同步，Windows 不是运行前提。当前路线见 [Android 真实个人账号来源](specs/01a-personal-account.md)。
+- 个人账号由 Android 应用内的只读来源模块接入。邮箱验证码登录、本机会话保存、历史分页、对话内去重、跨群来源、媒体范围读取、撤回后保留和按需播放均已接入。登录会话只保存在设备私有空间，目录和观看状态可独立同步，Windows 不是运行前提。当前路线见 [Android 真实个人账号来源](specs/01a-personal-account.md)。
 - 具备有效 HTTPS 媒体地址的条目可按需读取。只有文字的记录可查找、标记及使用已有的原消息链接。
 
 视频地址及封面地址只存在导入设备。跨端同步目录后，在新设备连接对应来源或重新导入同一份有地址的目录即可关联本地播放地址。
@@ -62,6 +62,39 @@ Windows 真机部署时，连接已授权 USB 调试的 arm64 手机，在仓库
 默认清理 Android 构建目录，通过 Gradle 构建 Rust 原生库和 Debug APK，覆盖安装并启动映迹。脚本在安装前核对 APK 内的 Tato 原生库，安装后核对手机上的 APK SHA-256 和版本。同版本覆盖安装也能确认包内容一致。
 
 日常增量构建加 `-NoClean`，只安装和校验加 `-NoLaunch`，连接多台设备时加 `-Serial 设备序列号`。参数可以组合使用。
+
+### 真机测试会话与本地日志
+
+需要边操作手机边观察问题时，用测试会话脚本代替手动拼接 ADB 命令。脚本只在本机运行，所有证据保存在仓库的 `.work/android-tests/<时间>/`，不会上传日志、视频、账号或会话文件。
+
+```powershell
+# 构建、安装、启动常规 Debug 包，并持续记录 logcat
+./tools/android-session.ps1 -Action Launch -Serial 10AG280YRH004QR
+
+# 不重新构建，直接启动手机上已经安装的包
+./tools/android-session.ps1 -Action Launch -NoBuild -Serial 10AG280YRH004QR
+
+# 在另一个 PowerShell 窗口实时查看当前会话
+./tools/android-session.ps1 -Action Tail
+
+# 完成操作后停止采集，并补齐设备、包信息、内存和应用诊断日志
+./tools/android-session.ps1 -Action StopLog
+```
+
+启动命令返回后，`logcat.txt` 仍会持续写入，手机上复现问题时不需要重新运行测试。`app-diagnostics.txt` 是应用在 `noBackupFilesDir` 内写入的本机诊断文件，包含启动、来源读取、同步、收藏、导入、播放器和未捕获异常的阶段信息。日志会自动轮转，单个应用日志保留约 2 MiB。
+
+已有的设备验收入口也接入同一个会话目录。`history`、`offline`、`resume`、`play` 和 `seek` 使用日用包，登录验收使用隔离包。`album` 需要额外传入群名。
+
+```powershell
+./tools/android-session.ps1 -Action Instrument -Mode play -NoBuild -Serial 10AG280YRH004QR
+./tools/android-session.ps1 -Action Instrument -Mode seek -Serial 10AG280YRH004QR
+./tools/android-session.ps1 -Action Instrument -Mode album -Group "测试群名称" -Serial 10AG280YRH004QR
+./tools/android-session.ps1 -Action Instrument -Mode seed -IsolatedAccount -Serial 10AG280YRH004QR
+```
+
+`Instrument` 会保存 `instrumentation.txt`、安装输出和设备快照，失败时仍然保留会话目录。需要反馈问题时，优先提供会话目录中的 `instrumentation.txt`、`app-diagnostics.txt` 和相关时间段的 `logcat.txt` 片段即可。可用 `-Action Status` 查看采集是否仍在运行。
+
+部分 vivo 系统会在 ADB 安装时显示“继续安装”。脚手架会识别系统安装器里的确认按钮并自动点击，安装过程最多等待 3 分钟。若设备停留在其他系统弹窗，脚本会保留会话目录并给出超时文件位置。
 
 Windows 端在「播放器和缓存」选择 64 位 libmpv-2.dll，或在本机设置 TATO_LIBMPV。动态预览使用 PATH 上的 ffmpeg。目录默认位于当前用户的 LocalAppData/TatoRecord，可用 TATO_RECORD_DIR 指定隔离目录。
 

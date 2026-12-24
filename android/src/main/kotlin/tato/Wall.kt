@@ -116,7 +116,7 @@ fun Wall(vm: LibraryViewModel, grid: LazyStaggeredGridState, saved: Boolean, cov
                     val label = when {
                         saved -> "我的收藏"
                         query.dialogs.isEmpty() -> "全部对话"
-                        query.originalMessages -> vm.dialogs.find { it.id in query.dialogs }?.title ?: "当前对话"
+                        query.byDialog -> vm.dialogs.find { it.id in query.dialogs }?.title ?: "当前对话"
                         else -> vm.groups.find { it.dialogs == query.dialogs }?.title ?: "分组"
                     }
                     Row(Modifier.weight(1f).clickable { if (saved) vm.manageLists = true else sourceMenu = true }, verticalAlignment = Alignment.CenterVertically) {
@@ -311,7 +311,7 @@ private fun VideoCard(vm: LibraryViewModel, card: Card, animate: Boolean, select
         if (card.favorite) Icon(Icons.Outlined.Bookmark, "已收藏",
             Modifier.align(Alignment.BottomStart).padding(4.dp).size(16.dp), tint = Color.White)
         val label = when {
-            video.unavailable -> "来源失效"
+            video.unavailable && !card.playable -> "原消息失效"
             !card.playable -> "仅目录"
             video.duration > 0 -> durationText(video.duration)
             else -> ""

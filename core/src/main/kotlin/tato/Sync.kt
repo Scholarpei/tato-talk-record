@@ -53,7 +53,7 @@ internal class LibraryCipher(key: String) {
     private val aes = SecretKeySpec(decoder.decode(key).also { require(it.size == 32) }, "AES")
 
     fun seal(change: Change): Envelope {
-        val kind = if (change.type in setOf("catalog", "link", "fingerprint")) "catalog" else "user"
+        val kind = if (change.type in setOf("catalog", "link", "fingerprint", "scope")) "catalog" else "user"
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, aes)
         cipher.updateAAD((kind + ":" + change.id).toByteArray())

@@ -26,12 +26,17 @@ class Library(private val path: String) : AutoCloseable {
 
     @Synchronized
     fun lastView(): Browse = db.setting("last_view")?.let {
-        runCatching { format.decodeFromString<Browse>(it) }.getOrNull()
+        runCatching { format.decodeFromString<Browse>(it) }.getOrNull()?.let { view ->
+            if (view.originalMessages && view.dialogs.isNotEmpty()) view.copy(originalMessages = false, byDialog = true)
+            else view
+        }
     } ?: Browse()
 
     @Synchronized
-    fun savedAnchor(query: Browse): PageKey? = db.setting("anchor:" + digest(format.encodeToString(query)))?.let {
-        runCatching { format.decodeFromString<PageKey>(it) }.getOrNull()
+    fun savedAnchor(query: Browse): PageKey? {
+        fun lookup(view: Browse) = db.setting("anchor:" + digest(format.encodeToString(view)))
+        val raw = lookup(query) ?: if (query.byDialog) lookup(query.copy(originalMessages = true, byDialog = false)) else null
+        return raw?.let { runCatching { format.decodeFromString<PageKey>(it) }.getOrNull() }
     }
 
     @Synchronized
@@ -94,15 +99,100 @@ class Library(private val path: String) : AutoCloseable {
     }
 
     @Synchronized
+    fun beginTatoLogin() = db.transaction {
+        db.save("pref:tatoFreshLogin", "1")
+        db.save("pref:tatoSource", "1")
+        db.save("visible_tato", "pending")
+    }
+
+    /** Called only for the still-authorized pre-upgrade session, or from its
+     * authenticated sync operation. A fresh login cannot claim an old directory. */
+    @Synchronized
+    fun selectTatoAccount(account: String, upgrade: Boolean = false) = db.transaction {
+        require(account.startsWith("tato:") && account.length > 5)
+        if (upgrade && db.setting("legacy_tato") == null &&
+            db.number("SELECT EXISTS(SELECT 1 FROM files WHERE account='tato')") == 1L) {
+            bindLegacy(account)
+            add("scope", format.encodeToString(account))
+        }
+        if (db.setting("visible_tato") != account) {
+            db.save("visible_tato", account)
+            db.save("pref:tatoAccount", account)
+        }
+    }
+
+    private fun scoped(video: Video): Video {
+        if (video.account != "tato") return video
+        val account = db.setting("legacy_tato") ?: return video
+        val current = video.copy(account = account)
+        for ((old, key) in listOf(video.fileId to current.fileId, video.dialogId to current.dialogId,
+            video.rowId to current.rowId, video.origin to current.origin)) {
+            db.exec("INSERT OR IGNORE INTO aliases VALUES(?,?)", old, key)
+        }
+        return current
+    }
+
+    private fun bindLegacy(account: String) {
+        require(account.startsWith("tato:") && account.length > 5)
+        val bound = db.setting("legacy_tato")
+        check(bound == null || bound == account) { "旧目录已绑定到其他账号，请核对来源" }
+        if (bound == account) return
+        db.save("legacy_tato", account)
+        val legacy = db.rows("""SELECT c.video FROM clips c JOIN files f ON c.file=f.id
+            WHERE f.account='tato' ORDER BY c.active DESC,c.edited DESC,c.id""") {
+            format.decodeFromString<Video>(getText(0))
+        }
+        val moved = mutableMapOf<String, String>()
+        for (old in legacy) {
+            val video = scoped(old)
+            applyVideo(video)
+            moved[old.fileId] = video.fileId
+            db.exec("INSERT OR IGNORE INTO addresses SELECT ?,url,poster FROM addresses WHERE id=?", video.rowId, old.rowId)
+            db.exec("DELETE FROM addresses WHERE id=?", old.rowId)
+            db.exec("DELETE FROM clips WHERE id=?", old.rowId)
+        }
+        // entity is a local lookup index. Operation IDs, data, sequence numbers
+        // and already sealed ciphertext must remain byte-for-byte retryable.
+        for ((old, file) in moved) {
+            for (type in listOf("event", "link", "fingerprint")) {
+                db.exec("UPDATE log SET entity=? WHERE type=? AND entity=?", file, type, old)
+            }
+            db.exec("UPDATE OR IGNORE state SET file=? WHERE file=?", file, old)
+            db.exec("DELETE FROM state WHERE file=?", old)
+            db.exec("UPDATE OR IGNORE saves SET file=? WHERE file=?", file, old)
+            db.exec("DELETE FROM saves WHERE file=?", old)
+            db.exec("UPDATE OR IGNORE fingerprints SET file=? WHERE file=?", file, old)
+            db.exec("DELETE FROM fingerprints WHERE file=?", old)
+            db.exec("DELETE FROM shared WHERE cluster=?", old)
+            db.exec("DELETE FROM conflicts WHERE file=?", old)
+            db.exec("DELETE FROM files WHERE id=?", old)
+            if (db.number("SELECT EXISTS(SELECT 1 FROM log WHERE type='event' AND entity=?)", file) != 0L) {
+                db.refreshFile(file)
+            } else db.refreshCluster(file)
+            db.replayFingerprints(file)
+        }
+        for (dialog in legacy.map { it.dialogId }.distinct()) db.exec("DELETE FROM dialogs WHERE id=?", dialog)
+        for (folder in folders()) updateFolder(folder.id)
+        val view = lastView()
+        val marker = savedAnchor(view)
+        if (db.setting("last_view") != null) {
+            rememberView(view.copy(dialogs = view.dialogs.mapTo(linkedSetOf(), db::canonical)),
+                marker?.copy(id = db.canonical(marker.id)))
+        }
+        db.refreshRelations()
+    }
+
+    @Synchronized
     fun ingest(items: List<Item>, scope: String = "", page: HistoryPage? = null): Int = db.transaction {
         val updated = mutableListOf<Video>()
         for (item in items) {
-            val v = item.video
-            if (applyVideo(v)) updated.add(v)
+            val v = scoped(item.video)
+            applyVideo(v)?.let(updated::add)
             if (item.url.isNotBlank() || item.poster.isNotBlank()) {
                 db.exec("INSERT OR REPLACE INTO addresses VALUES(?,?,?)", v.rowId, item.url, item.poster)
             }
         }
+        if (updated.isNotEmpty() && resumeCatalog()) db.refreshRelations()
         var bytes = 0
         val batch = mutableListOf<Video>()
         for (item in updated) {
@@ -138,25 +228,43 @@ class Library(private val path: String) : AutoCloseable {
         return existing ?: digest(device, address)
     }
 
-    private fun applyVideo(v: Video): Boolean {
+    private fun applyVideo(incoming: Video): Video? {
+        val current = db.string("SELECT video FROM clips WHERE origin=? AND active=1", incoming.origin)
+        val old = current?.let { format.decodeFromString<Video>(it) }
+        if (old == incoming) return null
+        // A source may redact its fields on withdrawal. The last known
+        // details also survive when the tombstone arrives before the metadata.
+        val v = if (old != null && old.fileId == incoming.fileId &&
+            (incoming.unavailable || old.unavailable)) {
+            val latest = if (old.edited > incoming.edited ||
+                (old.edited == incoming.edited && old.unavailable && !incoming.unavailable)) old else incoming
+            val prior = if (latest === old) incoming else old
+            if (!latest.unavailable) latest else latest.copy(
+                caption = latest.caption.ifBlank { prior.caption },
+                fileName = latest.fileName.ifBlank { prior.fileName },
+                sender = latest.sender.ifBlank { prior.sender },
+                thumbId = latest.thumbId.ifBlank { prior.thumbId },
+                post = latest.post.ifBlank { prior.post },
+                width = latest.width.takeIf { it > 0 } ?: prior.width,
+                height = latest.height.takeIf { it > 0 } ?: prior.height
+            )
+        } else incoming
+        if (old == v) return null
         val raw = format.encodeToString(v)
-        val current = db.string("SELECT video FROM clips WHERE origin=? AND active=1", v.origin)
-        if (current == raw) return false
         var active = true
-        if (current != null) {
-            val old = format.decodeFromString<Video>(current)
-            active = old.edited < v.edited || old.edited == v.edited && old.version <= v.version
+        if (old != null) {
+            active = compareValuesBy(v, old, Video::edited, Video::version, Video::referenceVersion) >= 0
             // A same-version stale page cannot resurrect a tombstone. Tie-break same-second edits.
-            if (old.edited == v.edited && old.version == v.version) {
-                if (old.unavailable && !v.unavailable) return false
+            if (old.edited == v.edited && old.version == v.version && old.referenceVersion == v.referenceVersion) {
+                if (old.unavailable && !v.unavailable) return null
                 if (old.unavailable == v.unavailable && raw <= current) active = false
             }
             if (active) {
                 db.exec("UPDATE clips SET active=0 WHERE origin=? AND active=1", v.origin)
             } else {
                 // An older attachment can arrive after its replacement on an overlapping page.
-                if (v.account != "tato" || v.unavailable || old.fileId == v.fileId ||
-                    db.number("SELECT 1 FROM clips WHERE id=?", v.rowId) != 0L) return false
+                if (old.fileId == v.fileId ||
+                    db.number("SELECT 1 FROM clips WHERE id=?", v.rowId) != 0L) return null
             }
         }
         if (active) db.exec(
@@ -164,40 +272,102 @@ class Library(private val path: String) : AutoCloseable {
                SET title=excluded.title, updated=excluded.updated WHERE excluded.updated>=updated""",
             v.dialogId, v.chatName, v.edited
         )
-        db.exec("INSERT OR IGNORE INTO files VALUES(?,?)", v.fileId, v.fileId)
+        db.exec("""INSERT OR IGNORE INTO files(id,cluster,account,media_id,bytes,duration,encoding,playhead)
+            VALUES(?,?,?,?,?,?,?,?)""", v.fileId, v.fileId, v.account, v.mediaId, v.size, v.duration, v.fileId, v.fileId)
         val text = listOf(v.caption, v.fileName, v.chatName, v.sender).joinToString(" ").lowercase()
         db.exec(
             "INSERT OR REPLACE INTO clips VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
             v.rowId, v.origin, v.fileId, v.dialogId, v.sent, v.edited, v.version,
             v.duration, v.size, v.unavailable, active, text, raw
         )
-        return true
+        return v
+    }
+
+    private fun resumeCatalog(): Boolean {
+        val deferred = db.rows("SELECT value FROM settings WHERE key GLOB 'await-catalog:*'") { getText(0) }
+        var changed = false
+        for (original in deferred) {
+            val file = db.canonical(original)
+            if (db.number("SELECT 1 FROM files WHERE id=?", file) == 0L) continue
+            db.exec("DELETE FROM settings WHERE key=?", "await-catalog:$original")
+            if (original != file) {
+                db.exec("UPDATE log SET entity=? WHERE type IN ('event','link','fingerprint') AND entity=?", file, original)
+            }
+            if (db.number("SELECT 1 FROM log WHERE type='event' AND entity=? LIMIT 1", file) == 1L) {
+                db.refreshFile(file)
+            }
+            db.replayFingerprints(file)
+            changed = true
+        }
+        return changed
     }
 
     @Synchronized
     fun item(row: String) = db.rows(
         """SELECT c.video,COALESCE(a.url,''),COALESCE(a.poster,'') FROM clips c
-           LEFT JOIN addresses a ON c.id=a.id WHERE c.id=?""", row
+           JOIN visible_files f ON f.id=c.file LEFT JOIN addresses a ON c.id=a.id WHERE c.id=?""", db.canonical(row)
     ) { Item(format.decodeFromString(getText(0)), getText(1), getText(2)) }.firstOrNull()
 
     @Synchronized
     fun sources(file: String): List<Video> = db.rows(
-        """SELECT c.video FROM clips c JOIN files f ON c.file=f.id WHERE f.cluster=? AND c.active=1
+        """SELECT c.video FROM clips c JOIN visible_files f ON c.file=f.id WHERE f.cluster=? AND c.active=1
            ORDER BY c.unavailable,c.sent DESC,c.id""", db.clusterOf(file)
     ) { format.decodeFromString(getText(0)) }
 
     @Synchronized
-    fun dialogs(): List<Dialog> = db.rows(
-        """SELECT d.id,d.title,COUNT(*),SUM(CASE WHEN COALESCE(s.watched,0)=0 THEN 1 ELSE 0 END)
-           FROM clips c JOIN dialogs d ON c.dialog=d.id JOIN files f ON f.id=c.file
-           LEFT JOIN shared s ON s.cluster=f.cluster WHERE c.active=1 GROUP BY d.id ORDER BY MAX(c.sent) DESC"""
-    ) { Dialog(getText(0), getText(1), getInt(2), getInt(3)) }
+    fun bindLegacyRanges(account: String, cache: RangeCache) {
+        if (db.setting("legacy_tato") != account || db.setting("visible_tato") != account ||
+            db.setting("range_scope") == account) return
+        val complete = cache.renamePersonal { old ->
+            db.string("""SELECT a.canonical FROM aliases a JOIN files f ON f.id=a.canonical
+                         WHERE a.legacy=? AND f.account=?""", old, account)
+        }
+        if (complete) db.save("range_scope", account)
+    }
 
     @Synchronized
-    fun activeTato(chat: String): List<Video> = db.rows(
-        """SELECT video FROM clips WHERE active=1 AND unavailable=0
-           AND json_extract(video,'$.account')='tato' AND json_extract(video,'$.chat')=?""",
-        chat
+    fun hasLegacyThumbnail(video: Video): Boolean {
+        if (db.setting("legacy_tato") != video.account || video.referenceVersion != 0) return false
+        val old = video.copy(account = "tato")
+        return db.canonical(old.rowId) == video.rowId && db.number(
+            """SELECT EXISTS(SELECT 1 FROM files f JOIN clips c ON c.file=f.id
+               WHERE f.account=? AND f.media_id=? AND c.version=? AND c.size<>?)""",
+            video.account, video.mediaId, video.version, video.size
+        ) == 0L
+    }
+
+    @Synchronized
+    fun fileSources(file: String, unavailable: Boolean = false): List<Video> = db.rows(
+        """SELECT c.video FROM visible_files f CROSS JOIN clips c INDEXED BY file_order ON c.file=f.id
+           WHERE f.encoding=? AND c.active=1 AND c.unavailable=? ORDER BY c.sent DESC,c.id""",
+        db.encodingOf(file), unavailable
+    ) { format.decodeFromString(getText(0)) }
+
+    @Synchronized
+    fun encodingOf(file: String) = db.encodingOf(file)
+
+    @Synchronized
+    fun contentOf(file: String) = db.clusterOf(file)
+
+    @Synchronized
+    fun playhead(file: String): Pair<Long, Boolean> = db.rows(
+        """SELECT s.position,s.completed FROM visible_files f JOIN state s ON s.file=f.playhead
+           WHERE f.id=?""", db.canonical(file)
+    ) { getLong(0) to getBoolean(1) }.firstOrNull() ?: (0L to false)
+
+    @Synchronized
+    fun dialogs(): List<Dialog> = db.rows(
+        """SELECT d.id,d.title,COUNT(DISTINCT f.cluster),
+                  COUNT(DISTINCT CASE WHEN COALESCE(s.watched,0)=0 THEN f.cluster END),COUNT(*)
+           FROM clips c JOIN dialogs d ON c.dialog=d.id JOIN visible_files f ON f.id=c.file
+           LEFT JOIN shared s ON s.cluster=f.cluster WHERE c.active=1 GROUP BY d.id ORDER BY MAX(c.sent) DESC"""
+    ) { Dialog(getText(0), getText(1), getInt(2), getInt(3), getInt(4)) }
+
+    @Synchronized
+    fun activeTato(chat: String, account: String = "tato", limit: Int = -1): List<Video> = db.rows(
+        """SELECT video FROM clips c JOIN visible_files f ON f.id=c.file
+           WHERE c.active=1 AND c.unavailable=0 AND c.dialog=? ORDER BY c.sent DESC,c.id DESC LIMIT ?""",
+        db.canonical(digest(account, chat)), limit
     ) { format.decodeFromString(getText(0)) }
 
     @Synchronized
@@ -209,11 +379,15 @@ class Library(private val path: String) : AutoCloseable {
         db.selectCards(query, key, count.coerceIn(1, 500))
 
     @Synchronized
+    fun card(row: String): Card? =
+        db.selectCards(Browse(originalMessages = true), null, 1, db.canonical(row)).items.singleOrNull()
+
+    @Synchronized
     fun calendar(query: Browse, month: YearMonth, zone: ZoneId = ZoneId.systemDefault()): Map<Int, DayCount> =
         db.monthCounts(query, month, zone)
 
     @Synchronized
-    fun currentEpoch(file: String) = db.string("SELECT epoch FROM state WHERE file=?", file).orEmpty()
+    fun currentEpoch(file: String) = db.string("SELECT epoch FROM state WHERE file=?", db.canonical(file)).orEmpty()
 
     @Synchronized
     fun watched(file: String): Boolean =
@@ -225,23 +399,29 @@ class Library(private val path: String) : AutoCloseable {
     @Synchronized
     fun record(event: Event): String = db.transaction {
         require(event.action == Action.PROGRESS && event.session.isNotBlank())
-        val id = add("event", format.encodeToString(event), event.file)
-        db.refreshFile(event.file)
+        val file = db.canonical(event.file)
+        val id = add("event", format.encodeToString(event), file)
+        db.refreshFile(file)
         id
     }
 
     @Synchronized
     fun act(
-        files: Collection<String>, action: Action, value: Boolean = true, text: String = ""
+        files: Collection<String>, action: Action, value: Boolean = true, text: String = "",
+        origins: Map<String, String> = emptyMap()
     ): Map<String, String> = db.transaction {
         require(action !in setOf(Action.PROGRESS, Action.MERGE, Action.SEPARATE, Action.UNDO_DISLIKE))
-        val targets = files.flatMap(db::members).distinct()
-        targets.associateWith { file ->
-            val event = Event(action, file, System.currentTimeMillis(), currentEpoch(file), value, text)
+        val targets = files.distinctBy(db::clusterOf).flatMap(db::members)
+        val batch = newId()
+        val time = System.currentTimeMillis()
+        val ids = targets.associateWith { file ->
+            val event = Event(action, file, time, currentEpoch(file), value, text,
+                origin = origins[file] ?: representative(file)?.rowId.orEmpty(), batch = batch)
             val id = add("event", format.encodeToString(event), file)
-            db.refreshFile(file)
             id
         }
+        targets.forEach(db::refreshFile)
+        ids
     }
 
     @Synchronized
@@ -254,13 +434,42 @@ class Library(private val path: String) : AutoCloseable {
     }
 
     @Synchronized
-    fun relate(first: String, second: String, same: Boolean, reason: String = "手动确认") = db.transaction {
-        require(first != second)
+    fun relate(
+        first: String,
+        second: String,
+        same: Boolean,
+        reason: String = "手动确认",
+        kind: RelationKind = RelationKind.CONTENT,
+        evidenceRows: List<String> = emptyList()
+    ) = db.transaction {
+        val a = db.canonical(first)
+        val b = db.canonical(second)
+        require(a != b)
+        val account = db.string("SELECT account FROM files WHERE id=?", a)
+        require(account != null && account == db.string("SELECT account FROM files WHERE id=?", b)) {
+            "合并仅限同一账号下的文件"
+        }
+        if (same && kind == RelationKind.FILE) {
+            require(db.number("""SELECT EXISTS(SELECT 1 FROM fingerprints p JOIN fingerprints q ON q.value=p.value
+                JOIN files f ON f.id=p.file JOIN files g ON g.id=q.file
+                WHERE p.type='sha256' AND q.type=p.type AND length(p.value)=64
+                AND p.file=? AND q.file=? AND f.bytes>0 AND f.bytes=g.bytes)""", a, b) == 1L) {
+                "请先核对两份完整文件"
+            }
+        }
         val action = if (same) Action.MERGE else Action.SEPARATE
-        val event = Event(action, first, System.currentTimeMillis(), text = second, origin = reason)
-        add("link", format.encodeToString(event), first)
+        val rows = evidenceRows.ifEmpty {
+            listOfNotNull(representative(a)?.rowId, representative(b)?.rowId)
+        }
+        val event = Event(action, a, System.currentTimeMillis(), text = b, origin = reason,
+            relation = kind, algorithm = "manual-v2", evidenceRows = rows)
+        add("link", format.encodeToString(event), a)
         db.refreshRelations()
     }
+
+    private fun representative(file: String): Video? = db.string(
+        "SELECT video FROM clips WHERE file=? ORDER BY active DESC,sent DESC,id DESC LIMIT 1", file
+    )?.let { format.decodeFromString(it) }
 
     @Synchronized
     fun saveFolder(folder: Folder) = db.transaction {
@@ -275,7 +484,8 @@ class Library(private val path: String) : AutoCloseable {
         ) ?: return
         val folder = format.decodeFromString<Folder>(raw)
         if (folder.deleted) db.exec("DELETE FROM folders WHERE id=?", id)
-        else db.exec("INSERT OR REPLACE INTO folders VALUES(?,?)", id, raw)
+        else db.exec("INSERT OR REPLACE INTO folders VALUES(?,?)", id,
+            format.encodeToString(folder.copy(dialogs = folder.dialogs.mapTo(linkedSetOf(), db::canonical))))
     }
 
     @Synchronized
@@ -323,14 +533,16 @@ class Library(private val path: String) : AutoCloseable {
     }
 
     @Synchronized
-    fun changeLists(files: Collection<String>, edits: Map<String, Boolean>) = db.transaction {
+    fun changeLists(
+        files: Collection<String>, edits: Map<String, Boolean>, origins: Map<String, String> = emptyMap()
+    ) = db.transaction {
         val active = db.rows("SELECT id FROM lists WHERE deleted=0") { getText(0) }.toSet()
         require(active.containsAll(edits.keys)) { "收藏夹已被删除，请刷新" }
         val groups = files.mapTo(linkedSetOf(), db::clusterOf)
         val current = groups.associateWith(::savedIn)
         for ((listId, target) in edits) {
             val affected = groups.filter { (listId in current.getValue(it)) != target }
-            if (affected.isNotEmpty()) act(affected, Action.FAVORITE, target, listId)
+            if (affected.isNotEmpty()) act(affected, Action.FAVORITE, target, listId, origins)
         }
         groups.associateWith(::savedIn)
     }
@@ -354,31 +566,33 @@ class Library(private val path: String) : AutoCloseable {
     }
 
     @Synchronized
-    fun candidates(limit: Int = 100) = db.candidates(limit)
+    fun identityConflicts(): List<IdentityConflict> = db.rows(
+        """SELECT i.id,i.first,i.second,i.description,i.operation,i.blocked_by
+           FROM identity_conflicts i JOIN visible_files f ON f.id=i.first ORDER BY i.id"""
+    ) { IdentityConflict(getText(0), getText(1), getText(2), getText(3), getText(4), getText(5)) }
 
-    private fun applyFingerprint(fp: Fingerprint) {
-        db.exec("INSERT OR REPLACE INTO fingerprints VALUES(?,?,?)", fp.file, fp.type, fp.value)
-    }
+    @Synchronized
+    fun relationEvidence(): List<RelationEvidence> = db.relations()
+
+    @Synchronized
+    fun candidates(limit: Int = 100, rejected: Boolean = false) = db.candidates(limit, rejected)
 
     @Synchronized
     fun storeFingerprints(fingerprints: List<Fingerprint>) = db.transaction {
-        for (fp in fingerprints) {
-            if (db.string("SELECT value FROM fingerprints WHERE file=? AND type=?", fp.file, fp.type) == fp.value) continue
-            applyFingerprint(fp)
-            add("fingerprint", format.encodeToString(fp), fp.file)
-            if (fp.type != "sha256") continue
-            val matches = db.rows(
-                """SELECT DISTINCT other.file FROM fingerprints other
-                   JOIN clips a ON a.file=other.file JOIN clips b ON a.size=b.size AND b.file=?
-                   WHERE other.type='sha256' AND other.value=? AND other.file<>? AND a.size>0
-                     AND NOT EXISTS(SELECT 1 FROM relations WHERE first=min(other.file,?)
-                         AND second=max(other.file,?) AND linked=0)""",
-                fp.file, fp.value, fp.file, fp.file, fp.file
-            ) { getText(0) }
-            for (other in matches) if (db.clusterOf(other) != db.clusterOf(fp.file)) {
-                relate(fp.file, other, true, "完整文件相同")
-            }
+        val changed = linkedSetOf<String>()
+        for (proof in fingerprints.distinct()) {
+            val file = db.canonical(proof.file)
+            require(db.number("SELECT EXISTS(SELECT 1 FROM files WHERE id=?)", file) == 1L)
+            val previous = db.string("SELECT value FROM fingerprints WHERE file=? AND type=?", file, proof.type)
+            if (previous == proof.value || (proof.type == "sha256" && previous == "")) continue
+            val fp = proof.copy(file = file, origin = db.canonical(proof.origin),
+                observed = proof.observed.takeIf { it > 0 } ?: System.currentTimeMillis())
+            add("fingerprint", format.encodeToString(fp), file)
+            changed.add(file)
         }
+        var regroup = false
+        for (file in changed) if (db.replayFingerprints(file)) regroup = true
+        if (regroup) db.refreshRelations()
     }
 
     /** A receipt never advances the pull cursor. Only contiguous server records may do so. */
@@ -388,7 +602,9 @@ class Library(private val path: String) : AutoCloseable {
         check(generation() in setOf("", generation)) { "服务器已恢复，请先对账本地备份" }
         var last = cursor()
         val touched = mutableSetOf<String>()
+        val proofs = mutableSetOf<String>()
         var regroup = false
+        var catalogChanged = false
         for ((seq, change) in records) {
             if (seq <= last) {
                 check(db.string("SELECT id FROM log WHERE seq=?", seq) == change.id) { "历史版本冲突" }
@@ -397,11 +613,11 @@ class Library(private val path: String) : AutoCloseable {
             require(seq == last + 1 && change.schema == 1) { "增量缺页或格式过新" }
             val existing = db.string("SELECT data FROM log WHERE id=?", change.id)
             val entity = when (change.type) {
-                "catalog" -> ""
-                "event", "link" -> format.decodeFromString<Event>(change.data).file
+                "catalog", "scope" -> ""
+                "event", "link" -> db.canonical(format.decodeFromString<Event>(change.data).file)
                 "folder" -> format.decodeFromString<Folder>(change.data).id
                 "list" -> format.decodeFromString<FavoriteList>(change.data).id
-                "fingerprint" -> format.decodeFromString<Fingerprint>(change.data).file
+                "fingerprint" -> db.canonical(format.decodeFromString<Fingerprint>(change.data).file)
                 else -> error("未知增量类型，请升级客户端")
             }
             if (existing == null) {
@@ -415,17 +631,31 @@ class Library(private val path: String) : AutoCloseable {
                 db.exec("DELETE FROM settings WHERE key=?", "sealed:" + change.id)
             }
             when (change.type) {
-                "catalog" -> if (existing == null) format.decodeFromString<List<Video>>(change.data).forEach(::applyVideo)
+                "scope" -> {
+                    bindLegacy(format.decodeFromString(change.data))
+                    catalogChanged = true
+                }
+                "catalog" -> if (existing == null) {
+                    for (raw in format.decodeFromString<List<Video>>(change.data)) {
+                        val video = scoped(raw)
+                        if (applyVideo(video) != null) catalogChanged = true
+                    }
+                }
                 "event" -> touched.add(entity)
                 "link" -> regroup = true
                 "folder" -> updateFolder(entity)
                 "list" -> replayList(entity)
-                "fingerprint" -> applyFingerprint(format.decodeFromString(change.data))
+                "fingerprint" -> proofs.add(entity)
             }
             last = seq
         }
+        if (catalogChanged && resumeCatalog()) regroup = true
+        for (file in proofs) if (db.replayFingerprints(db.canonical(file))) regroup = true
         if (regroup) db.refreshRelations()
-        touched.forEach(db::refreshFile)
+        for (file in touched.map(db::canonical).distinct()) {
+            if (db.number("SELECT 1 FROM files WHERE id=?", file) == 0L) db.awaitCatalog(file)
+            else db.refreshFile(file)
+        }
         db.save("cursor", last.toString())
         db.save("generation", generation)
     }

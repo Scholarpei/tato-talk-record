@@ -2,14 +2,14 @@ package tato
 
 import kotlinx.serialization.decodeFromString
 
-private data class LoggedEvent(val id: String, val device: String, val event: Event)
+private data class LoggedEvent(val id: String, val device: String, val event: Event, val order: Long)
 
 internal const val REPLAY_ORDER = "ORDER BY seq IS NULL,seq,local_id"
 
 internal fun Sql.refreshFile(file: String) {
     val events = rows(
-        "SELECT id,device,data FROM log WHERE type='event' AND entity=? $REPLAY_ORDER", file
-    ) { LoggedEvent(getText(0), getText(1), format.decodeFromString(getText(2))) }
+        "SELECT id,device,data,COALESCE(seq,4611686018427387904+local_id) FROM log WHERE type='event' AND entity=? $REPLAY_ORDER", file
+    ) { LoggedEvent(getText(0), getText(1), format.decodeFromString(getText(2)), getLong(3)) }
 
     val undone = events.filter { it.event.action == Action.UNDO_DISLIKE }.mapTo(hashSetOf()) { it.event.text }
     var epoch = ""
@@ -23,10 +23,11 @@ internal fun Sql.refreshFile(file: String) {
     var tags = ""
     val elapsedBySession = mutableMapOf<Pair<String, String>, Long>()
     val deviceTotals = mutableMapOf<String, Long>()
-    var activeSession = ""
+    var activeSession: Pair<String, String>? = null
+    var sessionOrder = 0L
 
     exec("DELETE FROM conflicts WHERE file=?", file)
-    for ((id, device, event) in events) {
+    for ((id, device, event, order) in events) {
         when (event.action) {
             Action.FAVORITE -> {
                 val list = event.text.ifBlank { DEFAULT_LIST }
@@ -45,7 +46,8 @@ internal fun Sql.refreshFile(file: String) {
                 disliked = false
                 position = 0
                 completed = false
-                activeSession = ""
+                activeSession = null
+                sessionOrder = 0L
                 deviceTotals.clear()
                 elapsedBySession.clear()
             }
@@ -62,13 +64,16 @@ internal fun Sql.refreshFile(file: String) {
                 if (event.epoch != epoch) continue
                 val session = device to event.session
                 val last = elapsedBySession[session]
-                if (last == null) activeSession = event.session
+                if (last == null) {
+                    activeSession = session
+                    sessionOrder = order
+                }
                 if (last != null && last > event.elapsed) continue
                 elapsedBySession[session] = event.elapsed
                 val total = deviceTotals.getOrDefault(device, 0) + event.elapsed - (last ?: 0)
                 deviceTotals[device] = total
                 if (event.value || (event.threshold > 0 && total >= event.threshold)) watched = true
-                if (activeSession == event.session) {
+                if (activeSession == session) {
                     played = event.time
                     position = event.position
                     completed = event.completed
@@ -81,9 +86,10 @@ internal fun Sql.refreshFile(file: String) {
     for (list in favoriteLists) exec("INSERT INTO saves VALUES(?,?)", file, list)
     if (favoriteLists.isNotEmpty() && DEFAULT_LIST !in favoriteLists) recoverOrphan(file)
     exec(
-        "INSERT OR REPLACE INTO state VALUES(?,?,?,?,?,?,?,?,?,?)",
-        file, epoch, watched, disliked, DEFAULT_LIST in favoriteLists, later, position, completed, played, tags
+        "INSERT OR REPLACE INTO state VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        file, epoch, watched, disliked, DEFAULT_LIST in favoriteLists, later, position, completed, played, tags, sessionOrder
     )
+    refreshPlayhead(encodingOf(file))
     refreshCluster(clusterOf(file))
 }
 
@@ -114,58 +120,36 @@ internal fun Sql.reconcileDeletedList(id: String) {
     }
 }
 
+internal fun Sql.canonical(id: String): String =
+    string("SELECT canonical FROM aliases WHERE legacy=?", id) ?: id
+
 internal fun Sql.clusterOf(file: String): String =
-    string("SELECT cluster FROM files WHERE id=?", file) ?: file
+    string("SELECT cluster FROM files WHERE id=?", canonical(file)) ?: file
+
+internal fun Sql.encodingOf(file: String): String =
+    string("SELECT encoding FROM files WHERE id=?", canonical(file)) ?: file
+
+// Keep original checkpoints on their own files. A verified encoding uses the
+// last session *start* in replay order, even if an older session checks in late.
+internal fun Sql.refreshPlayhead(encoding: String) {
+    val winner = string(
+        """SELECT f.id FROM files f JOIN state s ON s.file=f.id
+           WHERE f.encoding=? AND s.session_order>0 ORDER BY s.session_order DESC,f.id LIMIT 1""",
+        encoding
+    ) ?: encoding
+    exec("UPDATE files SET playhead=? WHERE encoding=? AND playhead<>?", winner, encoding, winner)
+}
 
 internal fun Sql.members(file: String): List<String> =
     rows("SELECT id FROM files WHERE cluster=? ORDER BY id", clusterOf(file)) { getText(0) }.ifEmpty { listOf(file) }
 
 internal fun Sql.refreshCluster(cluster: String) {
+    // A split can leave the old group key on a member with no events.
+    exec("DELETE FROM shared WHERE cluster=?", cluster)
     exec(
         """INSERT OR REPLACE INTO shared
            SELECT f.cluster,MAX(watched),MAX(disliked),MAX(favorite),MAX(later),MAX(played),
                   COALESCE(GROUP_CONCAT(DISTINCT NULLIF(tags,'')),'')
            FROM files f JOIN state s ON f.id=s.file WHERE f.cluster=? GROUP BY f.cluster""", cluster
     )
-}
-
-internal fun Sql.refreshRelations() {
-    exec("DELETE FROM relations")
-    val events = rows("SELECT data FROM log WHERE type='link' $REPLAY_ORDER") {
-        format.decodeFromString<Event>(getText(0))
-    }
-    for (event in events) {
-        val left = minOf(event.file, event.text)
-        val right = maxOf(event.file, event.text)
-        exec(
-            "INSERT OR REPLACE INTO relations VALUES(?,?,?,?)",
-            left, right, event.action == Action.MERGE, event.origin
-        )
-    }
-    // Recompute only explicitly related nodes. A negative edge blocks a transitive merge.
-    val connected = mutableMapOf<String, MutableSet<String>>()
-    val denied = mutableSetOf<Pair<String, String>>()
-    val links = rows("SELECT first,second,linked FROM relations ORDER BY first,second") {
-        Triple(getText(0), getText(1), getInt(2) == 1)
-    }
-    for ((left, right, linked) in links) {
-        if (!linked) denied.add(left to right)
-        connected.putIfAbsent(left, mutableSetOf(left))
-        connected.putIfAbsent(right, mutableSetOf(right))
-    }
-    for ((left, right, linked) in links) {
-        if (!linked) continue
-        val a = connected.getValue(left)
-        val b = connected.getValue(right)
-        if (a === b || a.any { x -> b.any { y -> (minOf(x, y) to maxOf(x, y)) in denied } }) continue
-        a.addAll(b)
-        b.forEach { connected[it] = a }
-    }
-    val groups = mutableSetOf<String>()
-    for ((file, group) in connected) {
-        val cluster = group.min()
-        exec("UPDATE files SET cluster=? WHERE id=?", cluster, file)
-        groups.add(cluster)
-    }
-    for (group in groups) refreshCluster(group)
 }

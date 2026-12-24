@@ -5,7 +5,7 @@
         android:name="tato.RecordApp"
         android:allowBackup="false"
         android:dataExtractionRules="@xml/data_extraction_rules"
-        android:label="映迹"
+        android:label="${appLabel}"
         android:icon="@drawable/mark"
         android:theme="@style/Theme.Record"
         android:networkSecurityConfig="@xml/network_security_config">

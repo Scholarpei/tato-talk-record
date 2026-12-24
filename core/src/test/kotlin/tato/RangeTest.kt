@@ -53,6 +53,74 @@ class RangeTest {
         assertEquals(3, window.current)
     }
 
+    @Test fun fiveCachedSpansNeverSubstituteForMissingBytesOrAnotherVersion() {
+        val data = ByteArray(BLOCK * 16 + 3) { (it % 239).toByte() }
+        val a = video.copy(account = "tato:a", mediaId = "tato-doc-1", version = 100, size = data.size.toLong())
+        val b = a.copy(message = "2", version = 200)
+        val c = a.copy(account = "tato:b")
+        val otherVersion = a.copy(referenceVersion = 1)
+        val folder = File(dir, "proofs")
+        RangeCache(folder, capacity = data.size.toLong() * 3).use { ranges ->
+            fun fill(v: Video, block: Int) {
+                ranges.readDirect(v, "tato:" + v.mediaId, block.toLong() * BLOCK) { start, amount, _ ->
+                    data.copyOfRange(start.toInt(), start.toInt() + amount)
+                }
+            }
+            for (i in 16 downTo 0) if (i == 2) fill(b, i) else fill(a, i)
+            val partial = ranges.fingerprints(a).single()
+            assertEquals("sample-v2", partial.type)
+            assertEquals(5, partial.coverage.split('|').size)
+            assertEquals(a.size, partial.length)
+            assertEquals(a.rowId, partial.origin)
+            assertTrue(ranges.fingerprints(b).isEmpty())
+            assertNull(ranges.cached(c, 0))
+            assertNull(ranges.cached(otherVersion, 0))
+            fill(a, 2)
+            val before = ranges.received.get()
+            val full = ranges.fingerprints(a).single { it.type == "sha256" }
+            assertEquals(java.security.MessageDigest.getInstance("SHA-256").digest(data).hex(), full.value)
+            assertEquals("0+" + a.size, full.coverage)
+            assertEquals(before, ranges.received.get())
+            var checks = 0
+            assertTrue(ranges.fingerprints(a) { ++checks < 13 }.none { it.type == "sha256" })
+            assertTrue(checks >= 13)
+            val tail = File(folder, "direct-" + a.fileId + "-" + 16L * BLOCK + ".block")
+            java.io.RandomAccessFile(tail, "rw").use { it.setLength(it.length() - 1) }
+            assertTrue(ranges.fingerprints(a).none { it.type == "sha256" })
+            assertEquals(before, ranges.received.get())
+        }
+    }
+
+    @Test fun equalSamplesWithDifferentInteriorStayCandidatesAndSmallSpansAreCoalesced() {
+        val bytes = ByteArray(14 * BLOCK) { 17 }
+        val a = video.copy(account = "tato:scope", size = bytes.size.toLong(), mediaId = "tato-doc-a")
+        val b = a.copy(message = "2", mediaId = "tato-doc-b")
+        RangeCache(File(dir, "proofs"), 10L * 1024 * 1024).use { ranges ->
+            for (v in listOf(a, b)) {
+                if (v == b) bytes[BLOCK * 2] = 84
+                for (i in 0..13) ranges.readDirect(v, "tato:" + v.mediaId, i.toLong() * BLOCK) { start, size, _ ->
+                    bytes.copyOfRange(start.toInt(), start.toInt() + size)
+                }
+            }
+            val before = ranges.received.get()
+            val proofs = listOf(a, b).flatMap { ranges.fingerprints(it) }
+            assertEquals(1, proofs.filter { it.type == "sample-v2" }.map { it.value }.distinct().size)
+            assertEquals(2, proofs.filter { it.type == "sha256" }.map { it.value }.distinct().size)
+            Library(":memory:").use { db ->
+                db.ingest(listOf(Item(a), Item(b)))
+                db.storeFingerprints(proofs)
+                assertEquals(2, db.page().items.size)
+                assertFalse(db.candidates().single().combined)
+            }
+            assertEquals(before, ranges.received.get())
+            val small = a.copy(size = 190001)
+            ranges.readDirect(small, "tato:" + a.mediaId, 0) { _, amount, _ -> ByteArray(amount) }
+            val compact = ranges.fingerprints(small)
+            assertTrue(compact.all { it.coverage == "0+190001" })
+            assertEquals(2, compact.size)
+        }
+    }
+
     @AfterTest fun stop() {
         cache.close()
         server.shutdown()
@@ -190,6 +258,81 @@ class RangeTest {
                 assertEquals(3, lease.ticket.peakLanes)
                 assertEquals(0, lease.ticket.activeLanes)
                 assertEquals(3L * PERSONAL_BLOCK, cache.received.get())
+            }
+        }
+    }
+
+    @Test fun withdrawnOriginsPreferLiveAndOnlyExplicitPlaybackProbesEachRetainedReference() {
+        val a = video.copy(account = "tato:one", mediaId = "doc", size = 1000, caption = "original")
+        val b = a.copy(chat = "b", sent = 11)
+        val calls = mutableListOf<String>()
+        Library(":memory:").use { db ->
+            db.selectTatoAccount(a.account)
+            db.ingest(listOf(Item(a, poster = "local.jpg"), Item(b)))
+            db.retire(listOf(a))
+            db.act(listOf(a.fileId), Action.FAVORITE)
+            MediaAccess(db, cache, { null }, personalSource = { "tato:doc" }, retainedSource = {
+                calls += it.rowId
+                if (it.rowId == b.rowId) "tato:doc" else null
+            }).use { media ->
+                assertEquals(b, media.locate(a, allowRetained = true)?.first)
+                assertEquals("local.jpg", media.address(a, poster = true))
+                assertNull(media.address(a))
+                db.retire(listOf(b))
+                assertNull(media.locate(a))
+                assertTrue(calls.isEmpty())
+                assertEquals(b.rowId, media.locate(a, allowRetained = true)?.first?.rowId)
+                assertEquals(listOf(a.rowId, b.rowId), calls)
+                assertNull(media.locate(a, setOf(b.rowId), allowRetained = true))
+                assertEquals(2, db.sources(a.fileId).count { it.unavailable })
+                assertEquals(a.caption, db.item(a.rowId)?.video?.caption)
+                assertTrue(db.page().items.single().favorite)
+                db.selectTatoAccount("tato:two")
+                assertNull(media.locate(a, allowRetained = true))
+                assertNull(media.address(a, poster = true))
+                assertEquals(3, calls.size)
+            }
+        }
+    }
+
+    @Test fun withdrawnCacheNeedsEveryBlockAndChecksIntegrityBeforeServingRanges() {
+        val source = video.copy(account = "tato:one", mediaId = "doc", size = BLOCK + 97L)
+        Library(":memory:").use { db ->
+            db.selectTatoAccount(source.account)
+            db.ingest(listOf(Item(source)))
+            db.retire(listOf(source))
+            MediaAccess(db, cache, { null }).use { media ->
+                fun fill(offset: Long) = cache.readDirect(source, "tato:doc", offset) { start, size, _ ->
+                    ByteArray(size) { ((start + it) % 251).toByte() }
+                }
+                fill(0)
+                assertNull(media.locate(source, allowRetained = true))
+                fill(BLOCK.toLong())
+                val total = cache.received.get()
+                assertNull(media.locate(source))
+                assertFalse(cache.covers(source.copy(account = "tato:two")))
+                assertFalse(cache.covers(source.copy(referenceVersion = 3)))
+                val (actual, address) = checkNotNull(media.locate(source, allowRetained = true))
+                assertTrue(actual.unavailable)
+                assertEquals("cache:", address)
+                Bridge(cache).use { bridge ->
+                    bridge.lease(actual, address).use { lease ->
+                        val start = BLOCK - 19
+                        val request = Request.Builder().url(lease.url).header("Range", "bytes=$start-").build()
+                        network.newCall(request).execute().use { response ->
+                            assertEquals(206, response.code)
+                            assertContentEquals(ByteArray(116) { ((start + it) % 251).toByte() }, response.body!!.bytes())
+                        }
+                        val first = File(dir, "direct-" + source.fileId + "-0.block")
+                        first.writeBytes(first.readBytes().apply { this[lastIndex] = 42 })
+                        network.newCall(request).execute().use { assertEquals(502, it.code) }
+                        assertNull(media.locate(source, allowRetained = true))
+                        assertEquals(0L, lease.ticket.networkBytes)
+                    }
+                }
+                assertEquals(total, cache.received.get())
+                cache.clearPersonal()
+                assertTrue(cache.cachedSpans(source).isEmpty())
             }
         }
     }

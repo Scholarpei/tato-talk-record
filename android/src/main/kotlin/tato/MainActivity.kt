@@ -157,11 +157,11 @@ fun RecordRoot(vm: LibraryViewModel) {
     }
     when (sheet) {
         "source" -> SourceSheet(vm, { sheet = "tato-login" }) { sheet = "" }
-        "tato-login" -> TatoLoginSheet({ sheet = "tato-source" }) { sheet = "" }
+        "tato-login" -> TatoLoginSheet(vm, { sheet = "tato-source" }) { sheet = "" }
         "tato-source" -> TatoSourceSheet(vm) { sheet = "" }
         "sync" -> SyncSheet(vm) { sheet = "" }
         "settings" -> PlaybackSettings(vm) { sheet = "" }
-        "similar" -> SimilarSheet(vm) { sheet = "" }
+        "similar" -> if (play == null) SimilarSheet(vm) { sheet = "" }
     }
     if (vm.saving != null || vm.manageLists) FavoriteSheet(vm)
     vm.incoming?.let { incoming ->

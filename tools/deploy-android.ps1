@@ -6,6 +6,9 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+$installHelper = "$PSScriptRoot/android-install.ps1"
+if (!(Test-Path -LiteralPath $installHelper)) { throw "Missing install helper: $installHelper" }
+. $installHelper
 $repoRoot = (Resolve-Path "$PSScriptRoot/..").Path
 $build = "$repoRoot/android/build"
 $apkDir = "$build/outputs/apk/debug"
@@ -123,7 +126,8 @@ Assert-NativeLibrary
 $hash = (Get-FileHash -LiteralPath $apk).Hash
 
 Write-Host "[3/5] Installing $apk"
-Invoke-Checked $adb @('-s', $device, 'install', '-r', '-d', $apk)
+$installLog = "$repoRoot/.work/android-install.log"
+Install-AndroidApk $adb $device $apk $installLog
 
 Write-Host '[4/5] Checking installed APK and version'
 $paths = Invoke-Checked $adb @('-s', $device, 'shell', 'pm', 'path', $packageName)

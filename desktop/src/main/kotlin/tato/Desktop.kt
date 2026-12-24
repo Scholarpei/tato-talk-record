@@ -177,14 +177,14 @@ private fun Navigation(vm: DesktopLibrary, window: Frame?) {
             }
             item { Text("对话和分组", Modifier.padding(start = 14.dp, top = 12.dp, bottom = 8.dp), color = Muted, fontSize = 12.sp) }
             items(vm.groups) { group ->
-                DeskButton(Icons.Outlined.Folder, group.title, group.dialogs == vm.filter.dialogs && !vm.filter.originalMessages) {
+                DeskButton(Icons.Outlined.Folder, group.title, group.dialogs == vm.filter.dialogs && !vm.filter.byDialog) {
                     vm.load(Browse(dialogs = group.dialogs))
                 }
             }
             items(vm.dialogs) { dialog ->
                 DeskButton(Icons.Outlined.Forum, dialog.title + "  " + dialog.fresh,
-                    vm.filter.originalMessages && dialog.id in vm.filter.dialogs) {
-                    vm.load(Browse(dialogs = setOf(dialog.id), originalMessages = true))
+                    vm.filter.byDialog && dialog.id in vm.filter.dialogs) {
+                    vm.load(Browse.dialog(dialog.id))
                 }
             }
         }
@@ -234,7 +234,7 @@ internal fun DesktopWall(vm: DesktopLibrary, window: Frame?, focus: FocusRequest
             }
             val title = when {
                 query.listId.isNotEmpty() -> vm.lists.find { it.id == query.listId }?.title ?: "收藏夹"
-                query.originalMessages -> vm.dialogs.find { it.id in query.dialogs }?.title ?: "对话"
+                query.byDialog -> vm.dialogs.find { it.id in query.dialogs }?.title ?: "对话"
                 query.dialogs.isNotEmpty() -> vm.groups.find { it.dialogs == query.dialogs }?.title ?: "分组"
                 query.filter == Filter.ALL -> "全部视频"
                 else -> query.filter.label

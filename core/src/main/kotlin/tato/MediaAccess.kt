@@ -12,7 +12,8 @@ class MediaAccess(
     private val bot: (String) -> TatoBot?,
     private val personalPoster: (Video) -> String? = { null },
     private val personalSource: (Video) -> String? = { null },
-    private val personalReader: ((Video, Long, Int, ReadTicket) -> ByteArray)? = null
+    private val personalReader: ((Video, Long, Int, ReadTicket) -> ByteArray)? = null,
+    private val retainedSource: (Video) -> String? = { null }
 ) : Closeable {
     private val prefetch = Executors.newFixedThreadPool(2)
     private val urls = ConcurrentHashMap<String, Pair<Long, String>>()
@@ -20,8 +21,12 @@ class MediaAccess(
     private val activePreviews = ConcurrentHashMap.newKeySet<ReadTicket>()
 
     fun address(video: Video, poster: Boolean = false): String? {
-        if (video.unavailable) return null
         val item = library.item(video.rowId) ?: return null
+        if (video.unavailable || item.video.unavailable) {
+            if (!poster) return null
+            return item.poster.takeIf { it.isNotBlank() && !it.startsWith("https:") }
+                ?: personalPoster(item.video.copy(unavailable = true))
+        }
         val local = if (poster) item.poster else item.url
         if (local.isNotEmpty()) return local
         if (poster) personalPoster(video)?.let { return it }
@@ -36,17 +41,32 @@ class MediaAccess(
         return accountBot.file(reference).also { urls[key] = now + 300_000L to it }
     }
 
-    fun locate(video: Video): Pair<Video, String>? {
-        val alternatives = library.sources(video.fileId).filter {
-            it.fileId == video.fileId && !it.unavailable
-        }
+    fun locate(video: Video, failed: Set<String> = emptySet(), allowRetained: Boolean = false): Pair<Video, String>? {
+        val alternatives = library.fileSources(video.fileId).filter { it.rowId !in failed }
         for (candidate in alternatives.sortedByDescending { it.rowId == video.rowId }) {
             val address = try {
                 address(candidate)
-            } catch (_: BotFailure) {
+            } catch (_: IOException) {
                 continue
             }
             if (address != null) return candidate to address
+        }
+        // Only an explicit playback can probe a retained reference. Never
+        // reactivate the message, schedule a preview or extend a partial cache.
+        if (!allowRetained || !video.account.isTatoAccount) return null
+        val retired = library.fileSources(video.fileId, unavailable = true)
+            .filter { it.rowId !in failed }.sortedByDescending { it.rowId == video.rowId }
+        for (candidate in retired.distinctBy { it.fileId }) {
+            if (cache.covers(candidate)) return candidate to "cache:"
+        }
+        for (candidate in retired) {
+            // Even identical files can have different source authorizations.
+            val address = try {
+                retainedSource(candidate)
+            } catch (_: IOException) {
+                null
+            } ?: continue
+            return candidate to address
         }
         return null
     }
@@ -66,7 +86,7 @@ class MediaAccess(
     fun preload(queue: List<Video>, plan: List<Preload>) {
         val requested = plan.mapNotNull { spec ->
             val media = queue.getOrNull(spec.distance - 1) ?: return@mapNotNull null
-            if (media.account == "tato") {
+            if (media.account.isTatoAccount) {
                 if (spec.distance != 1) return@mapNotNull null
                 media.fileId to (spec.copy(byteLimit = PERSONAL_BLOCK) to media)
             } else media.fileId to (spec to media)

@@ -62,8 +62,8 @@ class DesktopLibrary(val store: DesktopStore, val scope: CoroutineScope) {
             if (anchor == null) {
                 cards.clear()
             }
-            val existing = cards.mapTo(hashSetOf()) { it.video.rowId }
-            cards.addAll(page.items.filter { it.video.rowId !in existing })
+            val existing = cards.mapTo(hashSetOf(), query::cardKey)
+            cards.addAll(page.items.filter { query.cardKey(it) !in existing })
             next = page.next
             if (anchor == null) {
                 refreshDialogs()

@@ -120,7 +120,7 @@ private suspend fun makeStrip(app: RecordApp, video: Video, file: File, ticket: 
             bitmap.recycle()
         }
         if (hashes.size >= 2) app.library.storeFingerprints(
-            listOf(Fingerprint(video.fileId, "frames-v2", hashes.joinToString("|")))
+            listOf(Fingerprint(source.fileId, "frames-v2", hashes.joinToString("|"), source.rowId, source.size))
         )
         temp.outputStream().buffered().use { sheet.compress(Bitmap.CompressFormat.JPEG, 80, it) }
         if (temp.renameTo(file)) trimPreviews(app.previewDir)

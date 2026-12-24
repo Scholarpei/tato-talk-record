@@ -1,6 +1,9 @@
 mod authentication;
+mod identity;
 
-use std::collections::HashMap;
+use identity::{account_scope, require_scope};
+
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -59,7 +62,7 @@ static DIALOGS: Lazy<Mutex<HashMap<String, CachedDialog>>> =
 #[derive(Default)]
 struct MediaPool {
     idle: Vec<(Instant, PotatoConnection)>,
-    session: Option<(PathBuf, String, SystemTime)>,
+    session: Option<(PathBuf, String, SystemTime, String)>,
     registry: Option<HashMap<String, StoredMedia>>,
 }
 
@@ -120,10 +123,53 @@ struct StoredMedia {
     thumbnail: Option<PhotoPart>,
 }
 
+// Multiple messages can reuse one document ID with different document dates.
+// Keep the same boundaries as the catalog instead of letting page order pick a version.
+#[derive(Clone, Copy)]
+struct MediaRef<'a> {
+    account: &'a str,
+    origin: &'a str,
+    id: &'a str,
+    date: i64,
+    size: i64,
+    version: i32,
+}
+
+impl MediaRef<'_> {
+    fn document_key(&self) -> String {
+        format!("{}:{}:{}", self.id, self.date, self.size)
+    }
+
+    fn key(&self) -> String {
+        format!(
+            "{}|{}|{}|{}",
+            self.account,
+            self.origin,
+            self.version,
+            self.document_key()
+        )
+    }
+
+    fn lookup<'a>(&self, registry: &'a HashMap<String, StoredMedia>) -> Option<&'a StoredMedia> {
+        // Only the still-authorized legacy installation can have unscoped entries.
+        // A fresh session has its own registry, and all new entries retain the origin.
+        registry
+            .get(&self.key())
+            .or_else(|| registry.get(&self.document_key()))
+            .or_else(|| registry.get(self.id))
+            .filter(|entry| {
+                entry.version == self.version
+                    && (entry.document_date == 0 || i64::from(entry.document_date) == self.date)
+                    && (entry.size == 0 || entry.size == self.size)
+            })
+    }
+}
+
 #[derive(Serialize)]
 struct DialogView {
     peer_type: String,
     peer_id: u32,
+    account: String,
     title: String,
     top_message: u32,
     unread: u32,
@@ -139,14 +185,16 @@ struct DialogsResponse {
 
 #[derive(Serialize)]
 struct HistoryVideo {
-    account: &'static str,
+    account: String,
     chat: String,
     chat_name: String,
     message: String,
     sent: i64,
     slot: i32,
     version: i64,
+    reference_version: Option<i32>,
     edited: i64,
+    unavailable: bool,
     caption: String,
     file_name: String,
     sender: String,
@@ -166,6 +214,10 @@ struct HistoryResponse {
     oldest_id: u32,
     newest_id: u32,
     scanned: u32,
+    photos: u32,
+    gif_images: u32,
+    animated_videos: u32,
+    animation_messages: usize,
     videos: Vec<HistoryVideo>,
 }
 
@@ -219,6 +271,15 @@ pub fn establish_session(config_dir: &Path, endpoint: &str) -> String {
 fn establish_session_inner(config_dir: &Path, endpoint: &str) -> Result<(), String> {
     fs::create_dir_all(config_dir).map_err(|e| format!("CONFIG_IO:{e}"))?;
     let auth_key = create_auth_key(endpoint)?;
+    // Never attach a previous account's private media registry to a new key.
+    for name in ["account.id", "media.json"] {
+        let path = config_dir.join(name);
+        if path.exists() {
+            fs::remove_file(path).map_err(|_| "CONFIG_IO".to_string())?;
+        }
+    }
+    DIALOGS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    *MEDIA_POOL.lock().unwrap_or_else(|e| e.into_inner()) = MediaPool::default();
     write_private_file(&config_dir.join("authkey.bin"), &auth_key)
 }
 
@@ -338,6 +399,7 @@ fn list_dialogs_inner(config_dir: &Path, endpoint: &str) -> Result<Vec<DialogVie
     let response = invoke_tato(&mut connection, request, &client)?;
     let (items, entities) = types::parse_dialogs_full(&response)?;
     let scanned = scan_dialog_entities(&response);
+    let account = account_scope(config_dir, endpoint)?;
     let mut cache = DIALOGS.lock().unwrap_or_else(|e| e.into_inner());
     cache.clear();
     let mut views = Vec::with_capacity(items.len());
@@ -363,7 +425,7 @@ fn list_dialogs_inner(config_dir: &Path, endpoint: &str) -> Result<Vec<DialogVie
         let avatar = scanned.and_then(|entry| entry.avatar.clone());
         let avatar_key = avatar.as_ref().map(photo_key).unwrap_or_default();
         cache.insert(
-            format!("{}:{}", item.ptype, item.peer_id),
+            format!("{account}:{}:{}", item.ptype, item.peer_id),
             CachedDialog {
                 title: title.clone(),
                 access_hash,
@@ -373,6 +435,7 @@ fn list_dialogs_inner(config_dir: &Path, endpoint: &str) -> Result<Vec<DialogVie
         views.push(DialogView {
             peer_type: item.ptype.to_string(),
             peer_id: item.peer_id,
+            account: account.clone(),
             title,
             top_message: item.top_message,
             unread: item.unread,
@@ -382,15 +445,19 @@ fn list_dialogs_inner(config_dir: &Path, endpoint: &str) -> Result<Vec<DialogVie
     Ok(views)
 }
 
-pub fn fetch_history(
+fn fetch_history(
     config_dir: &Path,
     endpoint: &str,
+    account: &str,
     peer_type: &str,
     peer_id: u32,
     offset_id: u32,
     limit: i32,
 ) -> String {
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if let Err(error) = require_scope(config_dir, account) {
+        return CommandResult::text(error);
+    }
     match fetch_history_inner(config_dir, endpoint, peer_type, peer_id, offset_id, limit) {
         Ok(result) => serde_json::to_string(&result).expect("serialize history"),
         Err(error) => CommandResult::text(error),
@@ -408,7 +475,8 @@ fn fetch_history_inner(
     if !matches!(peer_type, "user" | "chat" | "channel") || peer_id == 0 {
         return Err("PEER_INVALID".into());
     }
-    let key = format!("{peer_type}:{peer_id}");
+    let account = account_scope(config_dir, endpoint)?;
+    let key = format!("{account}:{peer_type}:{peer_id}");
     let dialog = DIALOGS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -432,57 +500,114 @@ fn fetch_history_inner(
     let messages = types::parse_messages_container(&response)?;
     let mut media_registry = load_media_registry(config_dir);
     let mut videos = Vec::new();
+    let headers = identity::headers(&response);
     let mut next_offset = u32::MAX;
     let mut oldest_id = 0u32;
     let mut newest_id = 0u32;
+    let mut photos = 0;
+    let mut gif_images = 0;
+    let mut animated_videos = 0;
+    let mut animation_messages = HashSet::new();
     for message in &messages {
         next_offset = next_offset.min(message.real_id);
         if oldest_id == 0 || message.real_id < oldest_id {
             oldest_id = message.real_id;
         }
         newest_id = newest_id.max(message.real_id);
-        if message.media_ctor != types::C_MEDIA_DOCUMENT {
+        if message.media_ctor == types::C_MEDIA_PHOTO {
+            photos += 1;
+        }
+        let header = headers
+            .get(&message.real_id)
+            .filter(|row| row.belongs_to(peer_type, peer_id));
+        let fallback;
+        let media = if let Some(row) = header {
+            row.media
+        } else if message.media_ctor == types::C_MEDIA_DOCUMENT {
+            let Some(bytes) = types::find_message_media(&response, message.real_id)? else {
+                continue;
+            };
+            fallback = bytes;
+            &fallback
+        } else {
+            continue;
+        };
+        let Some((mime, size, file_name)) = types::document_meta(media) else {
+            continue;
+        };
+        if mime.eq_ignore_ascii_case("image/gif") {
+            gif_images += 1;
+            animation_messages.insert(message.real_id);
             continue;
         }
-        let Some(media) = types::find_message_media(&response, message.real_id)? else {
-            continue;
-        };
-        let Some((mime, size, file_name)) = types::document_meta(&media) else {
-            continue;
-        };
-        let Some((document_id, access_hash, document_date)) = document_identity(&media) else {
-            continue;
-        };
-        let video = video_attribute(&media);
+        let video = video_attribute(media);
         if !mime.starts_with("video/") && video.is_none() {
             continue;
         }
-        let sent = i64::from(message.date_unix) * 1000;
+        if has_animated_attribute(media) {
+            animated_videos += 1;
+            animation_messages.insert(message.real_id);
+            continue;
+        }
+        let Some((document_id, access_hash, document_date)) = document_identity(media) else {
+            continue;
+        };
+        let flags = header.map_or(0, |row| row.flags);
+        let sent = i64::from(header.map_or(message.date_unix, |row| row.sent)) * 1000;
+        let details = identity::document_details(media, flags);
+        let edited = details
+            .edited
+            .map(|date| i64::from(date) * 1000)
+            .unwrap_or(sent)
+            .max(sent);
         let (duration, width, height) = video.map_or((0, 0, 0), |(duration, width, height)| {
             (i64::from(duration) * 1000, width, height)
         });
         let media_id = format!("tato-doc-{document_id}");
-        let thumbnail = document_thumbnail(&media);
-        media_registry.insert(
-            media_id.clone(),
-            StoredMedia {
-                access_hash,
-                version: 0,
-                document_date,
-                size: size.max(0),
-                thumbnail: thumbnail.clone(),
-            },
-        );
+        let thumbnail = document_thumbnail(media);
+        let origin = format!("{peer}:{}:0", message.real_id);
+        let reference = MediaRef {
+            account: &account,
+            origin: &origin,
+            version: details.version.unwrap_or(0),
+            id: &media_id,
+            date: i64::from(document_date),
+            size: size.max(0),
+        };
+        let unavailable = flags & 0xC000_0000 != 0;
+        // A withdrawn/expired message may carry a redacted document. Keep
+        // the last valid reference and thumbnail for this exact origin.
+        if !unavailable {
+            media_registry.insert(
+                reference.key(),
+                StoredMedia {
+                    access_hash,
+                    version: reference.version,
+                    document_date,
+                    size: size.max(0),
+                    thumbnail: thumbnail.clone(),
+                },
+            );
+        }
         videos.push(HistoryVideo {
-            account: "tato",
+            account: account.clone(),
             chat: peer.clone(),
             chat_name: dialog.title.clone(),
             message: message.real_id.to_string(),
             sent,
             slot: 0,
             version: i64::from(document_date),
-            edited: sent,
-            caption: message.text.clone(),
+            reference_version: details.version,
+            edited,
+            unavailable,
+            caption: match (&header, details.caption) {
+                (Some(row), Some(caption)) if !row.text.is_empty() && !caption.is_empty() => {
+                    format!("{} {caption}", row.text)
+                }
+                (Some(row), _) if !row.text.is_empty() => row.text.clone(),
+                (_, Some(caption)) => caption,
+                _ => message.text.clone(),
+            },
             file_name: file_name.unwrap_or_default(),
             sender: message.from_id.to_string(),
             width,
@@ -509,6 +634,10 @@ fn fetch_history_inner(
         oldest_id,
         newest_id,
         scanned: messages.len() as u32,
+        photos,
+        gif_images,
+        animated_videos,
+        animation_messages: animation_messages.len(),
         videos,
     })
 }
@@ -534,6 +663,35 @@ fn document_identity(media: &[u8]) -> Option<(u64, u64, u32)> {
     let access_hash = reader.ulong().ok()?;
     let date = reader.uint().ok()?;
     Some((id, access_hash, date))
+}
+
+// A GIF may be carried in an MP4 document that also has a video attribute.
+// Only inspect TL attribute vectors, since thumbnails and captions can contain arbitrary bytes.
+fn has_animated_attribute(media: &[u8]) -> bool {
+    for (index, word) in media.chunks_exact(4).enumerate() {
+        if word != types::C_VECTOR.to_le_bytes() {
+            continue;
+        }
+        let attributes = &media[index * 4 + 4..];
+        let mut reader = TLReader::new(attributes);
+        let Ok(count @ 1..=64) = reader.uint() else {
+            continue;
+        };
+        for _ in 0..count {
+            match reader.ctor() {
+                Ok(0x11B5_8939) => return true,
+                Ok(0x0EF0_2CE6) => reader.pos += 16, // flags, duration, width, height
+                Ok(0x6C37_C15C) => reader.pos += 8,  // image size
+                Ok(0x1559_0068) if reader.string().is_ok() => {}
+                Ok(0x9801_D2F7) => {}
+                _ => break,
+            }
+            if reader.pos >= attributes.len() {
+                break;
+            }
+        }
+    }
+    false
 }
 
 fn video_attribute(media: &[u8]) -> Option<(i32, i32, i32)> {
@@ -724,16 +882,18 @@ fn save_media_registry(
     write_private_file(&config_dir.join("media.json"), &bytes)
 }
 
-pub fn fetch_avatar(
+fn fetch_avatar(
     config_dir: &Path,
     endpoint: &str,
+    account: &str,
     peer_type: &str,
     peer_id: u32,
     output_path: &Path,
 ) -> String {
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let result = (|| {
-        let key = format!("{peer_type}:{peer_id}");
+        require_scope(config_dir, account)?;
+        let key = format!("{account}:{peer_type}:{peer_id}");
         let avatar = DIALOGS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -749,17 +909,18 @@ pub fn fetch_avatar(
     }
 }
 
-pub fn fetch_thumbnail(
+fn fetch_thumbnail(
     config_dir: &Path,
     endpoint: &str,
-    media_id: &str,
+    reference: MediaRef<'_>,
     output_path: &Path,
 ) -> String {
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let result = (|| {
+        require_scope(config_dir, reference.account)?;
         let registry = load_media_registry(config_dir);
-        let thumbnail = registry
-            .get(media_id)
+        let thumbnail = reference
+            .lookup(&registry)
             .and_then(|media| media.thumbnail.clone())
             .ok_or_else(|| "THUMBNAIL_UNAVAILABLE".to_string())?;
         fetch_photo(config_dir, endpoint, &thumbnail, output_path)
@@ -826,14 +987,16 @@ fn upload_bytes(response: &[u8]) -> Result<Vec<u8>, String> {
     reader.bytes().map_err(|e| e.to_string())
 }
 
-pub fn probe_media(config_dir: &Path, endpoint: &str, media_id: &str) -> String {
+fn probe_media(config_dir: &Path, endpoint: &str, reference: MediaRef<'_>) -> String {
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let result: Result<(), String> = (|| {
+        require_scope(config_dir, reference.account)?;
         let registry = load_media_registry(config_dir);
-        let media = registry
-            .get(media_id)
+        let media = reference
+            .lookup(&registry)
             .ok_or_else(|| "MEDIA_NOT_INDEXED".to_string())?;
-        let document_id = media_id
+        let document_id = reference
+            .id
             .strip_prefix("tato-doc-")
             .and_then(|value| value.parse::<u64>().ok())
             .ok_or_else(|| "MEDIA_ID_INVALID".to_string())?;
@@ -845,10 +1008,12 @@ pub fn probe_media(config_dir: &Path, endpoint: &str, media_id: &str) -> String 
         query.long(media.access_hash as i64);
         query.int(media.version);
         query.int(0);
-        query.int(1024);
+        query.int(4096);
         let client = current_client();
         let response = invoke_tato(&mut connection, query.build(), &client)?;
-        upload_bytes(&response)?;
+        if upload_bytes(&response)?.is_empty() {
+            return Err("MEDIA_RANGE_EMPTY".into());
+        }
         Ok(())
     })();
     match result {
@@ -862,7 +1027,7 @@ pub fn probe_media(config_dir: &Path, endpoint: &str, media_id: &str) -> String 
 fn read_media_range(
     config_dir: &Path,
     endpoint: &str,
-    media_id: &str,
+    reference: MediaRef<'_>,
     offset: u32,
     length: i32,
 ) -> Result<Vec<u8>, String> {
@@ -872,24 +1037,32 @@ fn read_media_range(
     if offset % 4096 != 0 {
         return Err("MEDIA_RANGE_OFFSET_UNALIGNED".into());
     }
-    let document_id = media_id
+    let document_id = reference
+        .id
         .strip_prefix("tato-doc-")
         .and_then(|value| value.parse::<u64>().ok())
         .ok_or_else(|| "MEDIA_ID_INVALID".to_string())?;
     let modified = fs::metadata(config_dir.join("authkey.bin"))
         .and_then(|m| m.modified())
         .map_err(|_| "SESSION_MISSING".to_string())?;
-    let session = (config_dir.to_owned(), endpoint.to_owned(), modified);
+    let session = (
+        config_dir.to_owned(),
+        endpoint.to_owned(),
+        modified,
+        reference.account.to_owned(),
+    );
     let (media, idle) = {
         let mut pool = MEDIA_POOL.lock().unwrap_or_else(|e| e.into_inner());
         if pool.session.as_ref() != Some(&session) {
+            require_scope(config_dir, reference.account)?;
             *pool = MediaPool::default();
             pool.session = Some(session.clone());
         }
-        let media = pool
+        let registry = pool
             .registry
-            .get_or_insert_with(|| load_media_registry(config_dir))
-            .get(media_id)
+            .get_or_insert_with(|| load_media_registry(config_dir));
+        let media = reference
+            .lookup(registry)
             .cloned()
             .ok_or_else(|| "MEDIA_NOT_INDEXED".to_string())?;
         pool.idle
@@ -936,7 +1109,10 @@ fn read_media_range(
     }
     connection.drain_updates();
     let mut pool = MEDIA_POOL.lock().unwrap_or_else(|e| e.into_inner());
-    if pool.session.as_ref() == Some(&session) && pool.idle.len() < 64 {
+    if pool.session.as_ref() != Some(&session) {
+        return Err("SESSION_CHANGED".into());
+    }
+    if pool.idle.len() < 64 {
         pool.idle.push((Instant::now(), connection));
     }
     Ok(output)
@@ -960,42 +1136,41 @@ fn resolve_media(
     endpoint: &str,
     chat: &str,
     message: u32,
-    media_id: &str,
-    version: i64,
-    size: i64,
+    reference: MediaRef<'_>,
 ) -> Result<(), String> {
-    let cached = {
-        let mut pool = MEDIA_POOL.lock().unwrap_or_else(|e| e.into_inner());
-        pool.registry
-            .get_or_insert_with(|| load_media_registry(config_dir))
-            .get(media_id)
-            .cloned()
-    };
-    if let Some(media) = cached {
-        if (media.document_date == 0 || i64::from(media.document_date) == version)
-            && (media.size == 0 || media.size == size)
-        {
-            return Ok(());
-        }
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    require_scope(config_dir, reference.account)?;
+    if reference.origin != format!("{chat}:{message}:0") {
         return Err("MEDIA_CHANGED".into());
     }
-    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    {
+        let mut pool = MEDIA_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        let registry = pool
+            .registry
+            .get_or_insert_with(|| load_media_registry(config_dir));
+        if reference.lookup(registry).is_some() {
+            return Ok(());
+        }
+    }
     let (kind, id) = chat.split_once('_').ok_or("PEER_INVALID")?;
     let peer = id.parse::<u32>().map_err(|_| "PEER_INVALID")?;
     let offset = message.checked_add(1).ok_or("OFFSET_INVALID")?;
     if !DIALOGS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .contains_key(&format!("{kind}:{peer}"))
+        .contains_key(&format!("{}:{kind}:{peer}", reference.account))
     {
         list_dialogs_inner(config_dir, endpoint)?;
     }
     let page = fetch_history_inner(config_dir, endpoint, kind, peer, offset, 1)?;
     if page.videos.iter().any(|row| {
         row.message == message.to_string()
-            && row.media_id == media_id
-            && row.version == version
-            && row.size == size
+            && row.account == reference.account
+            && !row.unavailable
+            && row.media_id == reference.id
+            && row.version == reference.date
+            && row.reference_version.unwrap_or(0) == reference.version
+            && row.size == reference.size
     }) {
         Ok(())
     } else {
@@ -1011,14 +1186,19 @@ pub extern "system" fn Java_tato_NativeTatoSource_resolveMedia(
     endpoint: jstring,
     chat: jstring,
     message: i64,
+    account: jstring,
+    origin: jstring,
+    version: i32,
     media_id: jstring,
-    version: i64,
+    date: i64,
     size: i64,
 ) -> jni::sys::jboolean {
     let result = (|| {
         let directory = jni_string(&mut env, config_dir)?;
         let endpoint = jni_string(&mut env, endpoint)?;
         let chat = jni_string(&mut env, chat)?;
+        let account = jni_string(&mut env, account)?;
+        let origin = jni_string(&mut env, origin)?;
         let media_id = jni_string(&mut env, media_id)?;
         let message = u32::try_from(message).map_err(|_| "OFFSET_INVALID")?;
         resolve_media(
@@ -1026,9 +1206,14 @@ pub extern "system" fn Java_tato_NativeTatoSource_resolveMedia(
             &endpoint,
             &chat,
             message,
-            &media_id,
-            version,
-            size,
+            MediaRef {
+                account: &account,
+                origin: &origin,
+                version,
+                id: &media_id,
+                date,
+                size,
+            },
         )
     })();
     result.is_ok().into()
@@ -1171,6 +1356,9 @@ fn sign_in_inner(pending: &PendingLogin, code: &str) -> Result<(), String> {
     let constructor = u32::from_le_bytes(response[..4].try_into().unwrap());
     if constructor != AUTH_AUTHORIZATION {
         return Err(format!("LOGIN_RESPONSE:0x{constructor:08X}"));
+    }
+    if let Some(scope) = identity::login_scope(&response) {
+        write_private_file(&pending.config_dir.join("account.id"), scope.as_bytes())?;
     }
     Ok(())
 }
@@ -1337,6 +1525,28 @@ pub extern "system" fn Java_tato_NativeTatoSource_signInWithEmailCode(
 }
 
 #[no_mangle]
+pub extern "system" fn Java_tato_NativeTatoSource_accountScope(
+    mut env: JNIEnv<'_>,
+    _this: JObject<'_>,
+    config_dir: jstring,
+    endpoint: jstring,
+) -> jstring {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let result = (|| {
+        let directory = jni_string(&mut env, config_dir)?;
+        let endpoint = jni_string(&mut env, endpoint)?;
+        account_scope(Path::new(&directory), &endpoint)
+    })();
+    jni_return(
+        &mut env,
+        result.unwrap_or_else(|error| match error.as_str() {
+            "SELF_VECTOR" | "SESSION_MISSING" | "NETWORK_OR_PROTOCOL" => error,
+            _ => "SELF_UNAVAILABLE".into(),
+        }),
+    )
+}
+
+#[no_mangle]
 pub extern "system" fn Java_tato_NativeTatoSource_listDialogs(
     mut env: JNIEnv<'_>,
     _this: JObject<'_>,
@@ -1358,6 +1568,7 @@ pub extern "system" fn Java_tato_NativeTatoSource_history(
     _this: JObject<'_>,
     config_dir: jstring,
     endpoint: jstring,
+    account: jstring,
     peer_type: jstring,
     peer_id: i64,
     offset_id: i64,
@@ -1366,12 +1577,14 @@ pub extern "system" fn Java_tato_NativeTatoSource_history(
     let result = (|| {
         let config_dir = jni_string(&mut env, config_dir)?;
         let endpoint = jni_string(&mut env, endpoint)?;
+        let account = jni_string(&mut env, account)?;
         let peer_type = jni_string(&mut env, peer_type)?;
         let peer_id = u32::try_from(peer_id).map_err(|_| "PEER_INVALID".to_string())?;
         let offset_id = u32::try_from(offset_id).map_err(|_| "OFFSET_INVALID".to_string())?;
         Ok::<_, String>(fetch_history(
             Path::new(&config_dir),
             &endpoint,
+            &account,
             &peer_type,
             peer_id,
             offset_id,
@@ -1383,11 +1596,40 @@ pub extern "system" fn Java_tato_NativeTatoSource_history(
 }
 
 #[no_mangle]
+pub extern "system" fn Java_tato_NativeTatoSource_messageState(
+    mut env: JNIEnv<'_>,
+    _this: JObject<'_>,
+    config_dir: jstring,
+    endpoint: jstring,
+    account: jstring,
+    chat: jstring,
+    message: i64,
+) -> jstring {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let result = (|| {
+        let dir = jni_string(&mut env, config_dir)?;
+        let endpoint = jni_string(&mut env, endpoint)?;
+        let account = jni_string(&mut env, account)?;
+        let chat = jni_string(&mut env, chat)?;
+        let message = u32::try_from(message).map_err(|_| "MESSAGE_INVALID")?;
+        identity::verify_message(Path::new(&dir), &endpoint, &account, &chat, message)
+    })();
+    let state = match result {
+        Ok(state) => state,
+        Err(error) if error == "NETWORK_OR_PROTOCOL" => "network",
+        Err(error) if error == "MESSAGE_ID_INVALID" => "invalid",
+        Err(_) => "unavailable",
+    };
+    jni_return(&mut env, state.into())
+}
+
+#[no_mangle]
 pub extern "system" fn Java_tato_NativeTatoSource_fetchAvatar(
     mut env: JNIEnv<'_>,
     _this: JObject<'_>,
     config_dir: jstring,
     endpoint: jstring,
+    account: jstring,
     peer_type: jstring,
     peer_id: i64,
     output_path: jstring,
@@ -1395,12 +1637,14 @@ pub extern "system" fn Java_tato_NativeTatoSource_fetchAvatar(
     let result = (|| {
         let config_dir = jni_string(&mut env, config_dir)?;
         let endpoint = jni_string(&mut env, endpoint)?;
+        let account = jni_string(&mut env, account)?;
         let peer_type = jni_string(&mut env, peer_type)?;
         let peer_id = u32::try_from(peer_id).map_err(|_| "PEER_INVALID".to_string())?;
         let output_path = jni_string(&mut env, output_path)?;
         Ok::<_, String>(fetch_avatar(
             Path::new(&config_dir),
             &endpoint,
+            &account,
             &peer_type,
             peer_id,
             Path::new(&output_path),
@@ -1416,18 +1660,32 @@ pub extern "system" fn Java_tato_NativeTatoSource_fetchThumbnail(
     _this: JObject<'_>,
     config_dir: jstring,
     endpoint: jstring,
+    account: jstring,
+    origin: jstring,
+    version: i32,
     media_id: jstring,
+    date: i64,
+    size: i64,
     output_path: jstring,
 ) -> jstring {
     let result = (|| {
         let config_dir = jni_string(&mut env, config_dir)?;
         let endpoint = jni_string(&mut env, endpoint)?;
+        let account = jni_string(&mut env, account)?;
+        let origin = jni_string(&mut env, origin)?;
         let media_id = jni_string(&mut env, media_id)?;
         let output_path = jni_string(&mut env, output_path)?;
         Ok::<_, String>(fetch_thumbnail(
             Path::new(&config_dir),
             &endpoint,
-            &media_id,
+            MediaRef {
+                account: &account,
+                origin: &origin,
+                version,
+                id: &media_id,
+                date,
+                size,
+            },
             Path::new(&output_path),
         ))
     })()
@@ -1441,13 +1699,31 @@ pub extern "system" fn Java_tato_NativeTatoSource_probeMedia(
     _this: JObject<'_>,
     config_dir: jstring,
     endpoint: jstring,
+    account: jstring,
+    origin: jstring,
+    version: i32,
     media_id: jstring,
+    date: i64,
+    size: i64,
 ) -> jstring {
     let result = (|| {
         let config_dir = jni_string(&mut env, config_dir)?;
         let endpoint = jni_string(&mut env, endpoint)?;
+        let account = jni_string(&mut env, account)?;
+        let origin = jni_string(&mut env, origin)?;
         let media_id = jni_string(&mut env, media_id)?;
-        Ok::<_, String>(probe_media(Path::new(&config_dir), &endpoint, &media_id))
+        Ok::<_, String>(probe_media(
+            Path::new(&config_dir),
+            &endpoint,
+            MediaRef {
+                account: &account,
+                origin: &origin,
+                version,
+                id: &media_id,
+                date,
+                size,
+            },
+        ))
     })()
     .unwrap_or_else(CommandResult::text);
     jni_return(&mut env, result)
@@ -1459,16 +1735,36 @@ pub extern "system" fn Java_tato_NativeTatoSource_readRange(
     _this: JObject<'_>,
     config_dir: jstring,
     endpoint: jstring,
+    account: jstring,
+    origin: jstring,
+    version: i32,
     media_id: jstring,
+    date: i64,
+    size: i64,
     offset: i64,
     length: i32,
 ) -> jbyteArray {
     let result = (|| {
         let config_dir = jni_string(&mut env, config_dir)?;
         let endpoint = jni_string(&mut env, endpoint)?;
+        let account = jni_string(&mut env, account)?;
+        let origin = jni_string(&mut env, origin)?;
         let media_id = jni_string(&mut env, media_id)?;
         let offset = u32::try_from(offset).map_err(|_| "OFFSET_INVALID".to_string())?;
-        read_media_range(Path::new(&config_dir), &endpoint, &media_id, offset, length)
+        read_media_range(
+            Path::new(&config_dir),
+            &endpoint,
+            MediaRef {
+                account: &account,
+                origin: &origin,
+                version,
+                id: &media_id,
+                date,
+                size,
+            },
+            offset,
+            length,
+        )
     })();
     match result {
         Ok(bytes) => env
@@ -1546,6 +1842,113 @@ mod tests {
         assert_eq!(reader.string().unwrap(), "android");
         assert_eq!(reader.string().unwrap(), "zh-CN");
         assert_eq!(reader.ctor().unwrap(), AUTH_SEND_EMAIL_CODE);
+    }
+
+    #[test]
+    fn animated_mp4_is_distinct_from_an_ordinary_video() {
+        let mut attributes = TLWriter::new();
+        attributes.ctor(types::C_VECTOR);
+        attributes.uint(2);
+        attributes.ctor(0x0EF0_2CE6);
+        attributes.uint(0);
+        attributes.int(3);
+        attributes.int(480);
+        attributes.int(640);
+        attributes.ctor(0x11B5_8939);
+        let bytes = attributes.build();
+        assert!(has_animated_attribute(&bytes));
+        assert!(!has_animated_attribute(&bytes[..bytes.len() - 4]));
+        assert!(!has_animated_attribute(&bytes[8..]));
+        assert!(video_attribute(&bytes).is_some());
+    }
+
+    #[test]
+    fn media_versions_survive_overlapping_history_and_legacy_entries() {
+        let id = "tato-doc-42";
+        let entry = |document_date, size| StoredMedia {
+            access_hash: 0,
+            version: 0,
+            document_date,
+            size,
+            thumbnail: None,
+        };
+        let first = MediaRef {
+            account: "tato:test",
+            origin: "chat:message:0",
+            version: 0,
+            id,
+            date: 100,
+            size: 64,
+        };
+        let later = MediaRef {
+            account: "tato:test",
+            origin: "chat:message:0",
+            version: 0,
+            id,
+            date: 200,
+            size: 64,
+        };
+        let resized = MediaRef {
+            account: "tato:test",
+            origin: "chat:message:0",
+            version: 0,
+            id,
+            date: 200,
+            size: 96,
+        };
+        let mut registry = HashMap::from([(id.to_owned(), entry(100, 64))]);
+        assert!(first.lookup(&registry).is_some());
+        assert!(later.lookup(&registry).is_none());
+        registry.insert(later.key(), entry(200, 64));
+        registry.insert(first.key(), entry(100, 64));
+        assert!(resized.lookup(&registry).is_none());
+        registry.insert(resized.key(), entry(200, 96));
+        assert_eq!(first.lookup(&registry).unwrap().document_date, 100);
+        assert_eq!(later.lookup(&registry).unwrap().size, 64);
+        assert_eq!(resized.lookup(&registry).unwrap().size, 96);
+    }
+
+    #[test]
+    fn a_media_location_is_scoped_to_account_origin_and_read_version() {
+        let base = MediaRef {
+            account: "tato:one",
+            origin: "chat_12:34:0",
+            id: "tato-doc-12",
+            version: 0,
+            date: 100,
+            size: 512,
+        };
+        let second = MediaRef {
+            origin: "chat_12:35:0",
+            ..base
+        };
+        let slot = MediaRef {
+            origin: "chat_12:34:1",
+            ..base
+        };
+        let newer = MediaRef { version: 1, ..base };
+        let foreign = MediaRef {
+            account: "tato:two",
+            ..base
+        };
+        let mut registry = HashMap::new();
+        for (i, reference) in [base, second, slot, newer].iter().enumerate() {
+            registry.insert(
+                reference.key(),
+                StoredMedia {
+                    access_hash: (i + 1) as u64,
+                    version: reference.version,
+                    document_date: 100,
+                    size: 512,
+                    thumbnail: None,
+                },
+            );
+        }
+        assert_eq!(base.lookup(&registry).unwrap().access_hash, 1);
+        assert_eq!(second.lookup(&registry).unwrap().access_hash, 2);
+        assert_eq!(slot.lookup(&registry).unwrap().access_hash, 3);
+        assert_eq!(newer.lookup(&registry).unwrap().access_hash, 4);
+        assert!(foreign.lookup(&registry).is_none());
     }
 
     #[test]

@@ -4,50 +4,121 @@ import java.security.MessageDigest
 import kotlinx.serialization.Serializable
 
 @Serializable
-data class Fingerprint(val file: String, val type: String, val value: String)
-
-data class Candidate(val first: Video, val second: Video, val reason: String, val combined: Boolean)
-private data class PairKey(val first: String, val second: String)
-private data class Evidence(val reason: String, val score: Int)
-private data class StoredRelation(
-    val first: String,
-    val second: String,
-    val linked: Boolean,
-    val reason: String
+data class Fingerprint(
+    val file: String, val type: String, val value: String,
+    val origin: String = "", val length: Long = 0, val coverage: String = "", val observed: Long = 0
 )
 
-/** Reuse existing cache only. A gap or mixed version can never yield a full digest. */
-fun RangeCache.fingerprints(video: Video): List<Fingerprint> {
-    if (video.size <= 0) return emptyList()
+data class Candidate(
+    val first: Video,
+    val second: Video,
+    val reason: String,
+    val combined: Boolean,
+    val kind: RelationKind = RelationKind.CONTENT,
+    val sourceCount: Int = 0,
+    val conflict: String = "",
+    val rejected: Boolean = false,
+    val algorithm: String = "",
+    val recordedAt: Long = 0,
+    val blocked: Boolean = false,
+    val exclusion: Pair<Video, Video>? = null,
+    val firstReplaced: Boolean = false,
+    val secondReplaced: Boolean = false
+)
+
+private data class Evidence(val reason: String, val score: Int, val algorithm: String)
+
+/** No range fetches. Require one validator and one length for the entire pass. */
+fun RangeCache.fingerprints(video: Video, canContinue: () -> Boolean = { true }): List<Fingerprint> {
     val length = video.size
+    if (length <= 0 || !canContinue()) return emptyList()
     val result = mutableListOf<Fingerprint>()
-    val partial = MessageDigest.getInstance("SHA-256")
+    var validator: String? = null
+    fun block(offset: Long): Chunk? {
+        if (!canContinue()) return null
+        val chunk = cached(video, offset) ?: return null
+        if (chunk.total != length || chunk.bytes.isEmpty()) return null
+        if (validator != null && validator != chunk.validator) return null
+        validator = chunk.validator
+        return chunk
+    }
     val sample = minOf(128 * 1024L, length)
-    val positions = (0..4).map { (length - sample) / 4 * it }.distinct()
-    val covered = positions.all { position ->
-        var cursor = position
-        while (cursor < position + sample) {
-            val chunk = cached(video, cursor) ?: return@all false
-            if (chunk.total != length) return@all false
+    val spans = mutableListOf<CachedSpan>()
+    for (index in 0..4) {
+        val start = if (index == 4) length - sample else (length - sample) / 4 * index
+        val previous = spans.lastOrNull()
+        if (previous == null || previous.end < start) spans.add(CachedSpan(start, start + sample))
+        else spans[spans.lastIndex] = CachedSpan(previous.start, start + sample)
+    }
+    val partial = MessageDigest.getInstance("SHA-256")
+    val covered = spans.all { span ->
+        var cursor = span.start
+        while (cursor < span.end) {
+            val chunk = block(cursor) ?: return@all false
             val start = (cursor - chunk.start).toInt()
-            val count = minOf(position + sample - cursor, (chunk.bytes.size - start).toLong()).toInt()
-            if (count <= 0) return@all false
+            if (start !in chunk.bytes.indices) return@all false
+            val count = minOf(span.end - cursor, (chunk.bytes.size - start).toLong()).toInt()
             partial.update(chunk.bytes, start, count)
             cursor += count
         }
         true
     }
-    if (covered) result.add(Fingerprint(video.fileId, "sample-v1", partial.digest().hex()))
+    if (!covered || !canContinue()) return emptyList()
+    val coverage = spans.joinToString("|") { "${it.start}+${it.end - it.start}" }
+    result += Fingerprint(video.fileId, "sample-v2", partial.digest().hex(), video.rowId, length, coverage)
+    // Blocks without any version validator cannot prove a multi-response file.
+    if (validator.isNullOrBlank() && length > BLOCK) return result
     val hash = MessageDigest.getInstance("SHA-256")
     var offset = 0L
     while (offset < length) {
-        val chunk = cached(video, offset) ?: return result
-        if (chunk.total != length || chunk.start != offset || chunk.bytes.isEmpty()) return result
+        val chunk = block(offset) ?: return result
+        if (chunk.start != offset || chunk.bytes.size > length - offset) return result
         hash.update(chunk.bytes)
         offset += chunk.bytes.size
     }
-    if (offset == length) result.add(Fingerprint(video.fileId, "sha256", hash.digest().hex()))
+    if (offset == length && canContinue()) {
+        result += Fingerprint(video.fileId, "sha256", hash.digest().hex(), video.rowId, length, "0+$length")
+    }
     return result
+}
+
+private val sha256Pattern = Regex("[0-9a-f]{64}")
+
+/** The same log replay handles local capture, pull, receipt, upgrade and restore. */
+internal fun Sql.replayFingerprints(file: String): Boolean {
+    val saved = rows("SELECT id,data FROM log WHERE type='fingerprint' AND entity=? $REPLAY_ORDER", file) {
+        getText(0) to format.decodeFromString<Fingerprint>(getText(1))
+    }
+    if (saved.isEmpty()) return false
+    if (number("SELECT 1 FROM files WHERE id=?", file) == 0L) {
+        awaitCatalog(file)
+        return false
+    }
+    val bytes = number("SELECT bytes FROM files WHERE id=?", file)
+    var regroup = false
+    for ((type, changes) in saved.groupBy { it.second.type }) {
+        val (operation, fp) = changes.last()
+        var value = fp.value
+        if (type == "sha256") {
+            val verified = changes.all { (_, proof) ->
+                val source = if (proof.origin.isEmpty()) file
+                    else string("SELECT file FROM clips WHERE id=?", canonical(proof.origin))
+                if (source == null) awaitCatalog(file)
+                bytes > 0 && sha256Pattern.matches(proof.value) && proof.value == value &&
+                    (proof.length == 0L || proof.length == bytes) &&
+                    (proof.coverage.isEmpty() || proof.coverage == "0+$bytes") &&
+                    source == file
+            }
+            if (!verified) value = ""
+            regroup = !verified || number(
+                """SELECT EXISTS(SELECT 1 FROM fingerprints
+                   WHERE type='sha256' AND value=? AND file<>?)""", value, file
+            ) != 0L || encodingOf(file) != file
+        }
+        exec("""INSERT OR REPLACE INTO fingerprints(file,type,value,operation,observed,origin)
+            VALUES(?,?,?,?,?,?)""", file, type, value, operation, fp.observed, canonical(fp.origin))
+    }
+    return regroup
 }
 
 /** Adjacent luma differences for a 9 by 8 image. Near-uniform frames carry little evidence. */
@@ -65,134 +136,160 @@ fun visualHash(pixels: IntArray): String? {
     return bits.toULong().toString(16).padStart(16, '0')
 }
 
-internal fun Sql.candidates(limit: Int): List<Candidate> {
-    val videos = linkedMapOf<String, Video>()
-    val clusters = mutableMapOf<String, String>()
-    for (video in rows(
-        """SELECT f.id,f.cluster,c.video FROM files f
-           JOIN clips c ON c.file=f.id AND c.active=1 ORDER BY c.edited,c.id"""
-    ) {
-        Triple(getText(0), getText(1), format.decodeFromString<Video>(getText(2)))
-    }) {
-        videos[video.first] = video.third
-        clusters[video.first] = video.second
-    }
-
-    val evidence = linkedMapOf<PairKey, Evidence>()
-    fun add(first: String, second: String, reason: String, score: Int) {
-        if (first == second) return
-        val key = if (first < second) PairKey(first, second) else PairKey(second, first)
-        val previous = evidence[key]
-        evidence[key] = when {
-            previous == null -> Evidence(reason, score)
-            score > previous.score -> Evidence(reason, score)
+internal fun Sql.candidates(limit: Int, rejected: Boolean): List<Candidate> {
+    if (limit <= 0) return emptyList()
+    val evidence = linkedMapOf<FilePair, Evidence>()
+    val budget = limit.coerceAtMost(1000) * 4
+    fun add(a: String, b: String, reason: String, score: Int, algorithm: String) {
+        if (a == b) return
+        val pair = FilePair.of(a, b)
+        val previous = evidence[pair]
+        val proof = Evidence(reason, score, algorithm)
+        evidence[pair] = when {
+            previous == null -> proof
+            score > previous.score -> proof.copy(reason = reason + " · " + previous.reason)
             previous.reason.contains(reason) -> previous
-            else -> Evidence(previous.reason + " / " + reason, previous.score)
+            else -> previous.copy(reason = previous.reason + " · " + reason)
         }
     }
 
-    val suppressed = mutableSetOf<PairKey>()
-    for (relation in rows(
-        "SELECT first,second,linked,evidence FROM relations ORDER BY first,second"
-    ) {
-        StoredRelation(getText(0), getText(1), getBoolean(2), getText(3))
-    }) {
-        val key = PairKey(relation.first, relation.second)
-        if (relation.linked) {
-            add(key.first, key.second, relation.reason, 100)
-        } else {
-            suppressed.add(key)
+    // Bound every input separately. Load video JSON only for the shortlisted rows.
+    scan("""SELECT r.first,r.second,r.evidence,r.algorithm,r.blocked_by FROM relations r
+        JOIN visible_files f ON f.id=r.first WHERE r.linked=? ORDER BY r.blocked_by<>'' DESC,r.first,r.second LIMIT ?""",
+        !rejected, budget) {
+        add(getText(0), getText(1), getText(2), if (getText(4).isNotEmpty()) 120 else 100, getText(3))
+        true
+    }
+    if (!rejected) {
+        scan("""SELECT c.file,p.file FROM clips p JOIN clips c ON c.origin=p.origin AND c.active=1
+            JOIN visible_files f ON f.id=p.file WHERE p.active=0 AND p.file<>c.file
+            AND (f.account='tato' OR f.account LIKE 'tato:%') LIMIT ?""", budget) {
+            add(getText(0), getText(1), "同一消息和附件位置出现不同版本", 95, "origin-v1")
+            true
         }
-    }
-
-    val fingerprints = mutableMapOf<String, MutableMap<String, String>>()
-    for ((file, type, value) in rows("SELECT file,type,value FROM fingerprints") {
-        Triple(getText(0), getText(1), getText(2))
-    }) {
-        fingerprints.getOrPut(file) { mutableMapOf() }[type] = value
-    }
-
-    fun matching(type: String, reason: String, score: Int) {
-        val groups = fingerprints.entries.mapNotNull { (file, values) ->
-            values[type]?.let { file to it }
-        }.groupBy({ it.second }, { it.first })
-        for (files in groups.values) {
-            for (left in files.indices) for (right in left + 1 until files.size) {
-                add(files[left], files[right], reason, score)
+        // Adjacent index entries replace a quadratic self-join for popular references.
+        fun adjacent(source: String, reason: String, score: Int, algorithm: String) {
+            scan("""WITH pairs AS ($source)
+                SELECT a,b FROM pairs WHERE b IS NOT NULL
+                AND NOT EXISTS(SELECT 1 FROM relations WHERE first=a AND second=b AND linked=0)
+                LIMIT ?""", budget) {
+                add(getText(0), getText(1), reason, score, algorithm)
+                true
             }
         }
-    }
-    matching("sha256", "完整文件哈希相同", 100)
-    matching("sample-v1", "5 段采样内容哈希相同", 70)
-    matching("frames-v1", "旧版预览帧序列完全相同", 50)
-
-    // A provider-scoped document ID survives a changed presentation size or
-    // version. It remains reviewable because providers may reuse references.
-    val providerIds = videos.entries.groupBy { (_, video) ->
-        if (video.mediaId.isBlank()) "" else video.account + "\u0000" + video.mediaId
-    }
-    for ((identity, files) in providerIds) {
-        if (identity.isEmpty()) continue
-        for (left in files.indices) for (right in left + 1 until files.size) {
-            add(files[left].key, files[right].key, "同一来源媒体 ID 一致", 90)
+        adjacent("""SELECT id a,lead(id) OVER(PARTITION BY account,media_id ORDER BY id) b
+            FROM visible_files WHERE media_id<>''""", "同一来源媒体 ID，引用版本或元数据有差异", 90, "reference-v1")
+        for ((type, reason) in listOf("sample-v2" to "局部采样内容一致", "sample-v1" to "旧版采样内容一致",
+            "frames-v1" to "旧版预览帧序列相同")) {
+            adjacent("""SELECT p.file a,lead(p.file) OVER(PARTITION BY f.account,p.value,f.bytes ORDER BY p.file) b
+                FROM fingerprints p JOIN visible_files f ON f.id=p.file
+                WHERE p.type='$type' AND p.value<>''""", reason, if (type == "frames-v1") 50 else 70, type)
         }
+        visualCandidates(budget) { a, b, matches, count ->
+            add(a, b, "关键帧相似 $matches/$count", 60 + matches * 5, "frames-v2")
+        }
+        adjacent("""SELECT id a,lead(id) OVER(PARTITION BY account,bytes,duration ORDER BY id) b
+            FROM visible_files WHERE bytes>0 AND duration>0""", "大小和时长相同", 20, "metadata-v1")
     }
 
-    val visual = videos.entries.mapNotNull { (file, video) ->
-        fingerprints[file]?.get("frames-v2")?.let { value ->
-            val signature = frameSignature(value)
-            if (signature.size >= 2) Pair(file, signature) else null
-        }
+    val representatives = mutableMapOf<String, Video>()
+    val replaced = mutableSetOf<String>()
+    fun video(file: String): Video? {
+        representatives[file]?.let { return it }
+        val selected = rows("""SELECT video,active FROM clips WHERE file=?
+            ORDER BY active DESC,unavailable,sent DESC,id DESC LIMIT 1""", file) {
+            if (!getBoolean(1)) replaced.add(file)
+            format.decodeFromString<Video>(getText(0))
+        }.firstOrNull() ?: return null
+        representatives[file] = selected
+        return selected
     }
-    for (left in visual.indices) for (right in left + 1 until visual.size) {
-        val first = visual[left]
-        val second = visual[right]
-        val shared = first.second.keys.intersect(second.second.keys)
-        if (shared.size < 2) continue
-        val matches = shared.count { index ->
-            java.lang.Long.bitCount(first.second.getValue(index) xor second.second.getValue(index)) <= 12
+    fun sha(file: String) = string("SELECT value FROM fingerprints WHERE file=? AND type='sha256'", file)
+    val ordered = evidence.entries.sortedWith(compareByDescending<Map.Entry<FilePair, Evidence>> { it.value.score }
+        .thenBy { it.key.first }.thenBy { it.key.second })
+    val result = mutableListOf<Candidate>()
+    for ((pair, proof) in ordered) {
+        val first = video(pair.first) ?: continue
+        val second = video(pair.second) ?: continue
+        if (first.account != second.account) continue
+        val relation = relation(pair)
+        if (rejected != (relation?.linked == false)) continue
+        val a = clusterOf(pair.first)
+        val b = clusterOf(pair.second)
+        if (a == b && relation == null) continue
+        val sameMeta = first.size > 0 && first.size == second.size &&
+            first.duration > 0 && first.duration == second.duration
+        if (proof.algorithm == "metadata-v1" && !(first.fileName.isNotBlank() && first.fileName == second.fileName ||
+            first.width > 0 && first.height > 0 && first.width == second.width && first.height == second.height)) continue
+        val firstHash = sha(pair.first)
+        val secondHash = sha(pair.second)
+        val conflict = string("SELECT description FROM identity_conflicts WHERE first=? AND second=?",
+            pair.first, pair.second) ?: when {
+            first.mediaId.isBlank() || first.mediaId != second.mediaId -> ""
+            first.size > 0 && second.size > 0 && first.size != second.size -> "同一媒体引用的文件长度不同"
+            firstHash != null && secondHash != null && firstHash != secondHash -> "同一媒体引用的完整哈希不同"
+            else -> ""
         }
-        if (matches < 2 || matches * 4 < shared.size * 3) continue
-        val a = videos.getValue(first.first)
-        val b = videos.getValue(second.first)
-        val corroboration = a.size > 0 && a.size == b.size &&
-            a.duration > 0 && a.duration == b.duration
-        val suffix = if (corroboration) "；大小、时长也一致" else ""
-        add(first.first, second.first, "关键帧相似 $matches/${shared.size}$suffix", 60 + matches * 5)
+        val suffix = if (sameMeta && proof.algorithm == "frames-v2") " · 大小、时长也一致" else ""
+        val count = number("""SELECT COUNT(*) FROM files f JOIN clips c ON c.file=f.id
+            WHERE f.cluster IN (?,?) AND c.active=1""", a, b).toInt()
+        val exclusion = relation?.blockedBy?.takeIf { it.isNotEmpty() }?.let { operation ->
+            val raw = string("SELECT data FROM log WHERE id=? AND type='link'", operation) ?: return@let null
+            val event = format.decodeFromString<Event>(raw)
+            val left = video(canonical(event.file)) ?: return@let null
+            val right = video(canonical(event.text)) ?: return@let null
+            left to right
+        }
+        result.add(Candidate(first, second, proof.reason + suffix, a == b,
+            relation?.kind ?: RelationKind.CONTENT, count, conflict, rejected, proof.algorithm,
+            relation?.recordedAt ?: 0, !relation?.blockedBy.isNullOrEmpty(), exclusion,
+            first.fileId in replaced, second.fileId in replaced))
+        if (result.size == limit) break
     }
+    return result
+}
 
-    // Show the original attachment even if it no longer has an active wall card.
-    for ((current, previous, cluster) in rows(
-        """SELECT c.file,p.video,f.cluster FROM clips p
-           JOIN clips c ON c.origin=p.origin AND c.active=1
-           JOIN files f ON f.id=p.file
-           WHERE p.active=0 AND p.file<>c.file AND json_extract(p.video,'$.account')='tato'"""
-    ) { Triple(getText(0), format.decodeFromString<Video>(getText(1)), getText(2)) }) {
-        videos.putIfAbsent(previous.fileId, previous)
-        clusters[previous.fileId] = cluster
-        add(current, previous.fileId, "同一消息和附件位置出现不同版本", 95)
-    }
-
-    return evidence.entries
-        .filter { it.key !in suppressed }
-        .mapNotNull { (key, proof) ->
-            val first = videos[key.first] ?: return@mapNotNull null
-            val second = videos[key.second] ?: return@mapNotNull null
-            Triple(
-                Candidate(
-                    first,
-                    second,
-                    proof.reason,
-                    clusters[key.first] == clusters[key.second]
-                ),
-                proof.score,
-                key
-            )
+// Compare a bounded neighbourhood per frame band. Only the complete positional
+// Hamming check can promote a visual hit, and it always remains a suggestion.
+private fun Sql.visualCandidates(limit: Int, match: (String, String, Int, Int) -> Unit) {
+    val buckets = linkedMapOf<Pair<Int, Long>, ArrayDeque<String>>()
+    val recent = linkedMapOf<String, Map<Int, Long>>()
+    var account = ""
+    var count = 0
+    scan("""SELECT f.account,p.file,p.value FROM fingerprints p JOIN visible_files f ON p.file=f.id
+        WHERE p.type='frames-v2' ORDER BY f.account,f.duration,f.id""") {
+        if (account != getText(0)) {
+            buckets.clear()
+            recent.clear()
+            account = getText(0)
         }
-        .sortedWith(compareByDescending<Triple<Candidate, Int, PairKey>> { it.second }
-            .thenBy { it.first.first.rowId }.thenBy { it.first.second.rowId })
-        .take(limit.coerceAtLeast(0))
-        .map { it.first }
+        val file = getText(1)
+        val frames = frameSignature(getText(2))
+        if (frames.size < 2) return@scan true
+        val nearby = mutableSetOf<String>()
+        for ((index, hash) in frames) for (band in 0..3) {
+            val key = (index * 4 + band) to ((hash ushr (band * 16)) and 65535L)
+            val entries = buckets.getOrPut(key) { ArrayDeque() }
+            nearby.addAll(entries)
+            if (entries.size >= 4) entries.removeFirst()
+            entries.add(file)
+            if (buckets.size > 8192) buckets.remove(buckets.keys.first())
+        }
+        for (other in nearby) {
+            val previous = recent[other] ?: continue
+            val shared = frames.keys.intersect(previous.keys)
+            val matches = shared.count {
+                java.lang.Long.bitCount(frames.getValue(it) xor previous.getValue(it)) <= 12
+            }
+            if (matches >= 2 && matches * 4 >= shared.size * 3) {
+                match(other, file, matches, shared.size)
+                count++
+            }
+        }
+        recent[file] = frames
+        if (recent.size > 1024) recent.remove(recent.keys.first())
+        count < limit
+    }
 }
 
 private fun frameSignature(value: String): Map<Int, Long> = buildMap {

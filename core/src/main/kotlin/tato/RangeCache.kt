@@ -121,6 +121,32 @@ class RangeCache(
 
     fun size(): Long = synchronized(disk) { diskBytes }
 
+    // Only rename indexed private blocks for the verified legacy account.
+    // Moves are per block and idempotent across a crash between disk and DB.
+    internal fun renamePersonal(resolve: (String) -> String?): Boolean = synchronized(disk) {
+        val direct = Regex("""direct-([0-9a-f]{64})-([0-9]+)\.block""")
+        val aliases = mutableMapOf<String, String?>()
+        var complete = true
+        for (block in files()) {
+            val (old, offset) = direct.matchEntire(block.name)?.destructured ?: continue
+            if (old !in aliases) aliases[old] = resolve(old)
+            val current = aliases[old] ?: continue
+            val target = File(folder, "direct-$current-$offset.block")
+            if (target.exists()) continue
+            try {
+                Files.move(block.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE)
+            } catch (_: IOException) {
+                complete = false
+            }
+        }
+        complete
+    }
+
+    // Cheap admission check. Each block still goes through header, length,
+    // version and CRC checks at the moment it is served.
+    fun covers(video: Video): Boolean =
+        video.size > 0 && cachedSpans(video) == listOf(CachedSpan(0L, video.size))
+
     /** Byte spans backed by durable blocks, used to draw the seek bar cache. */
     fun cachedSpans(video: Video): List<CachedSpan> {
         if (video.size <= 0) return emptyList()

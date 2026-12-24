@@ -52,11 +52,12 @@ internal class NativeTatoSource {
         System.loadLibrary("tatorecord_source")
     }
 
+    private external fun accountScope(configDir: String, endpoint: String): String
     private external fun establishSession(configDir: String, endpoint: String): String
     private external fun resetMediaPool()
     private external fun resolveMedia(
         configDir: String, endpoint: String, chat: String, message: Long,
-        mediaId: String, version: Long, size: Long
+        account: String, origin: String, referenceVersion: Int, mediaId: String, version: Long, size: Long
     ): Boolean
 
     private external fun sendEmailCode(
@@ -70,9 +71,13 @@ internal class NativeTatoSource {
     ): String
     private external fun signInWithEmailCode(code: String): String
     private external fun listDialogs(configDir: String, endpoint: String): String
+    private external fun messageState(
+        configDir: String, endpoint: String, account: String, chat: String, message: Long
+    ): String
     private external fun history(
         configDir: String,
         endpoint: String,
+        account: String,
         peerType: String,
         peerId: Long,
         offsetId: Long,
@@ -81,6 +86,7 @@ internal class NativeTatoSource {
     private external fun fetchAvatar(
         configDir: String,
         endpoint: String,
+        account: String,
         peerType: String,
         peerId: Long,
         outputPath: String
@@ -88,14 +94,27 @@ internal class NativeTatoSource {
     private external fun fetchThumbnail(
         configDir: String,
         endpoint: String,
+        account: String,
+        origin: String,
+        referenceVersion: Int,
         mediaId: String,
+        version: Long,
+        size: Long,
         outputPath: String
     ): String
-    private external fun probeMedia(configDir: String, endpoint: String, mediaId: String): String
+    private external fun probeMedia(
+        configDir: String, endpoint: String, account: String, origin: String, referenceVersion: Int,
+        mediaId: String, version: Long, size: Long
+    ): String
     private external fun readRange(
         configDir: String,
         endpoint: String,
+        account: String,
+        origin: String,
+        referenceVersion: Int,
         mediaId: String,
+        version: Long,
+        size: Long,
         offset: Long,
         length: Int
     ): ByteArray?
@@ -120,31 +139,52 @@ internal class NativeTatoSource {
         signInWithEmailCode(code)
     }
 
+    private val Video.attachment: String get() = "$chat:$message:$slot"
+
+    fun scope(configDir: File): String {
+        loaded
+        return accountScope(configDir.path, ENDPOINT).also {
+            check(it.matches(Regex("tato:[0-9a-f]{64}"))) {
+                if (it in setOf("SELF_VECTOR", "SELF_CONSTRUCTOR", "SELF_FLAGS", "SESSION_MISSING", "NETWORK_OR_PROTOCOL"))
+                    it else "SELF_UNAVAILABLE"
+            }
+        }
+    }
+
     fun dialogs(configDir: File): String {
         loaded
         return listDialogs(configDir.path, ENDPOINT)
     }
 
+    fun messageStatus(configDir: File, video: Video): String {
+        loaded
+        val id = video.message.toLongOrNull() ?: return "unknown"
+        return messageState(configDir.path, ENDPOINT, video.account, video.chat, id)
+    }
+
     fun history(configDir: File, dialog: TatoDialog, offsetId: Long, limit: Int): String {
         loaded
-        return history(configDir.path, ENDPOINT, dialog.peerType, dialog.peerId, offsetId, limit)
+        return history(configDir.path, ENDPOINT, dialog.account, dialog.peerType, dialog.peerId, offsetId, limit)
     }
 
-    fun avatar(configDir: File, peerType: String, peerId: Long, output: File) = call {
-        fetchAvatar(configDir.path, ENDPOINT, peerType, peerId, output.path)
+    fun avatar(configDir: File, account: String, peerType: String, peerId: Long, output: File) = call {
+        fetchAvatar(configDir.path, ENDPOINT, account, peerType, peerId, output.path)
     }
 
-    fun thumbnail(configDir: File, mediaId: String, output: File) = call {
-        fetchThumbnail(configDir.path, ENDPOINT, mediaId, output.path)
+    fun thumbnail(configDir: File, video: Video, output: File) = call {
+        fetchThumbnail(configDir.path, ENDPOINT, video.account, video.attachment, video.referenceVersion,
+            video.mediaId, video.version, video.size, output.path)
     }
 
-    fun probe(configDir: File, mediaId: String) = call {
-        probeMedia(configDir.path, ENDPOINT, mediaId)
+    fun probe(configDir: File, video: Video) = call {
+        probeMedia(configDir.path, ENDPOINT, video.account, video.attachment, video.referenceVersion,
+            video.mediaId, video.version, video.size)
     }
 
-    fun range(configDir: File, mediaId: String, offset: Long, length: Int): ByteArray? {
+    fun range(configDir: File, video: Video, offset: Long, length: Int): ByteArray? {
         loaded
-        return readRange(configDir.path, ENDPOINT, mediaId, offset, length)
+        return readRange(configDir.path, ENDPOINT, video.account, video.attachment, video.referenceVersion,
+            video.mediaId, video.version, video.size, offset, length)
     }
 
     fun releaseMedia() {
@@ -156,7 +196,7 @@ internal class NativeTatoSource {
         loaded
         val message = video.message.toLongOrNull() ?: return false
         return resolveMedia(configDir.path, ENDPOINT, video.chat, message,
-            video.mediaId, video.version, video.size)
+            video.account, video.attachment, video.referenceVersion, video.mediaId, video.version, video.size)
     }
 
     private fun call(block: () -> String): NativeSourceResult {
@@ -274,7 +314,9 @@ class TatoLoginViewModel(application: Application) : AndroidViewModel(applicatio
                 }
                 if (result.status == "authorized") {
                     withContext(Dispatchers.IO) {
-                        getApplication<RecordApp>().library.set("tatoSource", "1")
+                        val app = getApplication<RecordApp>()
+                        app.library.beginTatoLogin()
+                        runCatching { app.tatoMedia.ensureAccount() }.getOrNull()
                     }
                     code = ""
                     email = ""
@@ -315,7 +357,7 @@ class TatoLoginViewModel(application: Application) : AndroidViewModel(applicatio
             try {
                 withContext(Dispatchers.IO) {
                     val app = getApplication<RecordApp>()
-                    app.library.set("tatoSource", "0")
+                    app.tatoMedia.disconnect()
                     app.media.forgetAddresses()
                     val key = File(configDir, "authkey.bin")
                     check(key.delete() || !key.exists())
@@ -350,10 +392,17 @@ class TatoLoginViewModel(application: Application) : AndroidViewModel(applicatio
 }
 
 @Composable
-fun TatoLoginSheet(openSource: () -> Unit, close: () -> Unit) {
+fun TatoLoginSheet(owner: LibraryViewModel, openSource: () -> Unit, close: () -> Unit) {
     val vm = androidx.lifecycle.viewmodel.compose.viewModel<TatoLoginViewModel>()
     val source = androidx.lifecycle.viewmodel.compose.viewModel<TatoSourceViewModel>()
     LaunchedEffect(Unit) { vm.refresh() }
+    var previous by androidx.compose.runtime.remember { mutableStateOf(vm.authorized) }
+    LaunchedEffect(vm.authorized, vm.busy) {
+        if (!vm.busy && previous != vm.authorized) {
+            previous = vm.authorized
+            owner.reload(Browse(), true)
+        }
+    }
     Panel("Tato 邮箱登录", close) {
         if (vm.cleanupFailed) {
             Text(vm.error)

@@ -169,7 +169,7 @@ fun DialogsScreen(vm: LibraryViewModel, open: (Browse) -> Unit, add: () -> Unit)
             items(vm.dialogs.filter { it.title.contains(search, true) }, key = { it.id }) { dialog ->
                 Row(
                     Modifier.fillMaxWidth().clickable {
-                        open(Browse(dialogs = setOf(dialog.id), originalMessages = true))
+                        open(Browse.dialog(dialog.id))
                     }.heightIn(min = 62.dp).padding(vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
@@ -211,11 +211,13 @@ fun DialogsScreen(vm: LibraryViewModel, open: (Browse) -> Unit, add: () -> Unit)
 }
 
 @Composable
-fun CardActions(vm: LibraryViewModel, card: Card, close: () -> Unit, choose: (() -> Unit)?) {
+fun CardActions(vm: LibraryViewModel, card: Card, close: () -> Unit,
+                playVersion: ((Video) -> Unit)? = null, choose: (() -> Unit)?) {
     val context = LocalContext.current
     val sources by backgroundValue<List<Video>>(emptyList(), card.groupId) {
         vm.library.sources(card.video.fileId)
     }
+    var switchTo by remember { mutableStateOf<Video?>(null) }
     var tags by remember { mutableStateOf(card.tags) }
     fun perform(action: Action, value: Boolean = true, text: String = "") {
         vm.act(listOf(card), action, value, text)
@@ -245,17 +247,39 @@ fun CardActions(vm: LibraryViewModel, card: Card, close: () -> Unit, choose: (()
         HorizontalDivider()
         Text("消息来源 · " + sources.size)
         sources.forEach { source ->
-            Option(Icons.Outlined.Link, source.chatName, dateLabel(source.sent) + when {
+            val details = listOf(dateLabel(source.sent), durationText(source.duration),
+                source.caption.ifBlank { source.fileName }).filter { it.isNotBlank() }.joinToString(" · ")
+            Option(Icons.Outlined.Link, source.chatName, details + when {
+                source.unavailable && source.account.isTatoAccount -> " · 原消息失效，点按尝试播放"
                 source.unavailable -> " · 已失效"
+                playVersion != null && source.rowId != card.video.rowId && source.post.isBlank() -> " · 切换到此来源"
                 source.post.isBlank() -> " · 无原消息链接"
                 else -> " · 查看原消息"
             }) {
-                if (source.post.isNotBlank() && safePost(source.post).isNotBlank()) {
+                if (source.unavailable && source.account.isTatoAccount) {
+                    when {
+                        playVersion == null -> { close(); vm.review(source) }
+                        source.rowId == card.video.rowId -> { close(); playVersion(source) }
+                        else -> switchTo = source
+                    }
+                } else if (playVersion != null && !source.unavailable && source.rowId != card.video.rowId && source.post.isBlank()) {
+                    switchTo = source
+                } else if (source.post.isNotBlank() && safePost(source.post).isNotBlank()) {
                     runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(source.post))) }
                         .onFailure { vm.notice("此设备没有可用的原消息入口") }
                 }
             }
         }
+    }
+    switchTo?.let { target ->
+        AlertDialog(
+            onDismissRequest = { switchTo = null },
+            title = { Text("切换到" + target.chatName + "？") },
+            text = { Text("当前 " + durationText(card.video.duration) + "，目标 " + durationText(target.duration) +
+                "。将从目标文件自己的播放位置继续。") },
+            confirmButton = { TextButton(onClick = { close(); playVersion?.invoke(target) }) { Text("切换来源") } },
+            dismissButton = { TextButton(onClick = { switchTo = null }) { Text("取消") } }
+        )
     }
 }
 

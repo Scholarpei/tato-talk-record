@@ -77,15 +77,22 @@ class RecordUiTest {
     }
 
     @Test
-    fun chatShowsOriginalMessagesWhileWallGroupsSources() {
+    fun chatGroupsWithinDialogAndPreservesCrossDialogEntriesAndSources() {
         loadCatalog()
         visible("3 来源")
         ui.onNodeWithText("海岸转发").assertDoesNotExist()
         visible("对话").performClick()
         visible("甲群").performClick()
-        visible("海岸转发")
         visible("海岸")
+        ui.onNodeWithText("海岸转发").assertDoesNotExist()
+        assertEquals(1, model.cards.size)
+        assertEquals(3, model.cards.single().sources)
         ui.onNodeWithText("森林").assertDoesNotExist()
+        visible("对话").performClick()
+        visible("乙群").performClick()
+        visible("海岸转载")
+        visible("森林")
+        assertEquals(2, model.cards.size)
     }
 
     @Test
@@ -138,6 +145,46 @@ class RecordUiTest {
         ui.onNodeWithText("海岸").assertDoesNotExist()
         visible("视频库").performClick()
         visible("没有匹配的视频")
+    }
+
+    @Test
+    fun similarSheetMergesSplitsAndRestoresAnExcludedPair() {
+        val other = forest.copy(mediaId = coast.mediaId, version = 2)
+        app.library.ingest(listOf(Item(coast), Item(other)))
+        visible("我的").performClick()
+        choose("相似视频")
+        visible("待确认 · 2 个来源")
+        visible("同一内容").performSemanticsAction(SemanticsActions.OnClick)
+        visible("合并为同一内容？")
+        visible("确认").performSemanticsAction(SemanticsActions.OnClick)
+        visible("同一内容 · 2 个来源")
+        assertEquals(1, app.library.page().items.size)
+        visible("拆分").performSemanticsAction(SemanticsActions.OnClick)
+        visible("拆分并排除这组关联？")
+        visible("确认").performSemanticsAction(SemanticsActions.OnClick)
+        visible("当前没有需要确认的重复候选")
+        assertEquals(2, app.library.page().items.size)
+        visible("已排除").performSemanticsAction(SemanticsActions.OnClick)
+        visible("已排除 · 2 个来源")
+        visible("重新确认同一内容").performSemanticsAction(SemanticsActions.OnClick)
+        visible("确认").performSemanticsAction(SemanticsActions.OnClick)
+        visible("没有已排除的关联")
+        assertEquals(1, app.library.page().items.size)
+    }
+
+    @Test
+    fun retainedVideoWithoutAccessKeepsTheCardAndExplainsWhyPlaybackStopped() {
+        val prior = coast.copy(account = "tato:scope", unavailable = true)
+        app.library.ingest(listOf(Item(prior)))
+        ui.onNodeWithContentDescription("刷新").performClick()
+        visible("原消息失效")
+        visible("海岸").performTouchInput { click() }
+        ui.mainClock.advanceTimeBy(400)
+        visible("原消息已失效，当前无法读取文件。本地记录已保留。")
+        visible("查看来源").performClick()
+        visible("消息来源 · 1")
+        assertEquals(prior, app.library.item(prior.rowId)?.video)
+        assertTrue(app.library.page(Browse(Filter.HISTORY)).items.isEmpty())
     }
 
     @Test

@@ -67,6 +67,11 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     init {
         viewModelScope.launch {
             withContext(Dispatchers.IO) {
+                if (library.setting("tatoSource") == "1") {
+                    runCatching { app.tatoMedia.ensureAccount() }.onFailure {
+                        notice("目录已保留，联网后打开 Tato 来源核实账号")
+                    }
+                }
                 library.setting("columns")?.toIntOrNull()?.let { columns = it.coerceIn(2, 4) }
                 library.setting("seconds")?.toIntOrNull()?.let { seconds = it.coerceIn(1, 300) }
                 if (library.setting("preview") == "MOTION") mode = ViewMode.MOTION
@@ -166,8 +171,8 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         task = viewModelScope.launch {
             try {
                 val result = withContext(Dispatchers.IO) { library.page(query, key) }
-                val existing = cards.mapTo(hashSetOf()) { if (query.originalMessages) it.video.rowId else it.groupId }
-                cards.addAll(result.items.filter { (if (query.originalMessages) it.video.rowId else it.groupId) !in existing })
+                val existing = cards.mapTo(hashSetOf(), query::cardKey)
+                cards.addAll(result.items.filter { query.cardKey(it) !in existing })
                 boundary = result.next
             } finally {
                 if (isActive) loading = false
@@ -178,6 +183,14 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     fun leavePlayer() {
         playback = null
         reconcileWall()
+    }
+
+    fun review(video: Video) {
+        viewModelScope.launch {
+            val target = withContext(Dispatchers.IO) { library.card(video.rowId) }
+            if (target != null) playback = QueueState(0, false, target)
+            else notice("该附件已被替换，可在历史中核对")
+        }
     }
 
     private fun reconcileWall() {
@@ -255,7 +268,8 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
             } catch (cancelled: CancellationException) {
                 notice("索引已暂停，重新选择同一目录和范围可继续")
                 throw cancelled
-            } catch (_: Exception) {
+            } catch (failure: Exception) {
+                TatoDiagnostics.error("library.import", "catalog import failed", failure)
                 notice("导入中断，已完成的部分已保存，可重新选择目录")
             } finally {
                 indexing = null
@@ -346,9 +360,11 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {
             val result = try {
                 withContext(Dispatchers.IO) {
-                    library.act(items.map { it.video.fileId }, action, value, text).also { app.enqueueSync() }
+                    val origins = items.associate { it.video.fileId to it.video.rowId }
+                    library.act(origins.keys, action, value, text, origins).also { app.enqueueSync() }
                 }
-            } catch (_: Exception) {
+            } catch (failure: Exception) {
+                TatoDiagnostics.error("library.action", "state action failed action=$action", failure)
                 notice("未能保存，请重试")
                 onFailure()
                 return@launch
@@ -362,6 +378,9 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
                 else -> c
             }
             for (i in cards.indices) if (cards[i].groupId in ids) cards[i] = transform(cards[i])
+            playback?.review?.takeIf { it.groupId in ids }?.let {
+                playback = playback?.copy(review = transform(it))
+            }
             if (action == Action.WATCH || action == Action.RESET || action == Action.DISLIKE) refreshDialogs()
             reconcileWall()
             onDone()
@@ -369,6 +388,10 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
                 viewModelScope.launch {
                     withContext(Dispatchers.IO) { library.undoDislike(result); app.enqueueSync() }
                     if (playback == null) reload() else {
+                        playback?.review?.let { active ->
+                            val original = items.firstOrNull { it.groupId == active.groupId }
+                            if (original != null) playback = playback?.copy(review = original)
+                        }
                         for (i in cards.indices) {
                             val original = items.firstOrNull { it.groupId == cards[i].groupId } ?: continue
                             cards[i] = cards[i].copy(watched = original.watched, disliked = original.disliked)
@@ -382,18 +405,19 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
 
     fun progress(event: Event) {
         viewModelScope.launch {
-            val watched = withContext(Dispatchers.IO) {
+            val (watched, encoding, resume) = withContext(Dispatchers.IO) {
                 library.record(event)
                 app.enqueueSync()
-                library.watched(event.file)
+                Triple(library.watched(event.file), library.encodingOf(event.file), library.playhead(event.file))
             }
-            val selected = cards.find { it.video.fileId == event.file } ?: return@launch
-            if (selected.watched != watched) refreshDialogs()
+            val groupId = cards.find { it.encodingId == encoding }?.groupId
+                ?: withContext(Dispatchers.IO) { library.contentOf(event.file) }
+            if (cards.none { it.groupId == groupId && it.watched == watched }) refreshDialogs()
             for (i in cards.indices) {
                 val card = cards[i]
-                if (card.video.fileId == event.file) {
-                    cards[i] = card.copy(watched = watched, position = event.position, completed = event.completed)
-                } else if (card.groupId == selected.groupId) cards[i] = card.copy(watched = watched)
+                if (card.encodingId == encoding) {
+                    cards[i] = card.copy(watched = watched, position = resume.first, completed = resume.second)
+                } else if (card.groupId == groupId) cards[i] = card.copy(watched = watched)
             }
             reconcileWall()
         }
@@ -413,7 +437,8 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {
             try {
                 val (states, overview) = withContext(Dispatchers.IO) {
-                    val states = library.changeLists(targets.map { it.video.fileId }, edits)
+                    val origins = targets.associate { it.video.fileId to it.video.rowId }
+                    val states = library.changeLists(origins.keys, edits, origins)
                     app.enqueueSync()
                     states to library.favorites()
                 }
@@ -421,6 +446,9 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
                     val old = cards[index]
                     val saved = states[old.groupId] ?: continue
                     cards[index] = old.copy(listIds = saved)
+                }
+                playback?.review?.let { old ->
+                    states[old.groupId]?.let { playback = playback?.copy(review = old.copy(listIds = it)) }
                 }
                 favorites = overview
                 saving = null
@@ -430,22 +458,50 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
                     edits == mapOf(DEFAULT_LIST to true) -> "已加入默认收藏"
                     else -> "收藏夹已更新"
                 })
-            } catch (_: IllegalArgumentException) {
+            } catch (failure: IllegalArgumentException) {
+                TatoDiagnostics.error("library.favorites", "favorite selection changed", failure)
                 notice("收藏夹已更改，请重新选择")
                 saving = null
                 if (playback == null) reload()
             } catch (cancelled: CancellationException) {
                 throw cancelled
-            } catch (_: Exception) {
+            } catch (failure: Exception) {
+                TatoDiagnostics.error("library.favorites", "favorite update failed", failure)
                 saving = null
                 notice("收藏保存失败，请重试")
             }
         }
     }
 
+    private val pendingProofs = linkedMapOf<String, Video>()
+    private var fingerprintJob: Job? = null
+
     fun fingerprint(video: Video) {
-        viewModelScope.launch(Dispatchers.IO) {
-            library.storeFingerprints(app.media.cache.fingerprints(video))
+        pendingProofs[video.fileId] = video
+        if (fingerprintJob?.isActive == true) return
+        fingerprintJob = viewModelScope.launch {
+            var merged = false
+            while (pendingProofs.isNotEmpty()) {
+                // Neither the current clip nor a seek competes for the disk lock.
+                if (playback != null) {
+                    delay(500)
+                    continue
+                }
+                val (file, target) = pendingProofs.entries.first()
+                val job = currentCoroutineContext()
+                val proofs = withContext(Dispatchers.IO) {
+                    app.media.cache.fingerprints(target) { playback == null && job.isActive }
+                }
+                if (playback != null) continue
+                pendingProofs.remove(file)
+                if (proofs.isNotEmpty()) withContext(Dispatchers.IO) {
+                    val previous = library.encodingOf(file)
+                    library.storeFingerprints(proofs)
+                    if (previous != library.encodingOf(file) || proofs.any { it.type == "sha256" }) merged = true
+                    app.enqueueSync()
+                }
+            }
+            if (merged && playback == null) reload(restore = true)
         }
     }
 
@@ -462,6 +518,7 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
             } catch (failure: CancellationException) {
                 throw failure
             } catch (failure: Exception) {
+                TatoDiagnostics.error("library.task", "task failed title=$title", failure)
                 notice(when (failure) {
                     is BotFailure -> failure.message.orEmpty()
                     is SecurityException -> "读取权限已过期，请重新选择来源"
@@ -480,4 +537,4 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     }
 }
 
-data class QueueState(val index: Int, val continuous: Boolean)
+data class QueueState(val index: Int, val continuous: Boolean, val review: Card? = null)

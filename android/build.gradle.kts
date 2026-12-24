@@ -5,6 +5,7 @@ plugins {
 }
 
 val tatoJniDir = layout.buildDirectory.dir("generated/tatoSource/jniLibs")
+val isolatedAccount = providers.gradleProperty("isolatedAccount").isPresent
 
 android {
     namespace = "com.scholarpei.tatorecord"
@@ -13,7 +14,9 @@ android {
     ndkVersion = "27.0.12077973"
 
     defaultConfig {
-        applicationId = "com.scholarpei.tatorecord"
+        applicationId = if (isolatedAccount) "com.scholarpei.tatorecord.acceptance" else "com.scholarpei.tatorecord"
+        manifestPlaceholders["accountTarget"] = requireNotNull(applicationId)
+        manifestPlaceholders["appLabel"] = if (isolatedAccount) "映迹·登录验收" else "映迹"
         minSdk = 26
         targetSdk = 35
         versionCode = 3

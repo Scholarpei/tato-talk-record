@@ -57,6 +57,11 @@ class DeviceSecrets(context: Context) {
 }
 
 class RecordApp : Application() {
+    override fun onCreate() {
+        super.onCreate()
+        TatoDiagnostics.install(this)
+    }
+
     val library by lazy { Library(File(noBackupFilesDir, "library.sqlite").path) }
     val secrets by lazy { DeviceSecrets(this) }
     val tatoMedia by lazy { TatoPersonalMedia(this) }
@@ -70,7 +75,8 @@ class RecordApp : Application() {
             { account -> secrets.read(account)?.let { TatoBot(it) } },
             { video -> tatoMedia.poster(video) },
             { video -> tatoMedia.source(video) },
-            tatoMedia::readBlock
+            tatoMedia::readBlock,
+            tatoMedia::retainedSource
         )
     }
     val bridge by lazy {
@@ -123,7 +129,8 @@ class DirectoryWorker(context: Context, parameters: WorkerParameters) : Coroutin
             app.library.set("lastSync", System.currentTimeMillis().toString())
             app.library.set("syncError", "")
             Result.success()
-        } catch (_: Exception) {
+        } catch (failure: Exception) {
+            TatoDiagnostics.error("sync", "worker failed attempt=$runAttemptCount", failure)
             app.library.set("syncError", "同步尚未完成，请检查设备授权和网络")
             if (runAttemptCount < 4) Result.retry() else Result.failure()
         }

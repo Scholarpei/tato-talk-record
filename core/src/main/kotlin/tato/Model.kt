@@ -32,6 +32,9 @@ internal fun ByteArray.hex(): String = buildString(size * 2) {
     }
 }
 
+val String.isTatoAccount: Boolean get() = this == "tato" || startsWith("tato:")
+
+@OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
 @Serializable
 data class Video(
     val account: String,
@@ -52,7 +55,11 @@ data class Video(
     val mediaId: String = "",
     val thumbId: String = "",
     val post: String = "",
-    val unavailable: Boolean = false
+    val unavailable: Boolean = false,
+    // Tato's document date remains in version for v1 keys. The native reader
+    // separately supplies the version used by inputDocumentFileLocation.
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val referenceVersion: Int = 0
 ) {
     init {
         require(account.isNotBlank() && chat.isNotBlank() && message.isNotBlank())
@@ -61,13 +68,15 @@ data class Video(
     }
 
     val dialogId by lazy { digest(account, chat) }
+    val messageId by lazy { digest(account, chat, message) }
     val origin by lazy { digest(account, chat, message, slot.toString()) }
     val fileId by lazy {
         // Only a provider-scoped stable reference may identify a cross-chat file.
         val reference = mediaId.ifBlank { origin }
         // Device pickers may report duration only after the first local probe.
         val lengthHint = if (account == "share" && chat == "device") 0 else duration
-        digest(account, reference, version.toString(), size.toString(), lengthHint.toString())
+        val base = digest(account, reference, version.toString(), size.toString(), lengthHint.toString())
+        if (referenceVersion == 0) base else digest("reference-v2", base, referenceVersion.toString())
     }
     val rowId by lazy { digest(origin, fileId) }
     val ratio: Float
@@ -88,7 +97,8 @@ data class Card(
     val sources: Int,
     val tags: String,
     val groupId: String,
-    val playable: Boolean
+    val playable: Boolean,
+    val encodingId: String = video.fileId
 ) {
     val favorite: Boolean get() = listIds.isNotEmpty()
     val progress: Float get() = when {
@@ -120,8 +130,22 @@ data class Browse(
     val listId: String = "",
     // Keep the serialized key of existing date anchors when no extra filter is set.
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
-    val watched: Boolean? = null
+    val watched: Boolean? = null,
+    // Source diagnostics can still request raw rows. Dialog walls group each
+    // content separately in each dialog, including when multiple are selected.
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val byDialog: Boolean = false
 ) {
+    companion object {
+        fun dialog(id: String) = Browse(dialogs = setOf(id), byDialog = true)
+    }
+
+    fun cardKey(card: Card): String = when {
+        originalMessages -> card.video.rowId
+        byDialog -> card.video.dialogId + card.groupId
+        else -> card.groupId
+    }
+
     val watchFilter: Filter get() = when (filter) {
         Filter.SEEN, Filter.FRESH -> filter
         else -> when (watched) {
@@ -141,7 +165,7 @@ data class Browse(
 
     fun clearFilters() = Browse(
         filter = if (filter == Filter.FRESH || filter == Filter.SEEN) Filter.ALL else filter,
-        dialogs = dialogs, originalMessages = originalMessages, listId = listId
+        dialogs = dialogs, originalMessages = originalMessages, listId = listId, byDialog = byDialog
     )
 
     /** Reconcile membership only when returning to the wall, keeping the playing queue stable. */
@@ -160,7 +184,7 @@ data class Browse(
     }
 }
 
-data class Dialog(val id: String, val title: String, val total: Int, val fresh: Int)
+data class Dialog(val id: String, val title: String, val total: Int, val fresh: Int, val origins: Int = total)
 @Serializable
 data class PageKey(val sortValue: Long, val id: String)
 data class CardPage(val items: List<Card>, val next: PageKey?)
@@ -169,6 +193,33 @@ enum class ViewMode { SMART, MOTION }
 enum class Action {
     WATCH, RESET, DISLIKE, UNDO_DISLIKE, FAVORITE, LATER, TAGS, PROGRESS, MERGE, SEPARATE
 }
+
+/** The relation's sharing scope. FILE means one encoding can be played from
+ * either side. CONTENT means different encodings share content-level state. */
+@Serializable
+enum class RelationKind { FILE, CONTENT }
+
+data class RelationEvidence(
+    val first: String,
+    val second: String,
+    val linked: Boolean,
+    val reason: String,
+    val kind: RelationKind,
+    val operation: String,
+    val recordedAt: Long,
+    val algorithm: String,
+    val account: String,
+    val blockedBy: String = ""
+)
+
+data class IdentityConflict(
+    val id: String,
+    val first: String,
+    val second: String,
+    val description: String,
+    val operation: String,
+    val blockedBy: String
+)
 
 @Serializable
 data class Event(
@@ -183,7 +234,11 @@ data class Event(
     val elapsed: Long = 0,
     val completed: Boolean = false,
     val origin: String = "",
-    val threshold: Long = 0
+    val threshold: Long = 0,
+    val relation: RelationKind = RelationKind.CONTENT,
+    val algorithm: String = "",
+    val batch: String = "",
+    val evidenceRows: List<String> = emptyList()
 )
 
 @Serializable

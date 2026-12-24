@@ -133,6 +133,11 @@ class Bridge(
     }
 
     private fun read(lease: Lease, offset: Long): Chunk {
+        if (lease.source == "cache:") {
+            lease.ticket.checkActive()
+            return cache.cached(lease.video, offset)?.takeIf { it.total == lease.video.size }
+                ?: throw IOException("本地视频缓存已失效")
+        }
         if (!lease.personal) {
             return cache.read(lease.video, lease.source, offset, lease.ticket)
         }

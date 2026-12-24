@@ -54,10 +54,11 @@ data class TatoDialog(
     val title: String,
     val topMessage: Long,
     val unread: Int,
-    val avatarKey: String
+    val avatarKey: String,
+    val account: String = "tato"
 ) {
-    val key: String get() = "$peerType:$peerId"
-    val dialogId: String by lazy { digest("tato", "${peerType}_$peerId") }
+    val key: String get() = if (account == "tato") "$peerType:$peerId" else "$account:$peerType:$peerId"
+    val dialogId: String by lazy { digest(account, "${peerType}_$peerId") }
     val typeLabel: String
         get() = when (peerType) {
             "channel" -> "频道或超级群"
@@ -76,34 +77,53 @@ object TatoAvatarCache {
     private fun directory(context: Context) =
         File(context.cacheDir, "tato-avatars").also { it.mkdirs() }
 
+    fun upgrade(context: Context, account: String) {
+        val prefs = preferences(context)
+        val editor = prefs.edit()
+        for ((_, raw) in prefs.all) {
+            val fields = (raw as? String)?.split('|') ?: continue
+            if (fields.size != 3 || fields.last().isBlank()) continue
+            val key = digest(account, fields[0] + "_" + fields[1])
+            if (!prefs.contains(key)) editor.putString(key, "$account|$raw")
+            val from = File(directory(context), fields.last() + ".img")
+            val to = File(directory(context), digest(account, fields.last()) + ".img")
+            if (from.isFile && !to.exists()) runCatching { from.copyTo(to) }
+        }
+        check(editor.commit())
+    }
+
     fun remember(context: Context, dialog: TatoDialog) {
-        val dialogId = digest("tato", "${dialog.peerType}_${dialog.peerId}")
-        val value = listOf(dialog.peerType, dialog.peerId.toString(), dialog.avatarKey)
+        val dialogId = dialog.dialogId
+        val value = listOf(dialog.account, dialog.peerType, dialog.peerId.toString(), dialog.avatarKey)
             .joinToString("|")
         preferences(context).edit().putString(dialogId, value).apply()
     }
 
     private fun descriptor(context: Context, dialogId: String): List<String>? {
         val value = preferences(context).getString(dialogId, null) ?: return null
-        val parts = value.split('|', limit = 3)
-        if (parts.size != 3 || parts[2].isBlank()) return null
+        val parts = value.split('|', limit = 4)
+        if (parts.size == 3 && parts[2].isNotBlank()) return listOf("tato") + parts
+        if (parts.size != 4 || parts[3].isBlank()) return null
         return parts
     }
 
     fun cached(context: Context, dialogId: String): File? {
-        val key = descriptor(context, dialogId)?.get(2) ?: return null
+        val parts = descriptor(context, dialogId) ?: return null
+        val key = if (parts[0] == "tato") parts[3] else digest(parts[0], parts[3])
         return File(directory(context), "$key.img").takeIf { it.length() > 0L }
     }
 
     suspend fun ensure(context: Context, dialogId: String): File? = withContext(Dispatchers.IO) {
         cached(context, dialogId)?.let { return@withContext it }
         val parts = descriptor(context, dialogId) ?: return@withContext null
-        val peerId = parts[1].toLongOrNull() ?: return@withContext null
-        val output = File(directory(context), "${parts[2]}.img")
+        val peerId = parts[2].toLongOrNull() ?: return@withContext null
+        val app = context.applicationContext as RecordApp
+        if (parts[0] != app.tatoMedia.ensureAccount()) return@withContext null
+        val output = File(directory(context), digest(parts[0], parts[3]) + ".img")
         runCatching {
             NativeTatoSource().avatar(
                 File(context.noBackupFilesDir, "tato-source"),
-                parts[0],
+                parts[0], parts[1],
                 peerId,
                 output
             ).ok
@@ -144,6 +164,34 @@ internal data class NativeHistory(
     val scanned: Int
 )
 
+/** Page boundaries only identify candidates. Retirement always requires an
+ * authoritative lookup, including a live same-dialog control for empty replies. */
+private const val PAGE_SIZE = 200
+
+internal fun reconcileTato(
+    library: Library,
+    dialog: TatoDialog,
+    firstPage: NativeHistory? = null,
+    observed: Set<String> = requireNotNull(firstPage).videos.mapTo(hashSetOf()) { it.video.message },
+    verify: (Video, Video?) -> Boolean
+): Int {
+    val rows = library.activeTato(
+        "${dialog.peerType}_${dialog.peerId}", dialog.account,
+        limit = if (firstPage == null) -1 else PAGE_SIZE
+    )
+    val witness = rows.firstOrNull { it.message in observed }
+    // Deleting the very first message in a small group moves the oldest id
+    // forward. A short page can also be truncated, so verify each gap, with a
+    // bounded number of point requests on the incremental path.
+    val candidates = rows.asSequence().filter { video ->
+        video.message !in observed && (firstPage == null || firstPage.scanned < PAGE_SIZE ||
+            (video.message.toLongOrNull() ?: 0) >= firstPage.oldestId)
+    }
+    val checks = if (firstPage != null) candidates.take(8) else candidates
+    val missing = checks.filter { verify(it, witness) }.toList()
+    return if (missing.isEmpty()) 0 else library.retire(missing)
+}
+
 internal data class ScanCursor(
     val highWatermark: Long = 0,
     val pendingHigh: Long = 0,
@@ -168,6 +216,17 @@ internal fun ScanCursor.afterUpdate(page: NativeHistory): ScanCursor {
 internal class ScanStore(context: Context, name: String = "tato-scan-state-v1") {
     private val preferences =
         context.getSharedPreferences(name, Context.MODE_PRIVATE)
+
+    fun upgrade(account: String) {
+        val editor = preferences.edit()
+        val legacyKey = Regex("(chat|channel|user):[0-9]+")
+        for ((key, value) in preferences.all) {
+            if (legacyKey.matches(key) && value is String && !preferences.contains("$account:$key")) {
+                editor.putString("$account:$key", value)
+            }
+        }
+        check(editor.commit())
+    }
 
     fun keys(): Set<String> = preferences.all.keys.toSet()
 
@@ -238,7 +297,8 @@ class TatoSourceViewModel(application: Application) : AndroidViewModel(applicati
         dialogsJob = viewModelScope.launch {
             try {
                 val loadedDialogs = withContext(Dispatchers.IO) {
-                    parseDialogs(native.dialogs(configDir))
+                    val account = getApplication<RecordApp>().tatoMedia.ensureAccount() ?: throw SourceFailure("SESSION_MISSING")
+                    parseDialogs(native.dialogs(configDir)).also { rows -> check(rows.all { it.account == account }) }
                 }.sortedByDescending { it.topMessage }
                 loadedDialogs.forEach { dialog ->
                     TatoAvatarCache.remember(getApplication(), dialog)
@@ -251,10 +311,13 @@ class TatoSourceViewModel(application: Application) : AndroidViewModel(applicati
             } catch (failure: CancellationException) {
                 throw failure
             } catch (failure: SourceFailure) {
+                TatoDiagnostics.error("source.load", "source failure code=${failure.code}", failure)
                 error = message(failure.code)
-            } catch (_: UnsatisfiedLinkError) {
+            } catch (failure: UnsatisfiedLinkError) {
+                TatoDiagnostics.error("source.load", "native library unavailable", failure)
                 error = "当前安装包不含 Tato 来源库"
-            } catch (_: Exception) {
+            } catch (failure: Exception) {
+                TatoDiagnostics.error("source.load", "dialog loading failed", failure)
                 error = "无法读取 Tato 对话，请检查网络后重试"
             } finally {
                 busy = false
@@ -295,12 +358,17 @@ class TatoSourceViewModel(application: Application) : AndroidViewModel(applicati
                         while (currentCoroutineContext().isActive && pages < MAX_PAGES_PER_RUN) {
                             status = "正在更新 ${dialog.title} · 新消息"
                             val page = withContext(Dispatchers.IO) {
-                                parseHistory(native.history(configDir, dialog, offset, PAGE_SIZE))
+                                parseHistory(native.history(configDir, dialog, offset, PAGE_SIZE), dialog.account)
                             }
                             currentCoroutineContext().ensureActive()
                             val next = cursor.afterUpdate(page)
                             scanned += page.scanned
                             added += withContext(Dispatchers.IO) { app.library.ingest(page.videos) }
+                            if (offset == 0L) {
+                                retired += withContext(Dispatchers.IO) {
+                                    reconcileTato(app.library, dialog, page, verify = app.tatoMedia::confirmedMissing)
+                                }
+                            }
                             cursor = next.copy(lastSyncAt = now)
                             scanStore.save(dialog.key, cursor)
                             pages++
@@ -329,7 +397,7 @@ class TatoSourceViewModel(application: Application) : AndroidViewModel(applicati
                         while (currentCoroutineContext().isActive && pages < MAX_PAGES_PER_RUN) {
                             status = "正在校验 ${dialog.title} · 已扫描 $scanned 条"
                             val page = withContext(Dispatchers.IO) {
-                                parseHistory(native.history(configDir, dialog, offset, PAGE_SIZE))
+                                parseHistory(native.history(configDir, dialog, offset, PAGE_SIZE), dialog.account)
                             }
                             currentCoroutineContext().ensureActive()
                             if (page.scanned == 0) {
@@ -357,12 +425,8 @@ class TatoSourceViewModel(application: Application) : AndroidViewModel(applicati
                                 lastDeepAt = now
                             )
                             scanStore.save(dialog.key, cursor)
-                            val chat = "${dialog.peerType}_${dialog.peerId}"
-                            val missing = app.library.activeTato(chat)
-                                .filter { it.message !in cursor.deepVideoMessages }
                             retired += withContext(Dispatchers.IO) {
-                                val inaccessible = missing.filter { app.tatoMedia.confirmedMissing(it) }
-                                if (inaccessible.isEmpty()) 0 else app.library.retire(inaccessible)
+                                reconcileTato(app.library, dialog, observed = seen, verify = app.tatoMedia::confirmedMissing)
                             }
                         } else if (pages >= MAX_PAGES_PER_RUN) {
                             incomplete = true
@@ -374,18 +438,21 @@ class TatoSourceViewModel(application: Application) : AndroidViewModel(applicati
                 app.enqueueSync()
                 status = if (incomplete) "本轮同步暂停：扫描 $scanned 条，新增或更新 $added 个视频"
                 else "同步完成：扫描 $scanned 条，新增或更新 $added 个视频" +
-                    if (retired > 0) "，移出 $retired 个失效来源" else ""
+                    if (retired > 0) "，已保留 $retired 条失效消息的记录" else ""
                 if (added > 0 || retired > 0) owner.reload(Browse(), true)
                 owner.notice(status)
             } catch (_: CancellationException) {
                 status = "同步已停止，当前进度已保存"
             } catch (failure: SourceFailure) {
+                TatoDiagnostics.error("source.sync", "source failure code=${failure.code}", failure)
                 error = message(failure.code)
                 status = "同步已暂停，当前进度已保存"
-            } catch (_: UnsatisfiedLinkError) {
+            } catch (failure: UnsatisfiedLinkError) {
+                TatoDiagnostics.error("source.sync", "native library unavailable", failure)
                 error = "当前安装包不含 Tato 来源库"
                 status = "同步已暂停"
-            } catch (_: Exception) {
+            } catch (failure: Exception) {
+                TatoDiagnostics.error("source.sync", "history sync failed", failure)
                 error = "历史读取中断，已经保存的条目不会丢失"
                 status = "同步已暂停，当前进度已保存"
             } finally {
@@ -413,7 +480,6 @@ class TatoSourceViewModel(application: Application) : AndroidViewModel(applicati
     companion object {
         // messages.getHistory has used 200-message pages throughout the upstream
         // client. The native source clamps to the same protocol-verified limit.
-        private const val PAGE_SIZE = 200
         private const val MAX_PAGES_PER_RUN = 1000
         private const val DEEP_SCAN_INTERVAL = 7L * 24 * 60 * 60 * 1000
     }
@@ -431,13 +497,14 @@ class TatoSourceViewModel(application: Application) : AndroidViewModel(applicati
                     title = row.optString("title"),
                     topMessage = row.optLong("top_message"),
                     unread = row.optInt("unread"),
-                    avatarKey = row.optString("avatar_key")
+                    avatarKey = row.optString("avatar_key"),
+                    account = row.getString("account")
                 ))
             }
         }
     }
 
-    internal fun parseHistory(raw: String): NativeHistory {
+    internal fun parseHistory(raw: String, account: String? = null): NativeHistory {
         val root = JSONObject(raw)
         if (!root.optBoolean("ok")) throw SourceFailure(root.optString("code"))
         val rows = root.optJSONArray("videos")
@@ -452,7 +519,9 @@ class TatoSourceViewModel(application: Application) : AndroidViewModel(applicati
                     sent = row.optLong("sent"),
                     slot = row.optInt("slot"),
                     version = row.optLong("version"),
-                    edited = row.optLong("edited"),
+                    edited = row.optLong("edited", row.optLong("sent")),
+                    referenceVersion = row.optInt("reference_version"),
+                    unavailable = row.optBoolean("unavailable"),
                     caption = row.optString("caption"),
                     fileName = row.optString("file_name"),
                     sender = row.optString("sender"),
@@ -463,6 +532,7 @@ class TatoSourceViewModel(application: Application) : AndroidViewModel(applicati
                     mediaId = row.optString("media_id"),
                     thumbId = row.optString("thumb_id")
                 )
+                check(account == null || account == video.account)
                 add(Item(video))
             }
         }

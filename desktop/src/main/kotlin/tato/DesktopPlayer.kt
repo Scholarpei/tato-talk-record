@@ -32,23 +32,24 @@ fun DesktopPlayer(vm: DesktopLibrary) {
     var speed by remember { mutableFloatStateOf(1f) }
 
     LaunchedEffect(video.rowId, retry) {
-        val session = vm.library.session(video, (vm.library.setting("seconds")?.toLongOrNull() ?: 5) * 1000)
+        var session: WatchSession? = null
         var player: Mpv? = null
         var resource: Bridge.Lease? = null
         var lastSaved = 0L
         var seen = card.watched
         fun save(end: Boolean = false) {
-            val event = session.checkpoint(end) ?: return
+            val event = session?.checkpoint(end) ?: return
             vm.library.record(event)
-            seen = vm.library.watched(video.fileId)
+            seen = vm.library.watched(event.file)
+            val resume = vm.library.playhead(event.file)
             if (card.watched != seen) vm.refreshDialogs()
             for (i in vm.cards.indices) {
                 val existing = vm.cards[i]
-                if (existing.video.fileId == video.fileId) {
-                    vm.cards[i] = existing.copy(watched = seen, position = event.position, completed = end)
+                if (existing.encodingId == card.encodingId) {
+                    vm.cards[i] = existing.copy(watched = seen, position = resume.first, completed = resume.second)
                 } else if (existing.groupId == card.groupId) vm.cards[i] = existing.copy(watched = seen)
             }
-            lastSaved = session.elapsed
+            lastSaved = event.elapsed
         }
         try {
             vm.playbackError = ""
@@ -58,8 +59,9 @@ fun DesktopPlayer(vm: DesktopLibrary) {
                 vm.playbackError = "此设备没有可用的播放来源"
                 return@LaunchedEffect
             }
+            session = vm.library.session(source.first, (vm.library.setting("seconds")?.toLongOrNull() ?: 5) * 1000)
             val path = if (source.second.startsWith("https://")) {
-                vm.store.bridge.lease(video, source.second).also { resource = it }.url
+                vm.store.bridge.lease(source.first, source.second).also { resource = it }.url
             } else source.second
             val dll = vm.store.mpvPath() ?: error("请选择 libmpv")
             val native = Mpv(dll, Native.getComponentID(canvas))

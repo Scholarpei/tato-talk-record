@@ -50,6 +50,12 @@ internal class Sql(path: String) : AutoCloseable {
         }
     }
 
+    fun scan(sql: String, vararg args: Any?, visit: SQLiteStatement.() -> Boolean) {
+        prepared(sql, args) { statement ->
+            while (statement.step() && statement.visit()) { /* stream until the limit */ }
+        }
+    }
+
     fun string(sql: String, vararg args: Any?): String? =
         rows(sql, *args) { if (isNull(0)) null else getText(0) }.firstOrNull()
 
@@ -78,11 +84,20 @@ internal class Sql(path: String) : AutoCloseable {
     }
 
     init {
+        try {
+            migrate()
+        } catch (failure: Throwable) {
+            close()
+            throw failure
+        }
+    }
+
+    private fun migrate() {
         exec("PRAGMA busy_timeout=5000")
         exec("PRAGMA journal_mode=WAL")
         exec("PRAGMA foreign_keys=ON")
         val version = number("PRAGMA user_version").toInt()
-        require(version in 0..4) { "请更新客户端后再打开此版本的目录" }
+        require(version in 0..6) { "请更新客户端后再打开此版本的目录" }
         if (version < 2) transaction {
             if (version == 0) for (statement in schema) exec(statement)
             exec("CREATE TABLE lists(id TEXT PRIMARY KEY,title TEXT NOT NULL,deleted INTEGER NOT NULL)")
@@ -104,6 +119,62 @@ internal class Sql(path: String) : AutoCloseable {
             rows("SELECT id FROM lists WHERE deleted=1") { getText(0) }.forEach(::reconcileDeletedList)
             exec("PRAGMA user_version=4")
         }
+        if (version < 6) transaction {
+            migrateIdentity()
+            exec("PRAGMA user_version=6")
+        }
+    }
+
+    private fun addColumns(table: String, vararg declarations: String) {
+        val columns = rows("PRAGMA table_info($table)") { getText(1) }.toSet()
+        for (column in declarations) {
+            if (column.substringBefore(' ') !in columns) exec("ALTER TABLE $table ADD COLUMN $column")
+        }
+    }
+
+    private fun migrateIdentity() {
+        addColumns("files",
+            "account TEXT NOT NULL DEFAULT ''", "media_id TEXT NOT NULL DEFAULT ''",
+            "bytes INTEGER NOT NULL DEFAULT 0", "duration INTEGER NOT NULL DEFAULT 0",
+            "encoding TEXT NOT NULL DEFAULT ''", "playhead TEXT NOT NULL DEFAULT ''")
+        exec("""UPDATE files SET encoding=id,playhead=id,
+            (account,media_id,bytes,duration) = (
+                SELECT json_extract(video,'$.account'),COALESCE(json_extract(video,'$.mediaId'),''),size,duration
+                FROM clips WHERE file=files.id ORDER BY active DESC,sent DESC,id DESC LIMIT 1
+            ) WHERE EXISTS(SELECT 1 FROM clips WHERE file=files.id)""")
+        exec("CREATE INDEX IF NOT EXISTS file_encoding ON files(encoding,id)")
+        exec("CREATE INDEX IF NOT EXISTS file_reference ON files(account,media_id,id) WHERE media_id<>''")
+        exec("CREATE INDEX IF NOT EXISTS file_metadata ON files(account,bytes,duration,id) WHERE bytes>0 AND duration>0")
+        exec("CREATE INDEX IF NOT EXISTS replaced_clips ON clips(origin,file) WHERE active=0")
+        addColumns("state", "session_order INTEGER NOT NULL DEFAULT 0")
+        addColumns("relations",
+            "kind TEXT NOT NULL DEFAULT 'content'", "operation TEXT NOT NULL DEFAULT ''",
+            "recorded_at INTEGER NOT NULL DEFAULT 0", "algorithm TEXT NOT NULL DEFAULT ''",
+            "blocked_by TEXT NOT NULL DEFAULT ''")
+        exec("""CREATE TABLE IF NOT EXISTS identity_conflicts(
+            id TEXT PRIMARY KEY, first TEXT NOT NULL, second TEXT NOT NULL, description TEXT NOT NULL
+        )""")
+        addColumns("identity_conflicts", "operation TEXT NOT NULL DEFAULT ''", "blocked_by TEXT NOT NULL DEFAULT ''")
+        exec("CREATE INDEX IF NOT EXISTS relations_second ON relations(second,first)")
+        exec("CREATE TABLE IF NOT EXISTS aliases(legacy TEXT PRIMARY KEY,canonical TEXT NOT NULL)")
+        addColumns("fingerprints",
+            "operation TEXT NOT NULL DEFAULT ''", "observed INTEGER NOT NULL DEFAULT 0",
+            "origin TEXT NOT NULL DEFAULT ''")
+        exec("CREATE INDEX IF NOT EXISTS proof_matches ON fingerprints(type,value,file)")
+        exec("DROP INDEX IF EXISTS fingerprint_value")
+        exec("""CREATE VIEW IF NOT EXISTS visible_files AS
+            SELECT * FROM files WHERE (account<>'tato' AND account NOT LIKE 'tato:%')
+                OR account=COALESCE((SELECT value FROM settings WHERE key='visible_tato'),account)""")
+        exec("DROP VIEW saved")
+        exec("""CREATE VIEW saved AS
+            SELECT f.cluster AS cluster,s.list AS list FROM saves s
+            JOIN lists l ON s.list=l.id JOIN visible_files f ON s.file=f.id WHERE l.deleted=0""")
+        // Backfill the projections, never re-encode old envelopes or create new operations.
+        rows("SELECT DISTINCT entity FROM log WHERE type='fingerprint'") { getText(0) }
+            .forEach(::replayFingerprints)
+        rows("""SELECT DISTINCT entity FROM log WHERE type='event'
+            AND json_extract(data,'$.action')='PROGRESS'""") { getText(0) }.forEach(::refreshFile)
+        refreshRelations()
     }
 
     override fun close() {
