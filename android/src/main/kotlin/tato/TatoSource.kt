@@ -277,6 +277,8 @@ class TatoSourceViewModel(application: Application) : AndroidViewModel(applicati
         private set
     var status by mutableStateOf("")
         private set
+    var updating by mutableStateOf<String?>(null)
+        private set
 
     var tasks by mutableStateOf<Map<String, CatalogTask>>(emptyMap())
         private set
@@ -287,6 +289,7 @@ class TatoSourceViewModel(application: Application) : AndroidViewModel(applicati
         }
     }, app.tatoMedia::confirmedMissing)
     private var requested: Browse? = null
+    private var pendingUpdate: Pair<String, Long>? = null
 
     fun loadDialogs(owner: LibraryViewModel, automatic: Boolean = false) {
         if (dialogsJob?.isActive == true || loaded) return
@@ -299,7 +302,8 @@ class TatoSourceViewModel(application: Application) : AndroidViewModel(applicati
                 val saved = withContext(Dispatchers.IO) { app.library.catalogTasks(account) }
                 tasks = saved.associateBy { it.dialog }
                 val legacy = scanStore.keys().filter { it.startsWith("$account:") }.toSet()
-                if (automatic && saved.none { it.state != ScanState.STOPPED } && legacy.isEmpty()) return@launch
+                if (automatic && pendingUpdate == null &&
+                    saved.none { it.state != ScanState.STOPPED } && legacy.isEmpty()) return@launch
                 val rows = withContext(Dispatchers.IO) {
                     parseDialogs(native.dialogs(configDir)).also { list -> check(list.all { it.account == account }) }
                 }.sortedByDescending { it.topMessage }
@@ -319,10 +323,20 @@ class TatoSourceViewModel(application: Application) : AndroidViewModel(applicati
                 }
                 if (resume.isNotEmpty()) sync(owner, resume)
                 requested?.let { prioritize(owner, it) }
+                pendingUpdate?.let { (id, latest) ->
+                    pendingUpdate = null
+                    val target = rows.firstOrNull { it.dialogId == id }
+                    if (target == null) owner.notice("这个对话不是 Tato 对话，无法在线更新")
+                    else startUpdate(owner, target, latest)
+                }
             } catch (failure: CancellationException) {
                 throw failure
             } catch (failure: SourceFailure) {
                 error = message(failure.code)
+                if (pendingUpdate != null) {
+                    pendingUpdate = null
+                    owner.notice(error)
+                }
                 tasks.values.filter { it.runnable || it.state == ScanState.COMPLETE }.forEach {
                     update(withContext(Dispatchers.IO) {
                         scanFailure(app.library, it, failure.code, System.currentTimeMillis())
@@ -330,12 +344,38 @@ class TatoSourceViewModel(application: Application) : AndroidViewModel(applicati
                 }
             } catch (_: UnsatisfiedLinkError) {
                 error = "当前安装包不含 Tato 来源库"
+                if (pendingUpdate != null) {
+                    pendingUpdate = null
+                    owner.notice(error)
+                }
             } catch (_: Exception) {
                 error = "无法读取 Tato 对话，请检查网络后重试"
+                if (pendingUpdate != null) {
+                    pendingUpdate = null
+                    owner.notice(error)
+                }
             } finally {
                 busy = scanJob?.isActive == true
             }
         }
+    }
+
+    fun updateDialog(owner: LibraryViewModel, dialog: Dialog) {
+        val target = dialogs.firstOrNull { it.dialogId == dialog.id }
+        if (target == null) {
+            if (loaded) owner.notice("这个对话不是 Tato 对话，无法在线更新")
+            else {
+                pendingUpdate = dialog.id to dialog.latest
+                loadDialogs(owner)
+            }
+            return
+        }
+        startUpdate(owner, target, dialog.latest)
+    }
+
+    private fun startUpdate(owner: LibraryViewModel, dialog: TatoDialog, latest: Long) {
+        updating = dialog.dialogId
+        sync(owner, listOf(dialog), days = updateDays(latest, System.currentTimeMillis()))
     }
 
     private fun update(task: CatalogTask) {
@@ -427,7 +467,18 @@ class TatoSourceViewModel(application: Application) : AndroidViewModel(applicati
             } catch (_: Exception) {
                 error = "本地保存中断，请重试"
             } finally {
+                val quick = updating
                 busy = false
+                updating = null
+                if (quick != null) {
+                    owner.notice(if (error.isNotBlank()) error else when (tasks[quick]?.state) {
+                        ScanState.OFFLINE -> "网络不可用，稍后可重试"
+                        ScanState.AUTH -> "需要重新登录 Tato"
+                        ScanState.FAILED -> "更新未完成，请稍后重试"
+                        ScanState.PAUSED, ScanState.STOPPED -> "更新已暂停"
+                        else -> if (added > 0) "对话已更新，新增 $added 条出处" else "对话已是最新"
+                    })
+                }
             }
         }
     }
@@ -450,6 +501,8 @@ class TatoSourceViewModel(application: Application) : AndroidViewModel(applicati
         busy = false
         error = ""
         status = ""
+        updating = null
+        pendingUpdate = null
     }
 
     internal fun parseDialogs(raw: String): List<TatoDialog> {

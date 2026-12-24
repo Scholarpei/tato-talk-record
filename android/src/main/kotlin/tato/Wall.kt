@@ -36,6 +36,12 @@ import kotlin.math.abs
 fun dateLabel(time: Long): String = if (time == 0L) "未知日期" else
     Instant.ofEpochMilli(time).atZone(ZoneId.systemDefault()).format(DateTimeFormatter.ofPattern("yyyy 年 M 月 d 日"))
 
+fun updateTimeLabel(time: Long): String = if (time == 0L) "尚未索引" else {
+    val zoned = Instant.ofEpochMilli(time).atZone(ZoneId.systemDefault())
+    val pattern = if (zoned.year == LocalDate.now().year) "M 月 d 日 HH:mm" else "yyyy 年 M 月 d 日 HH:mm"
+    zoned.format(DateTimeFormatter.ofPattern(pattern))
+}
+
 @OptIn(ExperimentalFoundationApi::class, ExperimentalMaterial3Api::class)
 @Composable
 fun Wall(vm: LibraryViewModel, grid: LazyStaggeredGridState, saved: Boolean, covered: Boolean, open: (String) -> Unit) {
@@ -160,7 +166,7 @@ fun Wall(vm: LibraryViewModel, grid: LazyStaggeredGridState, saved: Boolean, cov
                 }
                 Tool(Icons.Outlined.Tune, "筛选", if (query.watched != null) Aqua else Ink) { filterSheet = true }
                 if (saved) Tool(Icons.Outlined.CreateNewFolder, "管理收藏夹", Aqua) { vm.manageLists = true }
-                else Tool(Icons.Outlined.Add, "添加来源", Aqua) { open("source") }
+                else Tool(Icons.Outlined.Add, "添加 Tato 对话", Aqua) { open("add") }
             }
         }
 

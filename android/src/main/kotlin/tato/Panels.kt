@@ -24,6 +24,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.viewmodel.compose.viewModel
 import java.util.UUID
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
@@ -72,7 +73,7 @@ fun Option(icon: ImageVector, label: String, note: String = "", selected: Boolea
 fun Description(text: String) = Text(text, color = Hint, style = MaterialTheme.typography.bodySmall)
 
 @Composable
-fun SourceSheet(vm: LibraryViewModel, openLogin: () -> Unit, close: () -> Unit) {
+fun SourceSheet(vm: LibraryViewModel, openLogin: () -> Unit, openTato: () -> Unit, close: () -> Unit) {
     var scope by remember { mutableStateOf("personal") }
     var token by remember { mutableStateOf("") }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -87,10 +88,12 @@ fun SourceSheet(vm: LibraryViewModel, openLogin: () -> Unit, close: () -> Unit) 
         close()
     }
     Panel("添加来源", close) {
-        Text("Tato 个人账号", color = Aqua)
-        Option(Icons.Outlined.AccountCircle, "连接 Tato 邮箱账号", "在手机内登录并保存会话，不依赖电脑") {
+        Text("Tato 账号", color = Aqua)
+        Option(Icons.Outlined.AccountCircle,
+            if (vm.tatoAuthorized) "选择 Tato 对话" else "Tato 邮箱登录",
+            if (vm.tatoAuthorized) "本机会话已保存，直接选择要读取的对话" else "在手机内登录并保存会话，不依赖电脑") {
             close()
-            openLogin()
+            if (vm.tatoAuthorized) openTato() else openLogin()
         }
         HorizontalDivider(color = Layer)
         Spacer(Modifier.height(8.dp))
@@ -150,6 +153,7 @@ fun ImportSheet(vm: LibraryViewModel, preview: ImportPreview, done: () -> Unit) 
 fun DialogsScreen(vm: LibraryViewModel, open: (Browse) -> Unit, add: () -> Unit) {
     LaunchedEffect(Unit) { vm.refreshDialogs() }
     val context = LocalContext.current
+    val source = viewModel<TatoSourceViewModel>()
     var search by remember { mutableStateOf("") }
     var editing by remember { mutableStateOf<Folder?>(null) }
     Column(Modifier.fillMaxSize().padding(horizontal = 18.dp)) {
@@ -158,7 +162,7 @@ fun DialogsScreen(vm: LibraryViewModel, open: (Browse) -> Unit, add: () -> Unit)
             Tool(Icons.Outlined.CreateNewFolder, "新建分组") {
                 editing = Folder(UUID.randomUUID().toString(), "", emptySet())
             }
-            Tool(Icons.Outlined.Add, "添加来源", Aqua, add)
+            Tool(Icons.Outlined.Add, "添加 Tato 对话", Aqua, add)
         }
         OutlinedTextField(search, { search = it }, singleLine = true, modifier = Modifier.fillMaxWidth(),
             placeholder = { Text("搜索对话或分组") }, leadingIcon = { Icon(Icons.Outlined.Search, null, tint = Hint) })
@@ -184,11 +188,23 @@ fun DialogsScreen(vm: LibraryViewModel, open: (Browse) -> Unit, add: () -> Unit)
                     TatoAvatar(context, dialog.id, dialog.title)
                     Column(Modifier.weight(1f).padding(start = 15.dp)) {
                         Text(dialog.title, color = Ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        val seen = (dialog.total - dialog.fresh).coerceAtLeast(0)
                         Text(
-                            "未看 " + dialog.fresh + "  ·  已索引 " + dialog.total,
+                            "已看 $seen/${dialog.total} · " +
+                                if (dialog.latest > 0L) "更新至 " + updateTimeLabel(dialog.latest) else "尚未索引",
                             color = Hint,
-                            style = MaterialTheme.typography.bodySmall
+                            style = MaterialTheme.typography.bodySmall,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
                         )
+                    }
+                    IconButton(onClick = { source.updateDialog(vm, dialog) }, enabled = source.updating == null) {
+                        if (source.updating == dialog.id) {
+                            CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                        } else {
+                            Icon(Icons.Outlined.Refresh, "更新 " + dialog.title.ifBlank { "对话" },
+                                tint = Hint, modifier = Modifier.size(21.dp))
+                        }
                     }
                 }
             }

@@ -89,6 +89,9 @@ class RecordApp : Application() {
     val previewDir by lazy { File(cacheDir, "preview").also { it.mkdirs() } }
     val metered get() = getSystemService(ConnectivityManager::class.java).isActiveNetworkMetered
 
+    fun tatoAuthorized(): Boolean = library.setting("tatoSource") == "1" &&
+        File(noBackupFilesDir, "tato-source/authkey.bin").length() == 256L
+
     fun pairing(): Pairing? = secrets.read("sync")?.let { format.decodeFromString(it) }
 
     fun connect(pairing: Pairing) {

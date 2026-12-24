@@ -50,6 +50,13 @@ internal fun scanTarget(days: Int, now: Long, zone: ZoneId = ZoneId.systemDefaul
     return TimeRange(start, now)
 }
 
+internal fun updateDays(latest: Long, now: Long, zone: ZoneId = ZoneId.systemDefault()): Int {
+    if (latest <= 0L) return 30
+    val lastDay = java.time.Instant.ofEpochMilli(latest).atZone(zone).toLocalDate()
+    val today = java.time.Instant.ofEpochMilli(now).atZone(zone).toLocalDate()
+    return (java.time.temporal.ChronoUnit.DAYS.between(lastDay, today) + 1).toInt().coerceAtLeast(1)
+}
+
 internal fun Browse.dateRange(): TimeRange? =
     if (until == Long.MAX_VALUE) null else TimeRange(since, until)
 

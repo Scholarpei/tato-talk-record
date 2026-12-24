@@ -68,7 +68,8 @@ object CatalogImport {
         val report = read(java.security.DigestInputStream(input, sha), account, cancelled = cancelled) { page ->
             for ((video) in page) {
                 val previous = counts[video.dialogId]
-                counts[video.dialogId] = Dialog(video.dialogId, video.chatName, (previous?.total ?: 0) + 1, 0)
+                counts[video.dialogId] = Dialog(video.dialogId, video.chatName, (previous?.total ?: 0) + 1, 0,
+                    latest = maxOf(previous?.latest ?: 0L, video.sent))
             }
         }
         return SourceSummary(counts.values.toList(), report, sha.digest().hex())

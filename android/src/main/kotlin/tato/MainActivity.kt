@@ -118,7 +118,8 @@ fun RecordRoot(vm: LibraryViewModel) {
         source.prioritize(vm, vm.query)
     }
     var section by rememberSaveable { mutableStateOf(Section.WALL) }
-    var sheet by remember { mutableStateOf("") }
+    var sheet by rememberSaveable { mutableStateOf("") }
+    var addFlow by rememberSaveable { mutableStateOf(false) }
     val snack = remember { SnackbarHostState() }
     var previous by remember { mutableStateOf(Browse()) }
     val play = vm.playback
@@ -142,6 +143,14 @@ fun RecordRoot(vm: LibraryViewModel) {
     fun goWall(query: Browse) {
         vm.reload(query, true, restore = true)
         section = Section.WALL
+    }
+
+    fun openAdd() {
+        if (vm.tatoAuthorized) sheet = "tato-source"
+        else {
+            addFlow = true
+            sheet = "tato-login"
+        }
     }
 
     BackHandler(section != Section.WALL && play == null) {
@@ -179,8 +188,8 @@ fun RecordRoot(vm: LibraryViewModel) {
                 when (section) {
                     Section.WALL, Section.SAVED -> Wall(vm, grid, section == Section.SAVED,
                         covered = play != null || sheet.isNotEmpty() || vm.preview != null,
-                        open = { sheet = it })
-                    Section.CHATS -> DialogsScreen(vm, ::goWall) { sheet = "source" }
+                        open = { target -> if (target == "add") openAdd() else sheet = target })
+                    Section.CHATS -> DialogsScreen(vm, ::goWall, ::openAdd)
                     Section.SETTINGS -> SettingsScreen(vm, ::goWall) { sheet = it }
                 }
             }
@@ -192,8 +201,10 @@ fun RecordRoot(vm: LibraryViewModel) {
         SnackbarHost(snack, noticePosition)
     }
     when (sheet) {
-        "source" -> SourceSheet(vm, { sheet = "tato-login" }) { sheet = "" }
-        "tato-login" -> TatoLoginSheet(vm, { sheet = "tato-source" }) { sheet = "" }
+        "source" -> SourceSheet(vm, { sheet = "tato-login" }, { sheet = "tato-source" }) { sheet = "" }
+        "tato-login" -> TatoLoginSheet(vm, { sheet = "tato-source" },
+            { addFlow = false; sheet = "" },
+            afterLogin = if (addFlow) ({ addFlow = false; sheet = "tato-source" }) else null)
         "tato-source" -> TatoSourceSheet(vm) { sheet = "" }
         "sync" -> SyncSheet(vm) { sheet = "" }
         "settings" -> PlaybackSettings(vm) { sheet = "" }

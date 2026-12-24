@@ -1,5 +1,7 @@
 package tato
 
+import java.time.LocalDate
+import java.time.ZoneId
 import kotlinx.coroutines.runBlocking
 import kotlin.test.*
 
@@ -100,5 +102,14 @@ class IndexQueueTest {
             assertFalse(limited.needsLogin)
             assertEquals(42030, limited.retryAt)
         }
+    }
+
+    @Test fun updateDaysRoundsUpAcrossLocalMidnight() {
+        val zone = ZoneId.of("Asia/Shanghai")
+        val latest = LocalDate.of(2026, 12, 23).atTime(23, 0).atZone(zone).toInstant().toEpochMilli()
+        val now = LocalDate.of(2026, 12, 24).atTime(1, 0).atZone(zone).toInstant().toEpochMilli()
+        assertEquals(2, updateDays(latest, now, zone))
+        assertEquals(1, updateDays(now, now, zone))
+        assertEquals(30, updateDays(0L, now, zone))
     }
 }

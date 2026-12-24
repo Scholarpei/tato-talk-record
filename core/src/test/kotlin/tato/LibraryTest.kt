@@ -42,6 +42,7 @@ class LibraryTest {
         val undo = lib.act(listOf(x.fileId), Action.DISLIKE)
         assertEquals(y, lib.page(Browse(Filter.FRESH)).items.single().video)
         assertEquals(listOf(0, 1), lib.dialogs().map { it.fresh })
+        assertEquals(listOf(300L, 100L), lib.dialogs().map { it.latest })
         assertEquals(forward, lib.page(Browse(text = "景")).items.single().video)
         assertEquals(x, lib.page(Browse(text = "海 100%")).items.single().video)
         assertTrue(lib.pending().none { it.data.contains("private?") })

@@ -69,6 +69,7 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     var refreshId by mutableIntStateOf(0)
     var anchor by mutableStateOf<PageKey?>(null)
     var wallReady by mutableStateOf(false)
+    val tatoAuthorized: Boolean get() = app.tatoAuthorized()
     private var refreshDetails: Job? = null
     private var dialogCounts: Job? = null
     val notices = Channel<Notice>(Channel.UNLIMITED)
@@ -391,7 +392,8 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
                 bot.updates(identity.account)
             }
             val stats = batch.items.groupBy { it.video.dialogId }.map { (id, rows) ->
-                Dialog(id, rows.first().video.chatName, rows.size, 0)
+                Dialog(id, rows.first().video.chatName, rows.size, 0,
+                    latest = rows.maxOf { it.video.sent })
             }
             if (stats.isEmpty()) notice("本次没有机器人可见的视频")
             else preview = ImportPreview(stats, items = batch.items)

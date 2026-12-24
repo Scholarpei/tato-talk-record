@@ -186,7 +186,14 @@ data class Browse(
     }
 }
 
-data class Dialog(val id: String, val title: String, val total: Int, val fresh: Int, val origins: Int = total)
+data class Dialog(
+    val id: String,
+    val title: String,
+    val total: Int,
+    val fresh: Int,
+    val origins: Int = total,
+    val latest: Long = 0
+)
 @Serializable
 data class PageKey(val sortValue: Long, val id: String, val snapshot: Long? = null)
 data class CardPage(val items: List<Card>, val next: PageKey?)

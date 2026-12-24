@@ -90,6 +90,35 @@ class RecordUiTest {
     }
 
     @Test
+    fun plusOpensTatoLoginWhenNoSession() {
+        ui.onNodeWithContentDescription("添加 Tato 对话").performClick()
+        visible("Tato 邮箱登录")
+    }
+
+    @Test
+    fun loginFromPlusOpensDialogsAfterAuthorization() {
+        ui.onNodeWithContentDescription("添加 Tato 对话").performClick()
+        visible("Tato 邮箱登录")
+        ViewModelProvider(ui.activity)[TatoLoginViewModel::class.java].authorized = true
+        visible("Tato 对话与视频")
+    }
+
+    @Test
+    fun plusOpensTatoDialogsWhenSessionExists() {
+        val key = java.io.File(app.noBackupFilesDir, "tato-source/authkey.bin")
+        key.parentFile?.mkdirs()
+        key.writeBytes(ByteArray(256))
+        app.library.set("tatoSource", "1")
+        try {
+            ui.onNodeWithContentDescription("添加 Tato 对话").performClick()
+            visible("Tato 对话与视频")
+        } finally {
+            key.delete()
+            app.library.set("tatoSource", "0")
+        }
+    }
+
+    @Test
     fun sheetTextUsesLightInkOnDarkSurface() {
         ui.onNodeWithText("选择来源").performClick()
         assertTextColor(visible("选择历史目录"), Ink)
@@ -112,6 +141,18 @@ class RecordUiTest {
         visible("海岸转载")
         visible("森林")
         assertEquals(2, model.cards.size)
+    }
+
+    @Test
+    fun chatRowsShowSeenOverTotalLatestTimeAndUpdateAction() {
+        loadCatalog()
+        visible("对话").performClick()
+        ui.waitUntil(5_000) {
+            ui.onAllNodesWithText("已看 0/", substring = true).fetchSemanticsNodes().size == 2
+        }
+        ui.onAllNodesWithText("已看 0/1", substring = true).assertCountEquals(1)
+        ui.onAllNodesWithText("已看 0/2", substring = true).assertCountEquals(1)
+        ui.onAllNodesWithContentDescription("更新 ", substring = true).assertCountEquals(2)
     }
 
     @Test

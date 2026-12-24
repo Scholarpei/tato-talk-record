@@ -358,10 +358,11 @@ class Library(private val path: String) : AutoCloseable {
     @Synchronized
     fun dialogs(): List<Dialog> = db.rows(
         """SELECT d.id,d.title,COUNT(DISTINCT f.cluster),
-                  COUNT(DISTINCT CASE WHEN COALESCE(s.watched,0)=0 THEN f.cluster END),COUNT(*)
+                  COUNT(DISTINCT CASE WHEN COALESCE(s.watched,0)=0 THEN f.cluster END),COUNT(*),
+                  COALESCE(MAX(c.sent),0)
            FROM clips c JOIN dialogs d ON c.dialog=d.id JOIN visible_files f ON f.id=c.file
            LEFT JOIN shared s ON s.cluster=f.cluster WHERE c.active=1 GROUP BY d.id ORDER BY MAX(c.sent) DESC"""
-    ) { Dialog(getText(0), getText(1), getInt(2), getInt(3), getInt(4)) }
+    ) { Dialog(getText(0), getText(1), getInt(2), getInt(3), getInt(4), getLong(5)) }
 
     @Synchronized
     fun activeTato(chat: String, account: String = "tato", limit: Int = -1): List<Video> = db.rows(

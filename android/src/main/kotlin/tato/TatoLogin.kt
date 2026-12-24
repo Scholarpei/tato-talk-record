@@ -392,7 +392,8 @@ class TatoLoginViewModel(application: Application) : AndroidViewModel(applicatio
 }
 
 @Composable
-fun TatoLoginSheet(owner: LibraryViewModel, openSource: () -> Unit, close: () -> Unit) {
+fun TatoLoginSheet(owner: LibraryViewModel, openSource: () -> Unit, close: () -> Unit,
+                   afterLogin: (() -> Unit)? = null) {
     val vm = androidx.lifecycle.viewmodel.compose.viewModel<TatoLoginViewModel>()
     val source = androidx.lifecycle.viewmodel.compose.viewModel<TatoSourceViewModel>()
     LaunchedEffect(Unit) { vm.refresh() }
@@ -401,6 +402,7 @@ fun TatoLoginSheet(owner: LibraryViewModel, openSource: () -> Unit, close: () ->
         if (!vm.busy && previous != vm.authorized) {
             previous = vm.authorized
             owner.reload(Browse(), true)
+            if (vm.authorized) afterLogin?.invoke()
         }
     }
     Panel("Tato 邮箱登录", close) {
