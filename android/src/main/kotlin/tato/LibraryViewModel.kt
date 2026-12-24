@@ -55,6 +55,12 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     var columns by mutableIntStateOf(3)
     var seconds by mutableIntStateOf(5)
     var previewNetwork by mutableStateOf("wifi")
+    var speed by mutableFloatStateOf(1f)
+    var seekSpan by mutableIntStateOf(SEEK_SPAN_DEFAULT)
+    var longPressSpeed by mutableStateOf("auto")
+    var playOrder by mutableStateOf(PlayRepeat.PAUSE)
+    var diagnostics by mutableStateOf(false)
+    var slideFullscreen by mutableStateOf(true)
     var botAccount by mutableStateOf("")
     var paired by mutableStateOf(false)
     var status by mutableStateOf("")
@@ -90,6 +96,16 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
                 }
                 library.setting("columns")?.toIntOrNull()?.let { columns = it.coerceIn(2, 4) }
                 library.setting("seconds")?.toIntOrNull()?.let { seconds = it.coerceIn(1, 300) }
+                library.setting("speed")?.toFloatOrNull()?.let { saved ->
+                    speed = PLAY_SPEEDS.minByOrNull { option -> kotlin.math.abs(option - saved) } ?: 1f
+                }
+                library.setting("seekSpan")?.toIntOrNull()?.let { saved ->
+                    seekSpan = if (saved == SEEK_SPAN_WHOLE) SEEK_SPAN_WHOLE else saved.coerceIn(10, 600)
+                }
+                longPressSpeed = library.setting("longPressSpeed")?.takeIf { it in LONG_PRESS_SPEEDS.keys } ?: "auto"
+                playOrder = PlayRepeat.from(library.setting("repeat"))
+                diagnostics = library.setting("diagnostics") == "1"
+                slideFullscreen = library.setting("slideFullscreen") != "0"
                 if (library.setting("preview") == "MOTION") mode = ViewMode.MOTION
                 previewNetwork = library.setting("network") ?: "wifi"
                 botAccount = library.setting("bot").orEmpty()
@@ -617,3 +633,22 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
 }
 
 data class QueueState(val index: Int, val continuous: Boolean, val review: Card? = null)
+
+enum class PlayRepeat(val label: String, val hint: String) {
+    PAUSE("播完暂停", "自然结束后停在当前片"),
+    ORDER("顺序播放", "结束后播放下一条，最后一条停在末尾"),
+    SINGLE("单条循环", "结束后从头播放当前片"),
+    LOOP("列表循环", "到最后一条后回到第一条");
+
+    val advances: Boolean get() = this == ORDER || this == LOOP
+
+    companion object {
+        fun from(name: String?) = entries.firstOrNull { it.name == name } ?: PAUSE
+    }
+}
+
+val PLAY_SPEEDS = listOf(0.5f, 0.75f, 1f, 1.25f, 1.5f, 1.75f, 2f, 3f)
+const val SEEK_SPAN_DEFAULT = 90
+const val SEEK_SPAN_WHOLE = 0
+// "auto" doubles the current speed; the other keys are fixed multipliers.
+val LONG_PRESS_SPEEDS = linkedMapOf("auto" to "跟随当前 ×2", "1.5" to "1.5×", "2" to "2.0×", "3" to "3.0×")

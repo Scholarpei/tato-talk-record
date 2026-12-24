@@ -2,18 +2,20 @@ package tato
 
 import android.app.Activity
 import android.graphics.Bitmap
+import android.media.AudioManager
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.os.SystemClock
+import android.provider.Settings
+import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.*
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
-import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.shape.CircleShape
@@ -29,6 +31,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.ContentScale
@@ -36,7 +40,12 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.IntOffset
@@ -47,6 +56,8 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
@@ -57,6 +68,7 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
 import kotlinx.coroutines.*
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 @OptIn(UnstableApi::class)
 internal fun RecordApp.createPlayer(): ExoPlayer {
@@ -70,7 +82,14 @@ internal fun RecordApp.createPlayer(): ExoPlayer {
             setPrioritizeTimeOverSizeThresholds(false)
         }
     }.build()
-    return ExoPlayer.Builder(this).setLoadControl(buffer).build()
+    return ExoPlayer.Builder(this)
+        // Music stream with audio focus: a call pauses playback and resumes afterwards, and
+        // unplugging headphones pauses instead of blasting the speaker.
+        .setAudioAttributes(AudioAttributes.Builder()
+            .setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(), true)
+        .setHandleAudioBecomingNoisy(true)
+        .setLoadControl(buffer)
+        .build()
 }
 
 internal fun RecordApp.startupLanes(video: Video) =
@@ -85,6 +104,41 @@ private fun setSystemBarsHidden(activity: Activity, hidden: Boolean) {
 
 private fun clock(ms: Long) = if (ms <= 0) "0:00" else durationText(ms)
 
+private const val SKIP_SECONDS = 10
+private const val SWITCH_DISTANCE_DP = 65
+private const val FULLSCREEN_SWIPE_DP = 48
+
+/** A transient pill above the picture. Sticky ones stay until the gesture ends. */
+private data class Hud(val icon: ImageVector?, val text: String, val sticky: Boolean = false)
+private data class SkipHint(val forward: Boolean, val seconds: Int)
+private data class TapMark(val at: Long, val position: Offset)
+private enum class DragMode { SEEK, SWITCH, BRIGHTNESS, VOLUME, FULLSCREEN }
+private sealed interface Touch
+private class TapUp(val position: Offset, val at: Long) : Touch
+private class DragStart(val position: Offset) : Touch
+private data object Cancelled : Touch
+
+// Brightness is scoped to this window; the system setting is only read as the starting value.
+private fun windowBrightness(activity: Activity?): Float {
+    activity ?: return 0.5f
+    activity.window.attributes.screenBrightness.takeIf { it >= 0f }?.let { return it }
+    return runCatching { Settings.System.getInt(activity.contentResolver, Settings.System.SCREEN_BRIGHTNESS) / 255f }
+        .getOrDefault(0.5f).coerceIn(0f, 1f)
+}
+private fun setWindowBrightness(activity: Activity?, value: Float) {
+    activity?.window?.let { window -> window.attributes = window.attributes.also { it.screenBrightness = value } }
+}
+private fun resetWindowBrightness(activity: Activity?) = setWindowBrightness(activity, WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE)
+private fun musicVolume(activity: Activity?): Float {
+    val audio = activity?.getSystemService(AudioManager::class.java) ?: return 0.5f
+    return audio.getStreamVolume(AudioManager.STREAM_MUSIC).toFloat() / audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+}
+private fun setMusicVolume(activity: Activity?, value: Float) {
+    val audio = activity?.getSystemService(AudioManager::class.java) ?: return
+    val max = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+    audio.setStreamVolume(AudioManager.STREAM_MUSIC, (value * max).roundToInt().coerceIn(0, max), 0)
+}
+
 @OptIn(UnstableApi::class)
 @Composable
 fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
@@ -98,7 +152,8 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
     var help by remember { mutableStateOf<String?>(null) }
     var changing by remember { mutableStateOf(false) }
     var expanded by remember { mutableStateOf(false) }
-    var continuous by remember { mutableStateOf(queue.continuous) }
+    // The wall's 连续播放 entry starts a sequential session; every change here is remembered.
+    var order by remember { mutableStateOf(if (queue.continuous) PlayRepeat.ORDER else vm.playOrder) }
     var explicitPlay by remember { mutableStateOf(!queue.continuous) }
     var playing by remember { mutableStateOf(false) }
     var waiting by remember { mutableStateOf(true) }
@@ -112,7 +167,7 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
     var activeLanes by remember { mutableIntStateOf(0) }
     var peakLanes by remember { mutableIntStateOf(0) }
     var throughput by remember { mutableStateOf("0.0") }
-    var speed by remember { mutableFloatStateOf(1f) }
+    var speed by remember { mutableFloatStateOf(vm.speed) }
     var fullscreen by remember { mutableStateOf(false) }
     var chrome by remember { mutableStateOf(true) }
     var videoWidth by remember { mutableIntStateOf(0) }
@@ -122,6 +177,16 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
     var barWidth by remember { mutableFloatStateOf(0f) }
     var previewFrame by remember { mutableStateOf<Pair<Long, Bitmap>?>(null) }
     var seekOrigin by remember { mutableLongStateOf(0) }
+    var seekCancel by remember { mutableStateOf(false) }
+    var hud by remember { mutableStateOf<Hud?>(null) }
+    var skipHint by remember { mutableStateOf<SkipHint?>(null) }
+    var lastTap by remember { mutableStateOf<TapMark?>(null) }
+    var countdown by remember { mutableStateOf<Int?>(null) }
+    var cancelAdvance by remember { mutableStateOf(false) }
+    var resumeHint by remember { mutableStateOf<Long?>(null) }
+    val haptic = LocalHapticFeedback.current
+    val density = LocalDensity.current
+    val viewConfiguration = LocalViewConfiguration.current
     val cards = queue.review?.let { listOf(it) } ?: vm.cards
     val card = cards.getOrNull(index)
     if (card == null) {
@@ -147,11 +212,12 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
         current = null
         vm.leavePlayer()
     }
-    fun advance(direction: Int, skipDisliked: Boolean = true, automatic: Boolean = false) {
+    fun advance(direction: Int, skipDisliked: Boolean = true, automatic: Boolean = false, wrap: Boolean = false) {
         if (changing) return
         var target = index + direction
-        while (target in cards.indices && skipDisliked && cards[target].disliked) target += direction
-        if (target !in cards.indices) {
+        if (wrap && cards.isNotEmpty() && target !in cards.indices) target = if (direction > 0) 0 else cards.lastIndex
+        while (target in cards.indices && skipDisliked && cards[target].disliked && target != index) target += direction
+        if (target !in cards.indices || target == index) {
             vm.notice(if (direction > 0) "已到末尾" else "已是第一条")
             if (direction > 0 && card.disliked) leave()
             return
@@ -164,6 +230,12 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
         media.prioritizePlayback()
         explicitPlay = !automatic
         index = target
+    }
+    LaunchedEffect(Unit) {
+        if (queue.continuous && vm.playOrder != PlayRepeat.ORDER) {
+            vm.playOrder = PlayRepeat.ORDER
+            vm.save("repeat", PlayRepeat.ORDER.name)
+        }
     }
 
     // The centre button owns play and pause, the bottom button owns fullscreen. Tapping the picture
@@ -204,6 +276,7 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
             player.release()
             lease?.close()
             media.prioritizePlayback()
+            resetWindowBrightness(activity)
             // The wall is a portrait screen; a landscape player session must not leak into it.
             activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
             activity?.let { setSystemBarsHidden(it, false) }
@@ -211,17 +284,45 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
     }
     BackHandler { if (fullscreen) exitFullscreen() else leave() }
 
-    LaunchedEffect(chrome, playing, seek, waiting) {
+    LaunchedEffect(chrome, playing, seek, waiting, expanded) {
         // Bilibili-style: controls fade while the video plays in either orientation, and stay
-        // while paused, buffering or scrubbing.
-        if (chrome && playing && seek == null && !waiting) {
+        // while paused, buffering, scrubbing or with a sheet open.
+        if (chrome && playing && seek == null && !waiting && !expanded) {
             delay(4000)
             chrome = false
+        }
+    }
+    LaunchedEffect(hud) {
+        if (hud != null && !hud!!.sticky) {
+            delay(700)
+            hud = null
+        }
+    }
+    LaunchedEffect(skipHint) {
+        val hint = skipHint ?: return@LaunchedEffect
+        // Rapid taps keep adding to the same hint; the seek runs once the tapping stops.
+        delay(400)
+        val limit = if (duration > 0) duration else Long.MAX_VALUE
+        val target = (player.currentPosition + if (hint.forward) hint.seconds * 1000L else -hint.seconds * 1000L).coerceIn(0L, limit)
+        current?.sample(SystemClock.elapsedRealtime(), target, false, discontinuity = true)
+        player.seekTo(target)
+        skipHint = null
+    }
+    LaunchedEffect(resumeHint) {
+        if (resumeHint != null) {
+            delay(2500)
+            resumeHint = null
         }
     }
 
     LaunchedEffect(video.rowId, attempt) {
         changing = false
+        cancelAdvance = false
+        countdown = null
+        resumeHint = null
+        skipHint = null
+        hud = null
+        seekCancel = false
         media.prioritizePlayback()
         lease?.close()
         lease = null
@@ -290,7 +391,11 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
                 if (waiting) media.prioritizePlayback()
                 if (state == Player.STATE_ENDED && !changing) {
                     save(true)
-                    if (continuous) advance(1, automatic = true)
+                    when {
+                        cancelAdvance -> Unit
+                        order == PlayRepeat.SINGLE -> player.seekTo(0)
+                        order.advances -> advance(1, automatic = true, wrap = order == PlayRepeat.LOOP)
+                    }
                 }
             }
             override fun onPlayerError(error: PlaybackException) {
@@ -314,6 +419,7 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
             var sampleStart = SystemClock.elapsedRealtime()
             var sampleBytes = 0L
             val start = retryAt ?: if (resume.second) 0L else resume.first
+            if (retryAt == null && !resume.second && resume.first > 5000) resumeHint = resume.first
             retryAt = null
             player.setMediaItem(MediaItem.fromUri(playable), start)
             player.prepare()
@@ -328,6 +434,8 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
                 bufferedUntil = player.bufferedPosition
                 if (player.duration > 0) duration = player.duration
                 preview.durationMs = duration
+                countdown = if (!cancelAdvance && order.advances && player.isPlaying && seek == null && duration > 0)
+                    ((duration - time + 999) / 1000).toInt().takeIf { it in 1..5 } else null
                 val clock = SystemClock.elapsedRealtime()
                 if (ticket != null) {
                     activeLanes = ticket.activeLanes
@@ -371,6 +479,91 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
         } else player.play()
     }
 
+    fun skip(forward: Boolean) {
+        val existing = skipHint
+        skipHint = if (existing != null && existing.forward == forward) existing.copy(seconds = existing.seconds + SKIP_SECONDS)
+            else SkipHint(forward, SKIP_SECONDS)
+    }
+    fun pictureTap(position: Offset, width: Float, at: Long) {
+        val previous = lastTap
+        val config = viewConfiguration
+        if (previous != null && at - previous.at <= config.doubleTapTimeoutMillis &&
+            (position - previous.position).getDistance() <= with(density) { 48.dp.toPx() }) {
+            // The first tap of the pair already toggled the controls; put them back so a double
+            // tap only seeks or toggles playback.
+            lastTap = null
+            chrome = !chrome
+            when {
+                position.x < width / 4f -> skip(false)
+                position.x > width * 3 / 4f -> skip(true)
+                else -> toggle()
+            }
+        } else {
+            lastTap = TapMark(at, position)
+            chrome = !chrome
+        }
+    }
+    fun longPressStart() {
+        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+        val boost = vm.longPressSpeed.toFloatOrNull() ?: speed * 2f
+        player.setPlaybackSpeed(boost)
+        hud = Hud(Icons.Outlined.FastForward, boost.toString() + "× 倍速中", sticky = true)
+    }
+    fun longPressEnd() {
+        player.setPlaybackSpeed(speed)
+        hud = null
+    }
+    fun seekStart() {
+        chrome = true
+        seekOrigin = player.currentPosition.coerceIn(0, duration)
+        seekCancel = false
+        media.prioritizePlayback()
+    }
+    fun seekMove(position: Offset, totalX: Float, width: Float, height: Float) {
+        if (duration <= 0) return
+        // Dragging into a top corner cancels: releasing there leaves the playhead untouched.
+        val cancel = position.y < height * 0.125f && (position.x < width * 0.125f || position.x > width * 0.875f)
+        if (cancel != seekCancel) {
+            seekCancel = cancel
+            hud = if (cancel) Hud(Icons.Outlined.Close, "松开取消跳转", sticky = true) else null
+        }
+        if (seekCancel) return
+        val span = if (vm.seekSpan == SEEK_SPAN_WHOLE) duration else vm.seekSpan * 1000L
+        seek = (seekOrigin + totalX / width * span).coerceIn(0f, duration.toFloat())
+        preview.request(seek!!.toLong())
+    }
+    fun seekEnd() {
+        hud = null
+        if (!seekCancel) seek?.toLong()?.let { target ->
+            current?.sample(SystemClock.elapsedRealtime(), target, false, discontinuity = true)
+            player.seekTo(target)
+        }
+        seek = null
+        seekCancel = false
+    }
+    fun switchMove(totalY: Float) {
+        val limit = with(density) { SWITCH_DISTANCE_DP.dp.toPx() }
+        hud = when {
+            totalY < -limit -> Hud(Icons.Outlined.KeyboardArrowUp, "松开切到下一条", sticky = true)
+            totalY > limit -> Hud(Icons.Outlined.KeyboardArrowDown, "松开回到上一条", sticky = true)
+            else -> null
+        }
+    }
+    fun switchEnd(totalY: Float) {
+        hud = null
+        if (abs(totalY) > with(density) { SWITCH_DISTANCE_DP.dp.toPx() }) advance(if (totalY < 0) 1 else -1, totalY < 0)
+    }
+    fun brightnessMove(start: Float, totalY: Float, height: Float) {
+        val value = (start - totalY / (height * 1.5f)).coerceIn(0f, 1f)
+        setWindowBrightness(activity, value)
+        hud = Hud(Icons.Outlined.BrightnessMedium, "亮度 " + (value * 100).roundToInt() + "%")
+    }
+    fun volumeMove(start: Float, totalY: Float, height: Float) {
+        val value = (start - totalY / (height * 0.7f)).coerceIn(0f, 1f)
+        setMusicVolume(activity, value)
+        hud = Hud(if (value <= 0f) Icons.Outlined.VolumeOff else Icons.Outlined.VolumeUp, "音量 " + (value * 100).roundToInt() + "%")
+    }
+
     val landscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
     val toggleFullscreen: () -> Unit = { if (fullscreen) exitFullscreen() else enterFullscreen() }
     val bookmark: @Composable () -> Unit = {
@@ -385,7 +578,7 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
             save()
             vm.act(listOf(card), Action.DISLIKE, onFailure = { changing = false }, onDone = {
                 changing = false
-                if (index == cards.lastIndex) leave() else advance(1)
+                if (index == cards.lastIndex && order != PlayRepeat.LOOP) leave() else advance(1, wrap = true)
             })
         }) { Text("不感兴趣") }
     }
@@ -394,11 +587,24 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
         Tool(if (playing) Icons.Outlined.Pause else Icons.Outlined.PlayArrow, "播放或暂停") { toggle() }
         Tool(Icons.Outlined.SkipNext, "下一条") { advance(1) }
     }
+    var speedMenu by remember { mutableStateOf(false) }
     val speedButton: @Composable () -> Unit = {
-        TextButton(onClick = {
-            speed = when (speed) { 1f -> 1.25f; 1.25f -> 1.5f; 1.5f -> 2f; else -> 1f }
-            player.setPlaybackSpeed(speed)
-        }) { Text(speed.toString() + "×") }
+        Box {
+            TextButton(onClick = { speedMenu = true }, modifier = Modifier.semantics { contentDescription = "倍速" }) {
+                Text(speed.toString() + "×")
+            }
+            DropdownMenu(expanded = speedMenu, onDismissRequest = { speedMenu = false }) {
+                PLAY_SPEEDS.forEach { option ->
+                    DropdownMenuItem(text = { Text(option.toString() + "×") }, onClick = {
+                        speed = option
+                        player.setPlaybackSpeed(option)
+                        vm.speed = option
+                        vm.save("speed", option.toString())
+                        speedMenu = false
+                    }, trailingIcon = if (option == speed) ({ Icon(Icons.Outlined.Check, null) }) else null)
+                }
+            }
+        }
     }
     val fullscreenButton: @Composable () -> Unit = {
         Tool(if (fullscreen) Icons.Outlined.FullscreenExit else Icons.Outlined.Fullscreen,
@@ -439,50 +645,136 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
         AndroidView(factory = { PlayerView(it).apply {
             useController = false
             this.player = player
-            keepScreenOn = true
-        } }, modifier = Modifier.fillMaxSize())
-        Box(Modifier.fillMaxSize().pointerInput(video.rowId, card.favorite) {
-            detectTapGestures(
-                onTap = { chrome = !chrome },
-                onDoubleTap = { vm.bookmark(card) },
-                onLongPress = { player.setPlaybackSpeed(2f) },
-                onPress = { tryAwaitRelease(); player.setPlaybackSpeed(speed) }
-            )
-        }.pointerInput(video.rowId) {
-            var drag = 0f
-            detectVerticalDragGestures(
-                onDragStart = { drag = 0f },
-                onDragEnd = { if (abs(drag) > 65.dp.toPx()) advance(if (drag < 0) 1 else -1, drag < 0) }
-            ) { _, delta -> drag += delta }
-        }.pointerInput(video.rowId) {
-            // Horizontal swipes scrub relative to the seek bar width; the release performs the seek.
-            var total = 0f
-            detectHorizontalDragGestures(
-                onDragStart = {
-                    chrome = true
-                    seekOrigin = player.currentPosition.coerceIn(0, duration)
-                    total = 0f
-                    media.prioritizePlayback()
-                },
-                onDragEnd = {
-                    seek?.toLong()?.let { target ->
-                        current?.sample(SystemClock.elapsedRealtime(), target, false, discontinuity = true)
-                        player.seekTo(target)
+            keepScreenOn = playing
+        } }, update = { it.keepScreenOn = playing }, modifier = Modifier.fillMaxSize())
+        // One recognizer owns the picture so a tap never waits for the double-tap timeout and
+        // drags are classified once by direction and zone: portrait swipes switch clips, landscape
+        // side swipes adjust brightness and volume, the middle toggles fullscreen.
+        Box(Modifier.fillMaxSize().pointerInput(card, landscape) {
+            awaitEachGesture {
+                // Controls sit above this layer; a press they already consumed is theirs alone.
+                val down = awaitFirstDown()
+                down.consume()
+                val width = size.width.toFloat()
+                val height = size.height.toFloat()
+                // Decide between a tap, a drag and a long press before anything else runs, so a
+                // single tap never waits for the double-tap timeout.
+                val touch = withTimeoutOrNull(viewConfiguration.longPressTimeoutMillis) {
+                    while (true) {
+                        val change = awaitPointerEvent().changes.firstOrNull { it.id == down.id }
+                            ?: return@withTimeoutOrNull Cancelled
+                        if (change.isConsumed) return@withTimeoutOrNull Cancelled
+                        if (!change.pressed) return@withTimeoutOrNull TapUp(change.position, change.uptimeMillis)
+                        if ((change.position - down.position).getDistance() > viewConfiguration.touchSlop) {
+                            return@withTimeoutOrNull DragStart(change.position)
+                        }
                     }
-                    seek = null
-                },
-                onDragCancel = { seek = null }
-            ) { change, delta ->
-                change.consume()
-                total += delta
-                if (duration > 0) {
-                    val span = if (barWidth > 0f) barWidth else size.width.toFloat()
-                    seek = (seekOrigin + total / span * duration).coerceIn(0f, duration.toFloat())
-                    preview.request(seek!!.toLong())
+                }
+                when (touch) {
+                    is TapUp -> pictureTap(touch.position, width, touch.at)
+                    is DragStart -> {
+                        val delta = touch.position - down.position
+                        val mode = when {
+                            abs(delta.x) > abs(delta.y) -> DragMode.SEEK
+                            !landscape -> DragMode.SWITCH
+                            down.position.x < width / 3f -> DragMode.BRIGHTNESS
+                            down.position.x > width * 2 / 3f -> DragMode.VOLUME
+                            else -> DragMode.FULLSCREEN
+                        }
+                        var level = 0f
+                        when (mode) {
+                            DragMode.SEEK -> seekStart()
+                            DragMode.BRIGHTNESS -> level = windowBrightness(activity)
+                            DragMode.VOLUME -> level = musicVolume(activity)
+                            DragMode.SWITCH, DragMode.FULLSCREEN -> Unit
+                        }
+                        var toggled = false
+                        fun apply(position: Offset) {
+                            val total = position - down.position
+                            when (mode) {
+                                DragMode.SEEK -> seekMove(position, total.x, width, height)
+                                DragMode.BRIGHTNESS -> brightnessMove(level, total.y, height)
+                                DragMode.VOLUME -> volumeMove(level, total.y, height)
+                                DragMode.SWITCH -> switchMove(total.y)
+                                DragMode.FULLSCREEN -> if (vm.slideFullscreen && !toggled &&
+                                    abs(total.y) > FULLSCREEN_SWIPE_DP.dp.toPx()) {
+                                    toggled = true
+                                    toggleFullscreen()
+                                }
+                            }
+                        }
+                        // The slop-crossing event already carries distance; count it too.
+                        apply(touch.position)
+                        while (true) {
+                            val change = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
+                            if (!change.pressed) {
+                                when (mode) {
+                                    DragMode.SEEK -> seekEnd()
+                                    DragMode.SWITCH -> switchEnd((change.position - down.position).y)
+                                    else -> hud = hud?.copy(sticky = false)
+                                }
+                                break
+                            }
+                            change.consume()
+                            apply(change.position)
+                        }
+                    }
+                    Cancelled -> Unit
+                    // Fingertip held still: boost until it lifts.
+                    null -> {
+                        longPressStart()
+                        while (true) {
+                            val change = awaitPointerEvent().changes.firstOrNull { it.id == down.id }
+                            if (change == null || !change.pressed) break
+                        }
+                        longPressEnd()
+                    }
                 }
             }
         })
-        if (waiting) CircularProgressIndicator(Modifier.align(Alignment.Center))
+        AnimatedVisibility(visible = skipHint != null, enter = fadeIn(), exit = fadeOut(),
+            modifier = Modifier.align(if (skipHint?.forward == true) Alignment.CenterEnd else Alignment.CenterStart)
+                .padding(horizontal = 20.dp)) {
+            skipHint?.let { hint ->
+                Row(Modifier.clip(RoundedCornerShape(14.dp)).background(Color.Black.copy(alpha = .55f))
+                    .border(1.dp, Color.White.copy(alpha = .16f), RoundedCornerShape(14.dp))
+                    .padding(horizontal = 18.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Icon(if (hint.forward) Icons.Outlined.FastForward else Icons.Outlined.FastRewind, null, tint = Aqua)
+                    Text((if (hint.forward) "快进 " else "快退 ") + hint.seconds + " 秒",
+                        color = Ink, style = MaterialTheme.typography.labelLarge)
+                }
+            }
+        }
+        Column(Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = if (chrome) 56.dp else 8.dp),
+            horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            countdown?.let { left ->
+                Pill {
+                    Text(if (order == PlayRepeat.LOOP && index == cards.lastIndex) "即将回到第一条 · " else "即将播放下一条 · ")
+                    Text(left.toString(), color = Aqua, fontWeight = FontWeight.Bold)
+                    TextButton(onClick = { cancelAdvance = true }) { Text("取消") }
+                    TextButton(onClick = { player.seekTo(0) }) { Text("重播") }
+                }
+            }
+            resumeHint?.let { resumed ->
+                Pill {
+                    Text("已从 " + clock(resumed) + " 继续")
+                    TextButton(onClick = { player.seekTo(0); resumeHint = null }) { Text("从头播放") }
+                }
+            }
+            hud?.let { current ->
+                Pill {
+                    current.icon?.let { Icon(it, null, Modifier.size(18.dp), tint = Aqua); Spacer(Modifier.width(8.dp)) }
+                    Text(current.text, color = Ink)
+                }
+            }
+        }
+        if (waiting) Column(Modifier.align(Alignment.Center), horizontalAlignment = Alignment.CenterHorizontally) {
+            CircularProgressIndicator()
+            val ahead = (bufferedUntil - time).coerceAtLeast(0) / 1000
+            Text(if (time > 0 || ahead > 0) "缓冲中 · ${ahead}s" else "加载中…",
+                Modifier.padding(top = 12.dp), color = Ink, style = MaterialTheme.typography.labelMedium)
+        }
         else if (help != null) {
             Column(Modifier.align(Alignment.Center).padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                 Text(help.orEmpty())
@@ -511,10 +803,29 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
                             listOf(video.chatName, video.caption.ifBlank { video.fileName }).filter { it.isNotBlank() }.joinToString(" · "),
                             Modifier.weight(1f).padding(horizontal = 12.dp), color = Ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         else Spacer(Modifier.weight(1f))
-                        TextButton(onClick = { continuous = !continuous }) { Text(if (continuous) "连续播放中" else "连续播放") }
+                        var orderMenu by remember { mutableStateOf(false) }
+                        Box {
+                            TextButton(onClick = { orderMenu = true },
+                                modifier = Modifier.semantics { contentDescription = "播放顺序" }) { Text(order.label) }
+                            DropdownMenu(expanded = orderMenu, onDismissRequest = { orderMenu = false }) {
+                                PlayRepeat.entries.forEach { mode ->
+                                    DropdownMenuItem(text = {
+                                        Column {
+                                            Text(mode.label)
+                                            Text(mode.hint, style = MaterialTheme.typography.bodySmall, color = Hint)
+                                        }
+                                    }, onClick = {
+                                        order = mode
+                                        vm.playOrder = mode
+                                        vm.save("repeat", mode.name)
+                                        orderMenu = false
+                                    }, trailingIcon = if (mode == order) ({ Icon(Icons.Outlined.Check, null) }) else null)
+                                }
+                            }
+                        }
                         Tool(Icons.Outlined.MoreVert, "更多") { expanded = true }
                     }
-                    if (lease != null) {
+                    if (lease != null && vm.diagnostics) {
                         val ahead = (bufferedUntil - time).coerceAtLeast(0) / 1000
                         Text("实际 $activeLanes/${vm.app.bridge.parallelism} 路 · 峰值 $peakLanes 路 · $throughput MB/s · 缓冲 ${ahead}s",
                             Modifier.padding(horizontal = 14.dp).padding(bottom = 8.dp),
@@ -572,20 +883,24 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
                     Box(Modifier.fillMaxWidth().height(74.dp).clip(RoundedCornerShape(8.dp))
                         .background(Color.Black.copy(alpha = .55f)).border(1.dp, Color.White.copy(alpha = .18f), RoundedCornerShape(8.dp)),
                         contentAlignment = Alignment.Center) {
-                        previewFrame?.takeIf { it.first == preview.bucket(target) }?.second?.let {
+                        if (seekCancel) Text("已取消", color = Ink, style = MaterialTheme.typography.labelLarge)
+                        else previewFrame?.takeIf { it.first == preview.bucket(target) }?.second?.let {
                             Image(it.asImageBitmap(), null, Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
                         } ?: CircularProgressIndicator(Modifier.size(18.dp), color = Hint, strokeWidth = 2.dp)
                     }
-                    val delta = (target - seekOrigin) / 1000
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(clock(target), color = Ink, style = MaterialTheme.typography.labelMedium)
-                        if (abs(delta) >= 1) Text("  " + (if (delta < 0) "−" else "+") + abs(delta) + "s",
-                            color = Hint, style = MaterialTheme.typography.labelMedium)
+                    if (!seekCancel) {
+                        val delta = (target - seekOrigin) / 1000
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(clock(target), color = Ink, style = MaterialTheme.typography.labelMedium)
+                            if (abs(delta) >= 1) Text("  " + (if (delta < 0) "−" else "+") + abs(delta) + "s",
+                                color = Hint, style = MaterialTheme.typography.labelMedium)
+                        }
                     }
                 }
             }
         }
     }
+
     if (expanded) CardActions(vm, card.copy(video = video), { expanded = false }, choose = null,
         playVersion = { target ->
             save()
@@ -600,6 +915,13 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
             }
             selectedVersion = target
         })
+}
+
+@Composable
+private fun Pill(content: @Composable RowScope.() -> Unit) {
+    Row(Modifier.clip(RoundedCornerShape(22.dp)).background(Color.Black.copy(alpha = .62f))
+        .border(1.dp, Color.White.copy(alpha = .14f), RoundedCornerShape(22.dp))
+        .padding(horizontal = 14.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically, content = content)
 }
 
 @Composable

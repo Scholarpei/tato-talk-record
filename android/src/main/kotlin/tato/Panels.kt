@@ -7,6 +7,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -395,6 +396,7 @@ fun SettingsScreen(vm: LibraryViewModel, browse: (Browse) -> Unit, open: (String
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun PlaybackSettings(vm: LibraryViewModel, close: () -> Unit) {
     var seconds by remember { mutableStateOf(vm.seconds.toString()) }
@@ -429,10 +431,43 @@ fun PlaybackSettings(vm: LibraryViewModel, close: () -> Unit) {
             onValueChangeFinished = { vm.save("lanes", lanes.toString()) },
             modifier = Modifier.fillMaxWidth()
         )
-        Description("非计量网络播放大视频时，首批最多 32 路，随后按下载结果调整。播放器顶部显示实时路数和网速，缓冲充足时会暂停下载。")
+        Description("非计量网络播放大视频时，首批最多 32 路，随后按下载结果调整。打开播放诊断后，播放器顶部显示实时路数和网速；缓冲充足时会暂停下载。")
         OutlinedTextField(seconds, { seconds = it.filter(Char::isDigit).take(3) }, label = { Text("有效播放秒数 · 1 到 300") },
             modifier = Modifier.fillMaxWidth(), singleLine = true)
         Description("短于门槛的视频观看 80% 后记为已看。瀑布墙预览不计时。")
+        HorizontalDivider(color = Layer)
+        Text("左右滑动快进/快退")
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            for ((value, label) in listOf(30 to "30 秒/屏", 60 to "60 秒/屏", SEEK_SPAN_DEFAULT to "90 秒/屏",
+                120 to "120 秒/屏", SEEK_SPAN_WHOLE to "整条时长")) {
+                FilterChip(vm.seekSpan == value, { vm.seekSpan = value; vm.save("seekSpan", value.toString()) },
+                    label = { Text(label) })
+            }
+        }
+        Description("按整屏宽度换算。拖到画面顶部两角再松手可取消跳转。")
+        Text("长按倍速")
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            LONG_PRESS_SPEEDS.forEach { (key, label) ->
+                FilterChip(vm.longPressSpeed == key, { vm.longPressSpeed = key; vm.save("longPressSpeed", key) },
+                    label = { Text(label) })
+            }
+        }
+        Text("播放顺序")
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            PlayRepeat.entries.forEach { mode ->
+                FilterChip(vm.playOrder == mode, { vm.playOrder = mode; vm.save("repeat", mode.name) },
+                    label = { Text(mode.label) })
+            }
+        }
+        Description("播放器顶栏也能随时切换。从视频库「连续播放」进入会按顺序播放并记住。")
+        Option(Icons.Outlined.SwapVert, "横屏中间上下滑切换全屏", selected = vm.slideFullscreen) {
+            vm.slideFullscreen = !vm.slideFullscreen
+            vm.save("slideFullscreen", if (vm.slideFullscreen) "1" else "0")
+        }
+        Option(Icons.Outlined.Troubleshoot, "播放诊断", "播放器顶部显示路数、峰值、网速和缓冲秒数", selected = vm.diagnostics) {
+            vm.diagnostics = !vm.diagnostics
+            vm.save("diagnostics", if (vm.diagnostics) "1" else "0")
+        }
         Button(onClick = { vm.seconds = seconds.toInt(); vm.save("seconds", seconds); close() },
             enabled = (seconds.toIntOrNull() ?: 0) in 1..300) { Text("完成") }
     }

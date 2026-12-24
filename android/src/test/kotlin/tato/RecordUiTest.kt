@@ -284,7 +284,7 @@ class RecordUiTest {
     }
 
     @Test
-    fun horizontalSwipeScrubsAgainstTheSeekBarWhileVerticalSwipeStillAdvances() {
+    fun horizontalSwipeUsesScreenSpanWithCornerCancelWhilePortraitVerticalSwipeAdvances() {
         loadCatalog()
         visible("海岸").performTouchInput { click() }
         ui.mainClock.advanceTimeBy(400)
@@ -298,8 +298,38 @@ class RecordUiTest {
             it.config.contains(SemanticsProperties.ProgressBarRangeInfo) &&
                 it.config[SemanticsProperties.ProgressBarRangeInfo].range.endInclusive > 0
         }
-        // While the finger is down, a rightward swipe follows the bar: the popup sits above it,
-        // shows the clamped end and the offset; release seeks there and dismisses the popup.
+        // Default span is 90 s per screen width: a quarter-screen drag on a 60 s clip is +22 s,
+        // and the popup sits above the bar with the target and the offset.
+        ui.onRoot().performTouchInput {
+            down(Offset(width * 0.05f, height * 0.35f))
+            moveBy(Offset(width * 0.25f, 0f))
+        }
+        ui.mainClock.advanceTimeBy(200)
+        ui.onNodeWithText("+22s", substring = true).assertIsDisplayed()
+        visible("0:22 / 1:00")
+        ui.onRoot().performTouchInput { up() }
+        ui.mainClock.advanceTimeBy(200)
+        // The whole-duration option maps one screen to the clip: a quarter screen is now +15 s.
+        ui.runOnIdle { model.seekSpan = SEEK_SPAN_WHOLE }
+        ui.onRoot().performTouchInput {
+            down(Offset(width * 0.05f, height * 0.35f))
+            moveBy(Offset(width * 0.25f, 0f))
+        }
+        ui.mainClock.advanceTimeBy(200)
+        ui.onNodeWithText("+15s", substring = true).assertIsDisplayed()
+        // Dragging into a top corner cancels the jump; releasing there keeps the playhead.
+        ui.onRoot().performTouchInput { moveTo(Offset(width * 0.04f, height * 0.05f)) }
+        ui.mainClock.advanceTimeBy(200)
+        visible("松开取消跳转")
+        visible("已取消")
+        ui.onRoot().performTouchInput { up() }
+        ui.mainClock.advanceTimeBy(200)
+        ui.onNodeWithText("松开取消跳转").assertDoesNotExist()
+        ui.onNodeWithText("已取消").assertDoesNotExist()
+        ui.onNodeWithText("+15s", substring = true).assertDoesNotExist()
+        ui.runOnIdle { model.seekSpan = SEEK_SPAN_DEFAULT }
+        // A full-width drag clamps at the end: the popup shows the clamped target and the offset
+        // from the kept 22.5 s position, and sits above the bar.
         ui.onRoot().performTouchInput {
             down(Offset(width * 0.05f, height * 0.35f))
             moveBy(Offset(width * 0.4f, 0f))
@@ -307,13 +337,13 @@ class RecordUiTest {
             moveBy(Offset(width * 0.4f, 0f))
         }
         ui.mainClock.advanceTimeBy(200)
-        val popup = ui.onNodeWithText("+60s", substring = true).assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+        val popup = ui.onNodeWithText("+37s", substring = true).assertIsDisplayed().fetchSemanticsNode().boundsInRoot
         val bar = ui.onNode(seekBar).fetchSemanticsNode().boundsInRoot
         assertTrue(popup.bottom <= bar.top && popup.left >= bar.left - 1 && popup.right <= bar.right + 1,
             "preview popup $popup stays above the seek bar $bar")
         visible("1:00 / 1:00")
         ui.onRoot().performTouchInput { up() }
-        ui.mainClock.advanceTimeBy(200)
+        ui.mainClock.advanceTimeBy(400)
         ui.onNodeWithText("+60s", substring = true).assertDoesNotExist()
         // From the end, a leftward swipe clamps at the start.
         ui.onRoot().performTouchInput {
@@ -329,6 +359,120 @@ class RecordUiTest {
         ui.mainClock.advanceTimeBy(200)
         ui.onNodeWithText("−60s", substring = true).assertDoesNotExist()
         visible("2 / 2")
+    }
+
+    @Test
+    fun pictureDoubleTapSeeksByZoneWithoutFavoritingAndSpeedOrderPersist() {
+        loadCatalog()
+        visible("海岸").performTouchInput { click() }
+        ui.mainClock.advanceTimeBy(400)
+        visible("此设备缺少该视频的播放来源")
+        // Right quarter: +10 s. Rapid taps keep adding before a single seek runs.
+        ui.mainClock.autoAdvance = false
+        try {
+        ui.onRoot().performTouchInput {
+            doubleClick(Offset(width * 0.9f, height / 2f))
+            doubleClick(Offset(width * 0.9f, height / 2f))
+        }
+        ui.mainClock.advanceTimeByFrame()
+        visible("快进 20 秒")
+        ui.mainClock.advanceTimeBy(1000)
+        ui.onNodeWithText("快进 20 秒").assertDoesNotExist()
+        // Left quarter: -10 s; the middle toggles playback. Neither opens the favorite sheet.
+        ui.onRoot().performTouchInput { doubleClick(Offset(width * 0.1f, height / 2f)) }
+        ui.mainClock.advanceTimeByFrame()
+        visible("快退 10 秒")
+        ui.mainClock.advanceTimeBy(1000)
+        ui.onRoot().performTouchInput { doubleClick(Offset(width * 0.5f, height / 2f)) }
+        ui.mainClock.advanceTimeBy(400)
+        ui.onNodeWithText("完成").assertDoesNotExist()
+        assertTrue(app.library.page(Browse(Filter.FAVORITE)).items.isEmpty(), "double tap must not favorite")
+        // Speed and play order are menus, and both survive leaving and reopening the player.
+        ui.mainClock.autoAdvance = true
+        ui.onNodeWithContentDescription("倍速").performClick()
+        ui.onNodeWithText("1.5×").performClick()
+        ui.waitUntil(5_000) { app.library.setting("speed") == "1.5" }
+        visible("1.5×")
+        ui.onNodeWithContentDescription("播放顺序").performClick()
+        ui.onNodeWithText("列表循环").performClick()
+        ui.waitUntil(5_000) { app.library.setting("repeat") == "LOOP" }
+        visible("列表循环")
+        assertEquals(PlayRepeat.LOOP, model.playOrder)
+        ui.onNodeWithContentDescription("返回").performClick()
+        visible("海岸")
+        visible("海岸").performTouchInput { click() }
+        ui.mainClock.advanceTimeBy(400)
+        visible("1.5×")
+        visible("列表循环")
+        } finally {
+            ui.mainClock.autoAdvance = true
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "w891dp-h411dp-land")
+    fun landscapeSideSwipesAdjustVolumeAndBrightnessWhileTheMiddleTogglesFullscreen() {
+        loadCatalog()
+        visible("海岸").performTouchInput { click() }
+        ui.mainClock.advanceTimeBy(400)
+        visible("此设备缺少该视频的播放来源")
+        // Right third, swipe up: volume. Landscape swipes never change the clip.
+        ui.onRoot().performTouchInput {
+            swipe(Offset(width * 0.85f, height * 0.75f), Offset(width * 0.85f, height * 0.25f), 400)
+        }
+        ui.mainClock.advanceTimeBy(100)
+        ui.onNode(hasText("音量 ", substring = true)).assertIsDisplayed()
+        ui.mainClock.advanceTimeBy(1200)
+        ui.onNode(hasText("音量 ", substring = true)).assertDoesNotExist()
+        visible("1 / 2")
+        // Left third, swipe up: brightness, scoped to this window.
+        ui.onRoot().performTouchInput {
+            swipe(Offset(width * 0.15f, height * 0.75f), Offset(width * 0.15f, height * 0.25f), 400)
+        }
+        ui.mainClock.advanceTimeBy(100)
+        ui.onNode(hasText("亮度 ", substring = true)).assertIsDisplayed()
+        ui.activityRule.scenario.onActivity { assertTrue(it.window.attributes.screenBrightness > 0f) }
+        ui.mainClock.advanceTimeBy(1200)
+        visible("1 / 2")
+        // Middle, swipe down: fullscreen; swipe up: back out.
+        ui.onRoot().performTouchInput {
+            swipe(Offset(width * 0.5f, height * 0.3f), Offset(width * 0.5f, height * 0.7f), 400)
+        }
+        ui.mainClock.advanceTimeBy(400)
+        ui.onNodeWithContentDescription("退出全屏").assertIsDisplayed()
+        ui.onRoot().performTouchInput {
+            swipe(Offset(width * 0.5f, height * 0.7f), Offset(width * 0.5f, height * 0.3f), 400)
+        }
+        ui.mainClock.advanceTimeBy(400)
+        ui.onNodeWithContentDescription("全屏").assertIsDisplayed()
+        visible("1 / 2")
+    }
+
+    @Test
+    fun playbackSettingsPersistSeekSpanLongPressOrderSlideAndDiagnostics() {
+        visible("我的").performClick()
+        visible("浏览与播放").performClick()
+        try {
+            choose("整条时长")
+            ui.waitUntil(5_000) { app.library.setting("seekSpan") == "0" }
+            choose("3.0×")
+            ui.waitUntil(5_000) { app.library.setting("longPressSpeed") == "3" }
+            choose("列表循环")
+            ui.waitUntil(5_000) { app.library.setting("repeat") == "LOOP" }
+            choose("播放诊断")
+            ui.waitUntil(5_000) { app.library.setting("diagnostics") == "1" }
+            choose("横屏中间上下滑切换全屏")
+            ui.waitUntil(5_000) { app.library.setting("slideFullscreen") == "0" }
+            assertEquals(SEEK_SPAN_WHOLE, model.seekSpan)
+            assertEquals("3", model.longPressSpeed)
+            assertEquals(PlayRepeat.LOOP, model.playOrder)
+            assertTrue(model.diagnostics)
+            assertTrue(!model.slideFullscreen)
+            choose("完成")
+            ui.waitUntil(5_000) { ui.onAllNodesWithText("有效播放秒数 · 1 到 300").fetchSemanticsNodes().isEmpty() }
+        } finally {
+            app.bridge.close()
+        }
     }
 
     @Test
