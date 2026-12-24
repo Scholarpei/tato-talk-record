@@ -54,6 +54,10 @@ internal class NativeTatoSource {
 
     private external fun establishSession(configDir: String, endpoint: String): String
     private external fun resetMediaPool()
+    private external fun resolveMedia(
+        configDir: String, endpoint: String, chat: String, message: Long,
+        mediaId: String, version: Long, size: Long
+    ): Boolean
 
     private external fun sendEmailCode(
         configDir: String,
@@ -146,6 +150,13 @@ internal class NativeTatoSource {
     fun releaseMedia() {
         loaded
         resetMediaPool()
+    }
+
+    fun resolve(configDir: File, video: Video): Boolean {
+        loaded
+        val message = video.message.toLongOrNull() ?: return false
+        return resolveMedia(configDir.path, ENDPOINT, video.chat, message,
+            video.mediaId, video.version, video.size)
     }
 
     private fun call(block: () -> String): NativeSourceResult {
@@ -287,11 +298,10 @@ class TatoLoginViewModel(application: Application) : AndroidViewModel(applicatio
         notice = ""
     }
 
-    fun forget() {
-        getApplication<RecordApp>().media.forgetAddresses()
-        File(configDir, "authkey.bin").delete()
-        native.releaseMedia()
-        configDir.deleteRecursively()
+    fun forget(source: TatoSourceViewModel) {
+        if (busy) return
+        busy = true
+        source.reset()
         authorized = false
         email = ""
         delivery = ""
@@ -299,7 +309,24 @@ class TatoLoginViewModel(application: Application) : AndroidViewModel(applicatio
         code = ""
         notice = ""
         error = ""
-        getApplication<RecordApp>().library.set("tatoSource", "0")
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    val app = getApplication<RecordApp>()
+                    app.library.set("tatoSource", "0")
+                    app.media.forgetAddresses()
+                    val key = File(configDir, "authkey.bin")
+                    check(key.delete() || !key.exists())
+                    native.releaseMedia()
+                    check(configDir.deleteRecursively())
+                    app.media.cache.clearPersonal()
+                }
+            } catch (_: Exception) {
+                error = "本机会话清理未完成，请重试"
+            } finally {
+                busy = false
+            }
+        }
     }
 
     private fun hasTransportKey() = File(configDir, "authkey.bin").length() == 256L
@@ -322,6 +349,7 @@ class TatoLoginViewModel(application: Application) : AndroidViewModel(applicatio
 @Composable
 fun TatoLoginSheet(openSource: () -> Unit, close: () -> Unit) {
     val vm = androidx.lifecycle.viewmodel.compose.viewModel<TatoLoginViewModel>()
+    val source = androidx.lifecycle.viewmodel.compose.viewModel<TatoSourceViewModel>()
     LaunchedEffect(Unit) { vm.refresh() }
     Panel("Tato 邮箱登录", close) {
         if (vm.authorized) {
@@ -335,7 +363,7 @@ fun TatoLoginSheet(openSource: () -> Unit, close: () -> Unit) {
             Button(onClick = openSource, modifier = Modifier.fillMaxWidth()) {
                 Text("选择对话并读取视频")
             }
-            TextButton(onClick = { vm.forget() }) { Text("退出并删除本机会话") }
+            TextButton(onClick = { vm.forget(source) }, enabled = !vm.busy) { Text("退出并删除本机会话") }
             return@Panel
         }
 

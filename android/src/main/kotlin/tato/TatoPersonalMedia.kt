@@ -15,8 +15,11 @@ class TatoPersonalMedia(context: Context) {
     private val thumbnailDir = File(application.noBackupFilesDir, "media/thumbnails").also { it.mkdirs() }
     private val posterLocks = ConcurrentHashMap<String, Any>()
 
-    fun source(video: Video): String? =
-        if (video.account == "tato" && video.mediaId.isNotBlank()) "tato:${video.mediaId}" else null
+    fun source(video: Video): String? {
+        if (video.account != "tato" || video.mediaId.isBlank()) return null
+        if ((application as RecordApp).library.setting("tatoSource") != "1") return null
+        return if (native.resolve(configDir, video)) "tato:${video.mediaId}" else null
+    }
 
     fun poster(video: Video): String? {
         if (video.account != "tato" || video.thumbId.isBlank()) return null

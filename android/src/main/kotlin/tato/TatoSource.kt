@@ -214,6 +214,7 @@ class TatoSourceViewModel(application: Application) : AndroidViewModel(applicati
     private val configDir = File(application.noBackupFilesDir, "tato-source")
     private val scanStore = ScanStore(application)
     private var scanJob: Job? = null
+    private var dialogsJob: Job? = null
 
     var dialogs by mutableStateOf<List<TatoDialog>>(emptyList())
         private set
@@ -234,7 +235,7 @@ class TatoSourceViewModel(application: Application) : AndroidViewModel(applicati
         if (busy || loaded) return
         busy = true
         error = ""
-        viewModelScope.launch {
+        dialogsJob = viewModelScope.launch {
             try {
                 val loadedDialogs = withContext(Dispatchers.IO) {
                     parseDialogs(native.dialogs(configDir))
@@ -247,6 +248,8 @@ class TatoSourceViewModel(application: Application) : AndroidViewModel(applicati
                 selected = scanStore.keys().filterTo(linkedSetOf()) { it in available }
                 hasRead = selected.isNotEmpty()
                 loaded = true
+            } catch (failure: CancellationException) {
+                throw failure
             } catch (failure: SourceFailure) {
                 error = message(failure.code)
             } catch (_: UnsatisfiedLinkError) {
@@ -394,6 +397,17 @@ class TatoSourceViewModel(application: Application) : AndroidViewModel(applicati
 
     fun stop() {
         scanJob?.cancel()
+    }
+
+    fun reset() {
+        dialogsJob?.cancel()
+        stop()
+        dialogs = emptyList()
+        selected = emptySet()
+        loaded = false
+        hasRead = false
+        error = ""
+        status = ""
     }
 
     companion object {

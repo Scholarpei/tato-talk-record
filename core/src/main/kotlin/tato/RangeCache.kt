@@ -171,6 +171,12 @@ class RangeCache(
         validators.clear()
     }
 
+    fun clearPersonal() = synchronized(disk) {
+        cacheEpoch++
+        files().filter { it.name.startsWith("direct-") }.forEach { it.delete() }
+        diskBytes = files().sumOf { it.length() }
+    }
+
     private fun load(file: File, start: Long, expectedLimit: Int = BLOCK): Chunk? = synchronized(disk) {
         if (!file.isFile) return null
         try {

@@ -113,6 +113,10 @@ struct PhotoPart {
 struct StoredMedia {
     access_hash: u64,
     version: i32,
+    #[serde(default)]
+    document_date: u32,
+    #[serde(default)]
+    size: i64,
     thumbnail: Option<PhotoPart>,
 }
 
@@ -464,6 +468,8 @@ fn fetch_history_inner(
             StoredMedia {
                 access_hash,
                 version: 0,
+                document_date,
+                size: size.max(0),
                 thumbnail: thumbnail.clone(),
             },
         );
@@ -941,7 +947,91 @@ pub extern "system" fn Java_tato_NativeTatoSource_resetMediaPool(
     _env: JNIEnv<'_>,
     _this: JObject<'_>,
 ) {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    DIALOGS.lock().unwrap_or_else(|e| e.into_inner()).clear();
     *MEDIA_POOL.lock().unwrap_or_else(|e| e.into_inner()) = MediaPool::default();
+}
+
+// A logout drops temporary references, while the catalog keeps its scan cursor.
+// Resolve just the requested origin again instead of replaying the entire chat.
+fn resolve_media(
+    config_dir: &Path,
+    endpoint: &str,
+    chat: &str,
+    message: u32,
+    media_id: &str,
+    version: i64,
+    size: i64,
+) -> Result<(), String> {
+    let cached = {
+        let mut pool = MEDIA_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        pool.registry
+            .get_or_insert_with(|| load_media_registry(config_dir))
+            .get(media_id)
+            .cloned()
+    };
+    if let Some(media) = cached {
+        if (media.document_date == 0 || i64::from(media.document_date) == version)
+            && (media.size == 0 || media.size == size)
+        {
+            return Ok(());
+        }
+        return Err("MEDIA_CHANGED".into());
+    }
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (kind, id) = chat.split_once('_').ok_or("PEER_INVALID")?;
+    let peer = id.parse::<u32>().map_err(|_| "PEER_INVALID")?;
+    let offset = message.checked_add(1).ok_or("OFFSET_INVALID")?;
+    if !DIALOGS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_key(&format!("{kind}:{peer}"))
+    {
+        list_dialogs_inner(config_dir, endpoint)?;
+    }
+    let page = fetch_history_inner(config_dir, endpoint, kind, peer, offset, 1)?;
+    if page.videos.iter().any(|row| {
+        row.message == message.to_string()
+            && row.media_id == media_id
+            && row.version == version
+            && row.size == size
+    }) {
+        Ok(())
+    } else {
+        Err("MEDIA_CHANGED".into())
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_tato_NativeTatoSource_resolveMedia(
+    mut env: JNIEnv<'_>,
+    _this: JObject<'_>,
+    config_dir: jstring,
+    endpoint: jstring,
+    chat: jstring,
+    message: i64,
+    media_id: jstring,
+    version: i64,
+    size: i64,
+) -> jni::sys::jboolean {
+    let result = (|| {
+        let directory = jni_string(&mut env, config_dir)?;
+        let endpoint = jni_string(&mut env, endpoint)?;
+        let chat = jni_string(&mut env, chat)?;
+        let media_id = jni_string(&mut env, media_id)?;
+        let message = u32::try_from(message).map_err(|_| "OFFSET_INVALID")?;
+        resolve_media(
+            Path::new(&directory),
+            &endpoint,
+            &chat,
+            message,
+            &media_id,
+            version,
+            size,
+        )
+    })();
+    result.is_ok().into()
 }
 
 fn send_email_code_inner(
