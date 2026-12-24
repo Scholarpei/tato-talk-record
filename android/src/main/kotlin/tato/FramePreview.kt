@@ -7,6 +7,7 @@ import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import java.io.Closeable
 import java.io.IOException
 import java.net.HttpURLConnection
@@ -34,8 +35,11 @@ enum class PreviewSize(val label: String, val key: String, val heightDp: Int) {
 internal class RangeDataSource(address: String, size: Long) : MediaDataSource() {
     private val url = URL(address)
     @Volatile private var length = size
-    private val blocks = object : LinkedHashMap<Long, ByteArray>(16, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Long, ByteArray>) = size > 16
+    // `this.size` is required: the constructor parameter `size` shadows the map's size inside this
+    // object, and the bare name made every insert evict at once, so no block was ever reused.
+    private val blocks = object : LinkedHashMap<Long, ByteArray>(CACHED_BLOCKS, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Long, ByteArray>) =
+            this.size > CACHED_BLOCKS
     }
     @Volatile private var closed = false
 
@@ -91,16 +95,29 @@ internal class RangeDataSource(address: String, size: Long) : MediaDataSource() 
 
     private fun fetch(start: Long): ByteArray {
         val end = min(start + BLOCK, length) - 1
+        val began = SystemClock.elapsedRealtime()
         val connection = url.openConnection() as HttpURLConnection
         try {
             connection.connectTimeout = TIMEOUT
             connection.readTimeout = TIMEOUT
             connection.setRequestProperty("Range", "bytes=$start-$end")
             connection.setRequestProperty("Accept-Encoding", "identity")
-            if (connection.responseCode !in setOf(200, 206)) throw IOException("range $start-$end: HTTP ${connection.responseCode}")
+            val code = connection.responseCode
+            // The bridge answers a range with 206. A 200 means a sequential-only source is sending
+            // the whole file, which must not be pulled into memory for a single block.
+            if (code != 206) throw IOException("block $start-$end unavailable: HTTP $code")
             val bytes = connection.inputStream.use { it.readBytes() }
-            if (bytes.size.toLong() != end - start + 1) throw IOException("range $start-$end: ${bytes.size} bytes")
+            if (bytes.size.toLong() != end - start + 1) {
+                throw IOException("block $start-$end unavailable: ${bytes.size} of ${end - start + 1} bytes")
+            }
             return bytes
+        } catch (error: Exception) {
+            // The retriever turns a failed read into a null frame without a Java exception, so
+            // this line is the only trace of a popup that never shows a picture.
+            TatoDiagnostics.error("preview",
+                "block $start unavailable after ${SystemClock.elapsedRealtime() - began}ms: " +
+                    "${error.javaClass.simpleName}: ${error.message}")
+            throw error
         } finally {
             connection.disconnect()
         }
@@ -108,6 +125,7 @@ internal class RangeDataSource(address: String, size: Long) : MediaDataSource() 
 
     private companion object {
         const val TIMEOUT = 15_000
+        const val CACHED_BLOCKS = 32
         val CONTENT_RANGE = Regex("""bytes \d+-\d+/(\d+)""")
     }
 }
@@ -133,6 +151,15 @@ internal class FramePreview(private val context: Context) : Closeable {
     private var generation = 0
     private var attempts = 0
     private var step = 0L
+    private var announced = false
+    private var firstFrame = false
+    private var lastOption = "?"
+    // This device's decoder HAL stalls a second video decoder for 10-40 s when it is created
+    // while the player is still starting its own. The first decode therefore waits for playback
+    // to render a frame, and for any wall preview to release its decoder, within a bound.
+    @Volatile private var settled = false
+    @Volatile private var settleDeadline = 0L
+    private var decoded = false
     var durationMs: Long = 0
     var onFrame: ((Long, Bitmap) -> Unit)? = null
     private var size = 0L
@@ -142,6 +169,9 @@ internal class FramePreview(private val context: Context) : Closeable {
         uri = Uri.parse(address)
         this.address = address
         size = bytes
+        settled = false
+        decoded = false
+        settleDeadline = SystemClock.elapsedRealtime() + SETTLE_LIMIT_MS
         // Opening the retriever and reading the index costs more than a frame. Pay it in the
         // background while the video starts, so the first drag only waits for the frame itself.
         executor.execute {
@@ -149,6 +179,11 @@ internal class FramePreview(private val context: Context) : Closeable {
                 .onFailure { TatoDiagnostics.error("preview", "retriever open failed", it) }
         }
         drain()
+    }
+
+    /** Playback rendered its first frame, or gave up starting, so no decoder is mid-setup. */
+    fun playbackSettled() {
+        settled = true
     }
 
     // Roughly 150 preview slots per video, never finer than one second. The step is fixed the
@@ -174,11 +209,14 @@ internal class FramePreview(private val context: Context) : Closeable {
         pending = null
         busy = true
         val gen = generation
+        val started = SystemClock.elapsedRealtime()
         executor.execute {
+            if (!decoded) awaitSettled()
             val bitmap = runCatching {
                 val retriever = openRetriever()
-                if (closed) null else frame(retriever, target)
+                if (closed) null else frame(retriever, target).also { if (it != null) decoded = true }
             }.onFailure { TatoDiagnostics.error("preview", "keyframe at ${target}ms unavailable", it) }.getOrNull()
+            val elapsed = SystemClock.elapsedRealtime() - started
             if (bitmap != null) synchronized(frames) {
                 frames.getOrPut(target) { bitmap }
                 order.remove(target)
@@ -188,15 +226,33 @@ internal class FramePreview(private val context: Context) : Closeable {
             main.post {
                 busy = false
                 if (gen != generation) return@post
-                if (bitmap != null) onFrame?.invoke(target, bitmap)
-                // A failed open or decode gets a few quiet retries instead of leaving the popup
-                // empty until the finger moves again.
-                if (bitmap == null && attempts < 3) {
+                if (bitmap != null) {
+                    if (!firstFrame || elapsed >= SLOW_FRAME_MS) {
+                        TatoDiagnostics.info("preview",
+                            "frame ${target}ms via $lastOption in ${elapsed}ms ${bitmap.width}x${bitmap.height}")
+                    }
+                    firstFrame = true
+                    onFrame?.invoke(target, bitmap)
+                }
+                // A failed open or decode gets a few backing-off retries instead of leaving the
+                // popup empty until the finger moves again.
+                if (bitmap == null && attempts < RETRY_DELAYS_MS.size) {
                     attempts++
                     if (pending == null) pending = target
-                    main.postDelayed({ if (gen == generation) drain() }, 250)
-                } else drain()
+                    main.postDelayed({ if (gen == generation) drain() }, RETRY_DELAYS_MS[attempts - 1])
+                } else {
+                    if (bitmap == null) TatoDiagnostics.error("preview", "gave up at ${target}ms after ${attempts} retries")
+                    drain()
+                }
             }
+        }
+    }
+
+    // Executor thread only. Sleeping here holds no lock: later requests queue behind this one.
+    private fun awaitSettled() {
+        val wallIdle = { previewDecoders.availablePermits == WALL_DECODERS }
+        while (!closed && SystemClock.elapsedRealtime() < settleDeadline && (!settled || !wallIdle())) {
+            Thread.sleep(40)
         }
     }
 
@@ -221,18 +277,32 @@ internal class FramePreview(private val context: Context) : Closeable {
         }
         source = createdSource
         retriever = created
+        if (!announced) {
+            announced = true
+            val mime = runCatching { created.extractMetadata(MediaMetadataRetriever.METADATA_KEY_MIMETYPE) }.getOrNull()
+            val reported = runCatching { created.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION) }
+                .getOrNull()?.toLongOrNull()
+            TatoDiagnostics.info("preview",
+                "retriever ready mime=$mime duration=${reported ?: "?"}ms size=$size bytes " +
+                    (if (createdSource != null) "served by the bridge" else "opened by the platform resolver"))
+        }
         return created
     }
 
-    private fun frame(source: MediaMetadataRetriever, positionMs: Long): Bitmap? {
+    private fun frame(retriever: MediaMetadataRetriever, positionMs: Long): Bitmap? {
         // A sync frame is cheapest. Some containers report no sync sample at the requested time;
         // fall back to the neighbours before paying for an exact decode.
-        for (option in intArrayOf(MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
-            MediaMetadataRetriever.OPTION_PREVIOUS_SYNC, MediaMetadataRetriever.OPTION_NEXT_SYNC,
-            MediaMetadataRetriever.OPTION_CLOSEST)) {
-            val bitmap = runCatching { source.getFrameAtTime(positionMs * 1000, option) }.getOrNull() ?: continue
-            return scaled(bitmap)
+        val failures = ArrayList<String>(OPTIONS.size)
+        for (index in OPTIONS.indices) {
+            val result = runCatching { retriever.getFrameAtTime(positionMs * 1000, OPTIONS[index]) }
+            val bitmap = result.getOrNull()
+            if (bitmap != null) {
+                lastOption = OPTION_NAMES[index]
+                return scaled(bitmap)
+            }
+            failures += OPTION_NAMES[index] + "=" + (result.exceptionOrNull()?.javaClass?.simpleName ?: "null")
         }
+        TatoDiagnostics.error("preview", "no frame at ${positionMs}ms: ${failures.joinToString(" ")}")
         return null
     }
 
@@ -246,6 +316,13 @@ internal class FramePreview(private val context: Context) : Closeable {
 
     private companion object {
         const val TARGET = 540
+        const val SLOW_FRAME_MS = 800
+        const val SETTLE_LIMIT_MS = 2_500
+        val RETRY_DELAYS_MS = longArrayOf(300, 600, 1200)
+        val OPTIONS = intArrayOf(MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+            MediaMetadataRetriever.OPTION_PREVIOUS_SYNC, MediaMetadataRetriever.OPTION_NEXT_SYNC,
+            MediaMetadataRetriever.OPTION_CLOSEST)
+        val OPTION_NAMES = arrayOf("closest-sync", "previous-sync", "next-sync", "closest")
     }
 
     override fun close() {

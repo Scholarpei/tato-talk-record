@@ -27,7 +27,6 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.*
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
@@ -183,7 +182,6 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
     var chrome by remember { mutableStateOf(true) }
     var videoWidth by remember { mutableIntStateOf(0) }
     var videoHeight by remember { mutableIntStateOf(0) }
-    var previewFrame by remember { mutableStateOf<Pair<Long, Bitmap>?>(null) }
     var seekOrigin by remember { mutableLongStateOf(0) }
     var seekCancel by remember { mutableStateOf(false) }
     var hud by remember { mutableStateOf<Hud?>(null) }
@@ -205,6 +203,8 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
     val video = selectedVersion ?: card.video
     val failedSources = remember(video.rowId) { mutableSetOf<String>() }
     var retryAt by remember(video.rowId) { mutableStateOf<Long?>(null) }
+    // Keyed per video so the first drag on the next clip cannot show the previous clip's picture.
+    var previewFrame by remember(video.rowId) { mutableStateOf<Pair<Long, Bitmap>?>(null) }
     val preview = remember(video.rowId, attempt) {
         FramePreview(context.applicationContext).also { created ->
             created.onFrame = { bucket, bitmap -> previewFrame = bucket to bitmap }
@@ -393,10 +393,14 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
                 videoWidth = videoSize.width
                 videoHeight = videoSize.height
             }
+            override fun onRenderedFirstFrame() {
+                if (watch === current) preview.playbackSettled()
+            }
             override fun onPlaybackStateChanged(state: Int) {
                 if (watch !== current) return
                 waiting = state == Player.STATE_BUFFERING
                 if (waiting) media.prioritizePlayback()
+                if (state == Player.STATE_READY || state == Player.STATE_ENDED) preview.playbackSettled()
                 if (state == Player.STATE_ENDED && !changing) {
                     save(true)
                     when {
@@ -410,6 +414,7 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
                 if (watch !== current) return
                 TatoDiagnostics.error("player", "media3 playback error code=${error.errorCode}", error)
                 media.prioritizePlayback()
+                preview.playbackSettled()
                 if (error.errorCode in 2000..2999 && card.sources > 1 && failedSources.add(source.rowId)) {
                     retryAt = player.currentPosition.coerceAtLeast(0)
                     save()
@@ -892,6 +897,16 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
             val height = minOf(vm.previewSize.heightDp.dp, maxHeight, maxWidth / aspect)
             val width = height * aspect
             val ready = previewFrame?.first == preview.bucket(target)
+            // The last frame stays at full brightness while the next one decodes. Dimming it on
+            // every bucket made fast scrubs flicker, so only a slow frame gets the corner spinner.
+            var slowFrame by remember { mutableStateOf(false) }
+            LaunchedEffect(target, ready) {
+                slowFrame = false
+                if (!ready) {
+                    delay(300)
+                    slowFrame = true
+                }
+            }
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Box(Modifier.width(width).height(height).clip(RoundedCornerShape(12.dp))
@@ -900,10 +915,9 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
                         .semantics { contentDescription = "关键帧预览" }, contentAlignment = Alignment.Center) {
                         if (seekCancel) Text("已取消", color = Ink, style = MaterialTheme.typography.labelLarge)
                         else previewFrame?.second?.let {
-                            Image(it.asImageBitmap(), null, Modifier.fillMaxSize().alpha(if (ready) 1f else .55f),
-                                contentScale = ContentScale.Fit)
-                        }
-                        if (!seekCancel && !ready) CircularProgressIndicator(
+                            Image(it.asImageBitmap(), null, Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
+                        } ?: CircularProgressIndicator(Modifier.size(18.dp), color = Hint, strokeWidth = 2.dp)
+                        if (!seekCancel && slowFrame) CircularProgressIndicator(
                             Modifier.size(18.dp).align(Alignment.BottomEnd).padding(6.dp), color = Hint, strokeWidth = 2.dp)
                     }
                     if (!seekCancel) {

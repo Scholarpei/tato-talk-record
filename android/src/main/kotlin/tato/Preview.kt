@@ -23,7 +23,9 @@ import kotlinx.coroutines.sync.withPermit
 
 private const val FRAMES = 14
 private const val INTERVAL_MS = 150
-private val decoders = Semaphore(2)
+private const val COVER_HASH_LIMIT = 8L * 1024 * 1024
+internal const val WALL_DECODERS = 2
+internal val previewDecoders = Semaphore(WALL_DECODERS)
 private val generating = mutableSetOf<String>()
 
 /** A short filmstrip lets the visible wall animate without one live player per tile. */
@@ -49,7 +51,7 @@ fun LoopPreview(vm: LibraryViewModel, video: Video, animate: Boolean) {
                     target.delete()
                 }
                 if (!online && app.library.item(video.rowId)?.url?.startsWith("content:") != true) return@withContext null
-                decoders.withPermit {
+                previewDecoders.withPermit {
                     ensureActive()
                     if (!synchronized(generating) { generating.add(video.fileId) }) return@withPermit null
                     try {
@@ -68,6 +70,7 @@ fun LoopPreview(vm: LibraryViewModel, video: Video, animate: Boolean) {
                     }
                 }
             }
+            if (strip != null && video.size > 0 && video.size <= COVER_HASH_LIMIT) vm.fingerprint(video)
             if (strip != null) while (isActive) {
                 delay(INTERVAL_MS.toLong())
                 frame = (frame + 1) % FRAMES
