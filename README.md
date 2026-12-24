@@ -35,6 +35,16 @@ NDK 安装必须包含 `toolchains/llvm/prebuilt/windows-x86_64/bin/clang.exe`�
 ./gradlew.bat -PdesktopOnly :desktop:createDistributable
 ~~~
 
+Windows 真机部署时，连接已授权 USB 调试的 arm64 手机，在仓库根目录用 PowerShell 运行 [部署脚本](tools/deploy-android.ps1)。
+
+~~~powershell
+./tools/deploy-android.ps1
+~~~
+
+默认清理 Android 构建目录，通过 Gradle 构建 Rust 原生库和 Debug APK，覆盖安装并启动映迹。脚本在安装前核对 APK 内的 Tato 原生库，安装后核对手机上的 APK SHA-256 和版本。同版本覆盖安装也能确认包内容一致。
+
+日常增量构建加 `-NoClean`，只安装和校验加 `-NoLaunch`，连接多台设备时加 `-Serial 设备序列号`。参数可以组合使用。
+
 Windows 端在「播放器和缓存」选择 64 位 libmpv-2.dll，或在本机设置 TATO_LIBMPV。动态预览使用 PATH 上的 ffmpeg。目录默认位于当前用户的 LocalAppData/TatoRecord，可用 TATO_RECORD_DIR 指定隔离目录。
 
 先在 server 目录构建 Rust 服务可启用双客户端联调测试。设置 TATO_BENCH=1 启用 10 万条目录性能测试。设置 TATO_TEST_MPV 和 TATO_TEST_CLIP 可验证 libmpv 实际播放、暂停和拖动。详见 [开发规格和验收用例](specs/README.md)。

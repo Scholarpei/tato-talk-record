@@ -1,0 +1,152 @@
+[CmdletBinding()]
+param(
+    [string]$Serial,
+    [switch]$NoClean,
+    [switch]$NoLaunch
+)
+
+$ErrorActionPreference = 'Stop'
+$repoRoot = (Resolve-Path "$PSScriptRoot/..").Path
+$build = "$repoRoot/android/build"
+$apkDir = "$build/outputs/apk/debug"
+$apk = "$apkDir/android-debug.apk"
+$packageName = 'com.scholarpei.tatorecord'
+
+function Invoke-Checked([string]$FilePath, [string[]]$Arguments) {
+    & $FilePath @Arguments
+    if ($LASTEXITCODE -ne 0) {
+        throw "Exit $LASTEXITCODE from $FilePath $($Arguments -join ' ')"
+    }
+}
+
+function Get-AndroidSdk {
+    $properties = "$repoRoot/local.properties"
+    if (Test-Path -LiteralPath $properties) {
+        foreach ($line in Get-Content -LiteralPath $properties) {
+            if ($line -match '^\s*sdk\.dir\s*=\s*(.+)$') {
+                return $Matches[1].Trim().Replace('\:', ':').Replace('\\', '/').Replace('\', '/')
+            }
+        }
+    }
+    foreach ($candidate in @($env:ANDROID_HOME, $env:ANDROID_SDK_ROOT, "$env:LOCALAPPDATA/Android/Sdk")) {
+        if ($candidate -and (Test-Path -LiteralPath "$candidate/platform-tools/adb.exe")) {
+            return $candidate
+        }
+    }
+    throw 'Set sdk.dir in local.properties or specify ANDROID_HOME.'
+}
+
+function Select-Device([string]$RequestedSerial) {
+    $online = @(Invoke-Checked $adb @('devices') | ForEach-Object {
+        if ($_ -match '^(\S+)\s+device\s*$') { $Matches[1] }
+    })
+    if ($RequestedSerial) {
+        if ($online -cnotcontains $RequestedSerial) { throw "Device offline or missing: $RequestedSerial" }
+        return $RequestedSerial
+    }
+    if ($online.Count -eq 0) { throw 'No devices online. Check USB debugging and authorization.' }
+    if ($online.Count -gt 1) { throw "Select a device with -Serial from: $($online -join ', ')" }
+    return $online[0]
+}
+
+function Assert-NativeLibrary {
+    # Compare the generated library with the APK after the same stripping step as AGP.
+    $library = 'arm64-v8a/libtatorecord_source.so'
+    $generated = "$build/generated/tatoSource/jniLibs/$library"
+    $stripped = "$build/deploy-check.so"
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $archive = [IO.Compression.ZipFile]::OpenRead($apk)
+    try {
+        $entry = $archive.GetEntry("lib/$library")
+        if (!$entry) { throw "APK is missing $library" }
+        $stream = $entry.Open()
+        try {
+            $packedHash = (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash
+        } finally {
+            $stream.Dispose()
+        }
+        Invoke-Checked $strip @('--strip-unneeded', '-o', $stripped, $generated)
+        if ($packedHash -ne (Get-FileHash -LiteralPath $stripped).Hash) {
+            throw 'Native library mismatch. Run a clean deployment before installing.'
+        }
+        Write-Host "Native SHA-256 verified: $packedHash"
+    } finally {
+        $archive.Dispose()
+        if (Test-Path -LiteralPath $stripped) { Remove-Item -LiteralPath $stripped }
+    }
+}
+
+$sdk = Get-AndroidSdk
+$adb = "$sdk/platform-tools/adb.exe"
+if (!(Test-Path -LiteralPath $adb)) { throw "Missing adb: $adb" }
+$device = Select-Device $Serial
+$ndkSetting = Select-String -LiteralPath "$repoRoot/android/build.gradle.kts" -Pattern '^\s*ndkVersion\s*=\s*"([^"]+)"'
+$ndk = $ndkSetting.Matches[0].Groups[1].Value
+$strip = "$sdk/ndk/$ndk/toolchains/llvm/prebuilt/windows-x86_64/bin/llvm-strip.exe"
+if (!(Test-Path -LiteralPath $strip)) { throw "Install Android NDK $ndk in $sdk" }
+
+Write-Host "[1/5] Building for $device"
+$oldPath = $env:Path
+$oldCargoHome = $env:CARGO_HOME
+$oldAndroidHome = $env:ANDROID_HOME
+Push-Location -LiteralPath $repoRoot
+try {
+    $env:ANDROID_HOME = $sdk
+    $env:Path = "$env:USERPROFILE/.cargo/bin;$oldPath"
+    $env:CARGO_HOME = "$repoRoot/.work/cargo-home"
+    New-Item -ItemType Directory -Force -Path $env:CARGO_HOME | Out-Null
+    $config = "$env:CARGO_HOME/config.toml"
+    if (!(Test-Path -LiteralPath $config)) {
+        @('[source.crates-io]', 'registry = "sparse+https://index.crates.io/"') | Set-Content -LiteralPath $config -Encoding ASCII
+    }
+    Get-Command cargo, cargo-ndk, rustup -CommandType Application | Out-Null
+    $targets = Invoke-Checked rustup @('target', 'list', '--installed')
+    if ($targets -notcontains 'aarch64-linux-android') { throw 'Run rustup target add aarch64-linux-android' }
+
+    $tasks = @('-PandroidOnly')
+    if (!$NoClean) { $tasks += ':android:clean' }
+    $tasks += ':android:assembleDebug'
+    Invoke-Checked "$repoRoot/gradlew.bat" $tasks
+} finally {
+    $env:Path = $oldPath
+    $env:CARGO_HOME = $oldCargoHome
+    $env:ANDROID_HOME = $oldAndroidHome
+    Pop-Location
+}
+
+Write-Host '[2/5] Checking debug APK and native library'
+$metadata = Get-Content -Raw -LiteralPath "$apkDir/output-metadata.json" | ConvertFrom-Json
+$output = $metadata.elements[0]
+if ($metadata.applicationId -ne $packageName -or $metadata.variantName -ne 'debug' -or
+    $output.outputFile -ne 'android-debug.apk') { throw 'Unexpected Gradle APK metadata.' }
+Assert-NativeLibrary
+$hash = (Get-FileHash -LiteralPath $apk).Hash
+
+Write-Host "[3/5] Installing $apk"
+Invoke-Checked $adb @('-s', $device, 'install', '-r', '-d', $apk)
+
+Write-Host '[4/5] Checking installed APK and version'
+$paths = Invoke-Checked $adb @('-s', $device, 'shell', 'pm', 'path', $packageName)
+$base = $paths | Where-Object { $_ -match '^package:.+/base\.apk$' } | Select-Object -First 1
+if (!$base) { throw "No installed base APK for $packageName" }
+$remote = Invoke-Checked $adb @('-s', $device, 'shell', 'sha256sum', $base.Substring(8))
+if (($remote -split '\s+')[0] -ne $hash) { throw 'Installed APK differs from local build.' }
+$info = Invoke-Checked $adb @('-s', $device, 'shell', 'dumpsys', 'package', $packageName)
+$details = $info | Where-Object { $_ -match '^\s*(versionCode|versionName|lastUpdateTime)=' }
+if (!($details -match "^\s*versionCode=$($output.versionCode)(\s|$)") -or
+    !($details -match "^\s*versionName=$([regex]::Escape($output.versionName))\s*$")) {
+    throw 'Installed version differs from Gradle metadata.'
+}
+$details
+Write-Host "APK SHA-256 verified: $hash"
+
+if (!$NoLaunch) {
+    Write-Host '[5/5] Starting app'
+    $launch = Invoke-Checked $adb @('-s', $device, 'shell', 'am', 'start', '-S', '-W', '-n', "$packageName/tato.MainActivity")
+    $launch
+    if (!($launch -match '^Status:\s+ok\s*$')) { throw 'Activity launch failed.' }
+    $appPid = Invoke-Checked $adb @('-s', $device, 'shell', 'pidof', $packageName)
+    Write-Host "Running on $device (PID $appPid)"
+} else {
+    Write-Host "[5/5] Verified installation on $device. Launch skipped."
+}
