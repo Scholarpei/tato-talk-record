@@ -97,7 +97,7 @@ internal class Sql(path: String) : AutoCloseable {
         exec("PRAGMA journal_mode=WAL")
         exec("PRAGMA foreign_keys=ON")
         val version = number("PRAGMA user_version").toInt()
-        require(version in 0..6) { "请更新客户端后再打开此版本的目录" }
+        require(version in 0..7) { "请更新客户端后再打开此版本的目录" }
         if (version < 2) transaction {
             if (version == 0) for (statement in schema) exec(statement)
             exec("CREATE TABLE lists(id TEXT PRIMARY KEY,title TEXT NOT NULL,deleted INTEGER NOT NULL)")
@@ -122,6 +122,23 @@ internal class Sql(path: String) : AutoCloseable {
         if (version < 6) transaction {
             migrateIdentity()
             exec("PRAGMA user_version=6")
+        }
+        if (version < 7) transaction {
+            addColumns("clips", "doc INTEGER")
+            exec("CREATE UNIQUE INDEX IF NOT EXISTS clips_doc ON clips(doc)")
+            exec("CREATE VIRTUAL TABLE IF NOT EXISTS clip_search USING fts5(terms, tokenize='ascii')")
+            exec("""CREATE TRIGGER IF NOT EXISTS drop_document AFTER DELETE ON clips BEGIN
+                DELETE FROM clip_search WHERE rowid=old.doc;
+            END""")
+            while (true) {
+                val batch = rows("SELECT id,haystack FROM clips WHERE doc IS NULL LIMIT 256") {
+                    getText(0) to getText(1)
+                }
+                if (batch.isEmpty()) break
+                for ((id, text) in batch) exec("UPDATE clips SET doc=? WHERE id=?", indexText(id, text), id)
+            }
+            createCatalogTables()
+            exec("PRAGMA user_version=7")
         }
     }
 

@@ -22,6 +22,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import coil.compose.AsyncImage
 import java.time.*
 import java.time.format.DateTimeFormatter
@@ -37,6 +40,11 @@ fun dateLabel(time: Long): String = if (time == 0L) "未知日期" else
 fun Wall(vm: LibraryViewModel, grid: LazyStaggeredGridState, saved: Boolean, covered: Boolean, open: (String) -> Unit) {
     val scope = rememberCoroutineScope()
     val query = vm.query
+    val source = androidx.lifecycle.viewmodel.compose.viewModel<TatoSourceViewModel>()
+    val dateRange = query.dateRange()
+    val pending = dateRange?.let { range ->
+        source.tasks.values.toList().inScope(query).firstOrNull { it.pending(range, System.currentTimeMillis()) }
+    }
     val cards = vm.cards
     var menu by remember { mutableStateOf<Card?>(null) }
     var filterSheet by remember { mutableStateOf(false) }
@@ -50,8 +58,23 @@ fun Wall(vm: LibraryViewModel, grid: LazyStaggeredGridState, saved: Boolean, cov
     val inFront = !covered && chosen.isEmpty() && menu == null && !filterSheet && !sourceMenu &&
         vm.saving == null && !vm.manageLists && !calendar
     val isScrolling = grid.isScrollInProgress
+    val owner = LocalLifecycleOwner.current
     val first by remember(grid) { derivedStateOf { grid.firstVisibleItemIndex } }
     val latestGrid by rememberUpdatedState(grid)
+    DisposableEffect(owner, vm) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_PAUSE -> vm.cancelPosterPrefetch()
+                Lifecycle.Event.ON_RESUME -> vm.resumePosterPrefetch()
+                else -> Unit
+            }
+        }
+        owner.lifecycle.addObserver(observer)
+        onDispose {
+            owner.lifecycle.removeObserver(observer)
+            vm.cancelPosterPrefetch()
+        }
+    }
     DisposableEffect(saved, query) {
         onDispose {
             if (!saved && vm.query == query) vm.rememberPosition(latestGrid.firstVisibleItemIndex)
@@ -78,8 +101,10 @@ fun Wall(vm: LibraryViewModel, grid: LazyStaggeredGridState, saved: Boolean, cov
             if (size > 0 && index >= size - 18) vm.more()
         }
     }
-    LaunchedEffect(inFront, isScrolling, vm.mode, cards.size, vm.columns, vm.refreshId) {
+    LaunchedEffect(inFront, isScrolling, vm.mode, cards.size, vm.columns, vm.refreshId,
+        vm.previewNetwork, vm.playback) {
         active = emptySet()
+        vm.cancelPosterPrefetch()
         if (!inFront || isScrolling) return@LaunchedEffect
         delay(300)
         val info = grid.layoutInfo
@@ -87,6 +112,7 @@ fun Wall(vm: LibraryViewModel, grid: LazyStaggeredGridState, saved: Boolean, cov
         val visible = info.visibleItemsInfo.sortedBy { abs(it.offset.y + it.size.height / 2 - center) }
         active = if (vm.mode == ViewMode.SMART) visible.take(3).map { it.index }.toSet()
                  else visible.map { it.index }.toSet()
+        info.visibleItemsInfo.maxOfOrNull { it.index }?.let { vm.prefetchPosters(it + 1) }
     }
     BackHandler(chosen.isNotEmpty() || searching) {
         if (chosen.isNotEmpty()) chosen.clear() else {
@@ -108,7 +134,7 @@ fun Wall(vm: LibraryViewModel, grid: LazyStaggeredGridState, saved: Boolean, cov
             } else {
                 if (searching) {
                     OutlinedTextField(search, { search = it }, singleLine = true,
-                        placeholder = { Text("说明、文件名、对话") }, modifier = Modifier.weight(1f),
+                        placeholder = { Text("说明、文件名、对话、发送者") }, modifier = Modifier.weight(1f),
                         trailingIcon = { Tool(Icons.Outlined.Close, "关闭搜索") {
                             searching = false; search = ""; vm.reload(query.copy(text = ""), true)
                         } })
@@ -191,10 +217,13 @@ fun Wall(vm: LibraryViewModel, grid: LazyStaggeredGridState, saved: Boolean, cov
             Tool(Icons.Outlined.Refresh, "刷新") { vm.reload() }
         }
 
+        if (vm.newVideos) TextButton(onClick = { vm.reload(query, true) }) { Text("有新视频，点击刷新") }
+        if (pending != null) Text("待索引 · " + pending.summary(),
+            Modifier.padding(horizontal = 14.dp), color = Hint, fontSize = 12.sp)
         if (!vm.loaded || vm.loading && cards.isEmpty()) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
         } else if (cards.isEmpty()) {
-            val initial = vm.dialogs.isEmpty() && !saved
+            val initial = vm.dialogs.isEmpty() && !saved && dateRange == null
             val filtered = query != query.clearFilters()
             val later = query.filter == Filter.LATER
             Column(Modifier.fillMaxSize().padding(horizontal = 28.dp),
@@ -203,6 +232,8 @@ fun Wall(vm: LibraryViewModel, grid: LazyStaggeredGridState, saved: Boolean, cov
                     Modifier.size(52.dp), tint = Aqua)
                 Spacer(Modifier.height(18.dp))
                 Heading(when {
+                    pending != null -> "待索引"
+                    dateRange != null -> "所选日期没有匹配的视频"
                     initial -> "添加你的第一组视频"
                     filtered -> "没有匹配的视频"
                     later -> "还没有稍后看的视频"
@@ -211,6 +242,7 @@ fun Wall(vm: LibraryViewModel, grid: LazyStaggeredGridState, saved: Boolean, cov
                     else -> "没有匹配的视频"
                 })
                 Text(when {
+                    pending != null -> "可在 Tato 对话中查看进度或重试。"
                     initial -> "从聊天导出目录、系统分享或机器人开始。"
                     filtered -> "试试更换日期、关键词或观看状态。"
                     later -> "长按视频，选择「稍后看」。"
@@ -303,6 +335,16 @@ private fun VideoCard(vm: LibraryViewModel, card: Card, animate: Boolean, select
         if (card.playable) LoopPreview(vm, video, animate)
         Box(Modifier.fillMaxSize().background(Brush.verticalGradient(
             listOf(Color.Black.copy(alpha = .24f), Color.Transparent, Color.Black.copy(alpha = .56f)))))
+        if (vm.query.text.isNotBlank()) {
+            val terms = searchTerms(vm.query.text)
+            val match = listOf("说明" to video.caption, "文件名" to video.fileName,
+                "对话" to video.chatName, "发送者" to video.sender)
+                .filter { (_, value) -> terms.any { value.contains(it, ignoreCase = true) } }
+                .joinToString("、") { it.first }
+            Text("${video.chatName} · $match\n${dateLabel(video.sent)}", Modifier.align(Alignment.BottomStart)
+                .padding(start = 4.dp, bottom = 21.dp).background(Color.Black.copy(alpha = .56f)),
+                fontSize = 10.sp, lineHeight = 13.sp, color = Color.White, maxLines = 3, overflow = TextOverflow.Ellipsis)
+        }
         if (card.sources > 1) Text(card.sources.toString() + " 来源",
             Modifier.align(Alignment.TopStart).clickable(onClick = sources).padding(5.dp),
             fontSize = 10.sp, color = Color.White)

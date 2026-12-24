@@ -74,7 +74,7 @@ class IdentityMigrationTest {
             val cipher = LibraryCipher(newLibraryKey())
             lateinit var sealed: Envelope
             Library(path).use { db ->
-                assertEquals(6L, db.db.number("PRAGMA user_version"))
+                assertEquals(7L, db.db.number("PRAGMA user_version"))
                 assertEquals(7700L, db.playhead(old.fileId).first)
                 assertEquals("manual-v1", db.relationEvidence().single().algorithm)
                 assertTrue(db.page().items.single().favorite)

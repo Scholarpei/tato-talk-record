@@ -276,9 +276,9 @@ class Library(private val path: String) : AutoCloseable {
             VALUES(?,?,?,?,?,?,?,?)""", v.fileId, v.fileId, v.account, v.mediaId, v.size, v.duration, v.fileId, v.fileId)
         val text = listOf(v.caption, v.fileName, v.chatName, v.sender).joinToString(" ").lowercase()
         db.exec(
-            "INSERT OR REPLACE INTO clips VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT OR REPLACE INTO clips VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             v.rowId, v.origin, v.fileId, v.dialogId, v.sent, v.edited, v.version,
-            v.duration, v.size, v.unavailable, active, text, raw
+            v.duration, v.size, v.unavailable, active, text, raw, db.indexText(v.rowId, text)
         )
         return v
     }

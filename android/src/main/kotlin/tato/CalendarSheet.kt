@@ -17,19 +17,24 @@ import androidx.compose.ui.unit.sp
 import java.time.Instant
 import java.time.LocalDate
 import java.time.YearMonth
-import java.time.ZoneId
 
 @Composable
 fun CalendarSheet(vm: LibraryViewModel, close: () -> Unit) {
     val query = vm.query
-    val initial = remember {
+    val source = androidx.lifecycle.viewmodel.compose.viewModel<TatoSourceViewModel>()
+    val tasks = source.tasks.values.toList().inScope(query)
+    val zone = vm.zone
+    val now = System.currentTimeMillis()
+    val initial = remember(query.since, zone) {
         val time = query.since.takeIf { it > 0 } ?: vm.cards.firstOrNull()?.video?.sent?.takeIf { it > 0 }
-        time?.let { Instant.ofEpochMilli(it).atZone(ZoneId.systemDefault()).toLocalDate() } ?: LocalDate.now()
+        time?.let { Instant.ofEpochMilli(it).atZone(zone).toLocalDate() } ?: LocalDate.now(zone)
     }
     var month by remember { mutableStateOf(YearMonth.from(initial)) }
     var range by remember { mutableStateOf(false) }
     var start by remember { mutableStateOf<LocalDate?>(null) }
-    val counts by backgroundValue<Map<Int, DayCount>?>(null, month, query) { vm.library.calendar(query, month) }
+    val counts by backgroundValue<Map<Int, DayCount>?>(null, month, query, zone, vm.catalogVersion) {
+        vm.library.calendar(query, month, zone)
+    }
     Panel("按日期浏览", close) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Tool(Icons.AutoMirrored.Outlined.KeyboardArrowLeft, "上个月") { month = month.minusMonths(1) }
@@ -56,10 +61,12 @@ fun CalendarSheet(vm: LibraryViewModel, close: () -> Unit) {
                     }
                     val date = month.atDay(index)
                     val count = counts?.get(index)
+                    val span = TimeRange.days(date, zone = zone)
+                    val pending = tasks.any { it.pending(span, now) }
                     val current = date == start || (!range && query.since != 0L && date == initial)
                     Column(Modifier.weight(1f).heightIn(min = 52.dp)
                         .background(if (current) Layer else Color.Transparent, RoundedCornerShape(8.dp))
-                        .clickable {
+                        .clickable(enabled = span.start <= now) {
                             val first = start
                             if (range && first == null) start = date
                             else {
@@ -70,6 +77,9 @@ fun CalendarSheet(vm: LibraryViewModel, close: () -> Unit) {
                         Text(index.toString(), color = if (count == null) Hint else Ink)
                         if (count != null) Text(count.fresh.toString() + "/" + count.total, color = Aqua,
                             fontSize = 10.sp, maxLines = 1)
+                        if (span.start <= now && counts != null && tasks.isNotEmpty() && (pending || count == null)) {
+                            Text(if (pending) "待索引" else "0/0", color = Hint, fontSize = 10.sp, maxLines = 1)
+                        }
                     }
                 }
             }

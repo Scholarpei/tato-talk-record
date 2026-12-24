@@ -6,6 +6,8 @@ import android.net.Uri
 import androidx.compose.runtime.*
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import coil.Coil
+import coil.request.ImageRequest
 import java.io.IOException
 import java.time.LocalDate
 import java.time.ZoneId
@@ -13,6 +15,8 @@ import java.util.UUID
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 
 data class ImportPreview(
     val dialogs: List<Dialog>,
@@ -41,6 +45,12 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     var busy by mutableStateOf("")
     var loading by mutableStateOf(true)
     var loaded by mutableStateOf(false)
+    var zone by mutableStateOf(ZoneId.systemDefault())
+        private set
+    var newVideos by mutableStateOf(false)
+        private set
+    var catalogVersion by mutableIntStateOf(0)
+        private set
     var mode by mutableStateOf(ViewMode.SMART)
     var columns by mutableIntStateOf(3)
     var seconds by mutableIntStateOf(5)
@@ -63,6 +73,12 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     // immediately while the durable preference write finishes in the background.
     private var rememberedQuery: Browse? = null
     private var rememberedAnchor: PageKey? = null
+    private var posterPrefetch: Job? = null
+    private var posterPrefetchFrom = -1
+    private val posterPrefetchSlots = Semaphore(2)
+    private val prefetchedPosters = object : LinkedHashMap<String, Boolean>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Boolean>) = size > 256
+    }
 
     init {
         viewModelScope.launch {
@@ -81,7 +97,7 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
                 app.enqueueSync()
             }
             val saved = withContext(Dispatchers.IO) { library.lastView() }
-            reload(saved, restore = true)
+            reload(saved.inZone(zone), restore = true)
         }
     }
 
@@ -110,6 +126,54 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         save("preview", next.name)
     }
 
+    fun cancelPosterPrefetch() {
+        posterPrefetch?.cancel()
+        posterPrefetch = null
+    }
+
+    fun resumePosterPrefetch() {
+        if (posterPrefetchFrom >= 0) prefetchPosters(posterPrefetchFrom)
+    }
+
+    fun prefetchPosters(from: Int) {
+        posterPrefetchFrom = from
+        posterPrefetch?.cancel()
+        if (playback != null || from < 0) return
+        val online = previewNetwork == "all" || (previewNetwork == "wifi" && !app.metered)
+        val window = cards.drop(from).take((columns * 6).coerceAtLeast(12))
+        if (window.isEmpty()) return
+        posterPrefetch = viewModelScope.launch {
+            for (card in window) {
+                val video = card.video
+                if (!card.playable || video.thumbId.isBlank()) continue
+                if (prefetchedPosters[video.rowId] == true) continue
+                prefetchedPosters[video.rowId] = true
+                posterPrefetchSlots.withPermit {
+                    val address = try {
+                        withContext(Dispatchers.IO) {
+                            if (online) app.media.address(video, true)
+                            else app.tatoMedia.cachedPoster(video)
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        null
+                    }
+                    if (address != null) {
+                        try {
+                            Coil.imageLoader(app).execute(
+                                ImageRequest.Builder(app).data(address).build()
+                            )
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fun rememberPosition(first: Int) {
         if (!wallReady || loading || query.filter in setOf(Filter.HISTORY, Filter.RESUME, Filter.FAVORITE, Filter.LATER)) return
         val visible = cards.getOrNull(first) ?: return
@@ -121,6 +185,7 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun reload(next: Browse = query, resetPosition: Boolean = false, restore: Boolean = false) {
+        newVideos = false
         task?.cancel()
         refreshDetails?.cancel()
         wallReady = false
@@ -202,12 +267,26 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    fun catalogChanged() {
+        catalogVersion++
+        if (playback == null && cards.isEmpty()) reload()
+        else {
+            newVideos = true
+            refreshDialogs()
+        }
+    }
+
+    fun updateZone() {
+        val current = ZoneId.systemDefault()
+        if (current == zone) return
+        zone = current
+        if (loaded && query.dateRange() != null && playback == null) reload(query.inZone(zone), true)
+    }
+
     fun date(day: LocalDate?, end: LocalDate? = day) {
-        val zone = ZoneId.systemDefault()
-        reload(query.copy(
-            since = day?.atStartOfDay(zone)?.toInstant()?.toEpochMilli() ?: 0L,
-            until = end?.plusDays(1)?.atStartOfDay(zone)?.toInstant()?.toEpochMilli() ?: Long.MAX_VALUE
-        ), true)
+        val span = day?.let { TimeRange.days(it, end ?: it, zone) }
+        reload(query.copy(since = span?.start ?: 0L, until = span?.end ?: Long.MAX_VALUE,
+            dateZone = if (span == null) "" else zone.id), true)
     }
 
     fun share(intent: Intent) {

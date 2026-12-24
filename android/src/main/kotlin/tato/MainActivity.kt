@@ -1,6 +1,9 @@
 package tato
 
 import android.content.Intent
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.IntentFilter
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -38,6 +41,21 @@ val Night = darkColorScheme(
 )
 
 class MainActivity : ComponentActivity() {
+    private val zoneReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) = model.updateZone()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        registerReceiver(zoneReceiver, IntentFilter(Intent.ACTION_TIMEZONE_CHANGED))
+        model.updateZone()
+    }
+
+    override fun onPause() {
+        unregisterReceiver(zoneReceiver)
+        super.onPause()
+    }
+
     private val model by viewModels<LibraryViewModel> {
         ViewModelProvider.AndroidViewModelFactory(application)
     }
@@ -82,6 +100,13 @@ fun Heading(label: String, modifier: Modifier = Modifier) {
 
 @Composable
 fun RecordRoot(vm: LibraryViewModel) {
+    val source = androidx.lifecycle.viewmodel.compose.viewModel<TatoSourceViewModel>()
+    LaunchedEffect(vm.loaded) {
+        if (vm.loaded && vm.library.setting("tatoSource") == "1") source.loadDialogs(vm, automatic = true)
+    }
+    LaunchedEffect(vm.query.dateRange(), vm.query.dialogs) {
+        source.prioritize(vm, vm.query)
+    }
     var section by rememberSaveable { mutableStateOf(Section.WALL) }
     var sheet by remember { mutableStateOf("") }
     val snack = remember { SnackbarHostState() }

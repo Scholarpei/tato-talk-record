@@ -2,7 +2,7 @@
 param(
     [ValidateSet('Launch', 'Instrument', 'StartLog', 'StopLog', 'Tail', 'Status')]
     [string] $Action = 'Launch',
-    [ValidateSet('history', 'offline', 'resume', 'play', 'seek', 'album', 'cleanup', 'seed', 'signedOut', 'relogin', 'replay')]
+    [ValidateSet('index', 'history', 'offline', 'resume', 'play', 'seek', 'album', 'cleanup', 'seed', 'signedOut', 'relogin', 'replay')]
     [string] $Mode = 'history',
     [string] $Group,
     [string] $Serial,
@@ -204,7 +204,12 @@ if ($Action -eq 'StopLog') {
     exit 0
 }
 
-$session = Start-LogSession $device $adb
+if ($Action -eq 'Instrument' -and $Mode -eq 'index') {
+    $session = "$sessionRoot/index-$(Get-Date -Format 'yyyyMMdd-HHmmss')"
+    New-Item -ItemType Directory -Force -Path $session | Out-Null
+} else {
+    $session = Start-LogSession $device $adb
+}
 try {
     if ($Action -eq 'Launch') {
         if ($NoBuild) {
@@ -238,10 +243,17 @@ try {
     $instrumentArgs = @('-s', $device, 'shell', 'am', 'instrument', '-w', '-r', '-e', 'mode', $Mode)
     if ($Group) { $instrumentArgs += @('-e', 'group', $Group) }
     $instrumentArgs += "$testPackage/tato.AccountAcceptance"
-    $instrumentOutput = & $adb @instrumentArgs 2>&1
+    $instrumentOutput = & $adb @instrumentArgs 2>&1 | ForEach-Object {
+        if ($Mode -eq 'index' -and $_ -match '^INSTRUMENTATION_STATUS: host=ready') {
+            # Start from the shell so devices with background launch limits allow the test host.
+            Invoke-Checked $adb @('-s', $device, 'shell', 'am', 'start', '-W', '-a', 'tato.ACCEPTANCE',
+                '-n', "$packageName/tato.MainActivity") | Out-Null
+        }
+        $_
+    }
     $instrumentExit = $LASTEXITCODE
     $instrumentOutput | Tee-Object -FilePath "$session/instrumentation.txt"
-    Save-Snapshot $session $device $adb
+    if ($Mode -ne 'index') { Save-Snapshot $session $device $adb }
     $instrumentFailure = @($instrumentOutput | Where-Object {
         $_ -match '^INSTRUMENTATION_RESULT:\s+failed=' -or $_ -match '^INSTRUMENTATION_RESULT:\s+error='
     })
@@ -251,8 +263,10 @@ try {
     if ($instrumentExit -ne 0 -or $instrumentFailure.Count -gt 0 -or $instrumentPassed.Count -eq 0) {
         throw "Instrumentation failed with exit $instrumentExit. See $session/instrumentation.txt"
     }
-    Show-Session $session
+    if ($Mode -eq 'index') { Write-Host "Index results: $session/instrumentation.txt" }
+    else { Show-Session $session }
 } catch {
+    if ($Mode -eq 'index' -and $Action -eq 'Instrument') { throw }
     Save-Snapshot $session $device $adb
     Write-Host "Test command failed. Logs were kept in $session" -ForegroundColor Red
     Show-Session $session

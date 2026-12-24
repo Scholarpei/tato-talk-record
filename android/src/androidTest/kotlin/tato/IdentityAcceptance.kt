@@ -89,7 +89,7 @@ internal fun verifyUpgrade(app: RecordApp, results: Bundle, inspectOnly: Boolean
     driver.open(directory.path).use { db ->
         db.prepare("PRAGMA user_version").use { check(it.step()); results.putInt("after", it.getInt(0)) }
     }
-    check(results.getInt("after") == 6)
+    check(results.getInt("after") == 7)
 }
 
 // Exercise normal Media3 requests, never fill holes for a hash. This explicit

@@ -28,6 +28,7 @@ class AccountAcceptance : Instrumentation() {
     private val scans by lazy { ScanStore(app, "account-acceptance") }
     private val results = Bundle()
     private var stage = "start"
+    private val foreground = java.util.concurrent.CountDownLatch(1)
 
     // Keep only the test host in the foreground. Loading the production wall
     // here would start previews and contaminate the network measurements.
@@ -44,6 +45,7 @@ class AccountAcceptance : Instrumentation() {
                     text = "映迹 · 正在验证视频来源\n测试记录保存在隔离目录"
                     textSize = 18f
                 })
+                foreground.countDown()
             }
         }
     }
@@ -57,14 +59,20 @@ class AccountAcceptance : Instrumentation() {
 
     override fun onStart() {
         try {
-            if (mode.startsWith("cross") || mode in setOf("identity", "album", "identityPlayback", "play", "seek")) {
+            if (mode == "index") {
+                stage = "indexHost"
+                sendStatus(1, Bundle().apply { putString("host", "ready") })
+                check(foreground.await(15, java.util.concurrent.TimeUnit.SECONDS))
+            } else if (mode.startsWith("cross") || mode in setOf("identity", "album", "identityPlayback", "play", "seek")) {
                 stage = "foreground"
                 startActivitySync(Intent(app, MainActivity::class.java).setAction("tato.ACCEPTANCE")
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             }
             val online = app.getSystemService(ConnectivityManager::class.java).activeNetwork != null
             results.putBoolean("online", online)
-            if (mode == "baseline" || mode == "upgrade") {
+            if (mode == "index") {
+                index()
+            } else if (mode == "baseline" || mode == "upgrade") {
                 verifyUpgrade(app, results, mode == "baseline") { stage = it }
             } else if (mode in setOf("cross", "crossEdit", "crossRecall", "crossPlayback",
                     "crossRetained", "crossCapture", "crossUniqueRecall")) {
@@ -126,6 +134,79 @@ class AccountAcceptance : Instrumentation() {
         val indexed = app.library.dialogs().associate { it.id to it.origins }
         results.putInt("indexed", indexed.values.sum())
         return rows.filter { it.dialogId in indexed }.sortedByDescending { indexed[it.dialogId] }
+    }
+
+    private fun index() = kotlinx.coroutines.runBlocking {
+        stage = "indexAccount"
+        val account = checkNotNull(app.tatoMedia.ensureAccount())
+        val uid = android.os.Process.myUid()
+        fun received() = android.net.TrafficStats.getUidRxBytes(uid)
+        val before = received()
+        val media = app.media.cache.received.get()
+        stage = "indexDialogs"
+        val available = source.parseDialogs(native.dialogs(config))
+        val selected = listOf("test_message", "test_message_2").map { name ->
+            available.single { it.account == account && it.peerType != "user" && it.title.trim() == name }
+        }
+        Library(":memory:").use { db ->
+            var retries = 0
+            val queue = IndexQueue(db, { dialog, offset ->
+                checkedHistory(dialog, offset, 3) { limit ->
+                    if (limit != 3) retries++
+                    page(dialog, offset, limit)
+                }
+            }, app.tatoMedia::confirmedMissing)
+            for (round in 1..2) {
+                stage = "indexRound$round"
+                val now = System.currentTimeMillis()
+                val totals = selected.associateWith { IntArray(3) }
+                selected.forEach {
+                    queue.add(it, db.startCatalog(CatalogTask(it.dialogId, account, TimeRange(0, now),
+                        rollingDays = 0), now))
+                }
+                queue.run({ Browse() }, { false }) { dialog, commit ->
+                    val counts = totals.getValue(dialog)
+                    if (commit.task.state == ScanState.RUNNING) counts[0]++
+                    counts[1] += commit.added
+                    counts[2] += commit.retired
+                    if (commit.added > 0) check(db.page(Browse.dialog(dialog.dialogId)).items.isNotEmpty())
+                }
+                selected.forEachIndexed { index, dialog ->
+                    val prefix = "r${round}g${index + 1}"
+                    val task = requireNotNull(db.catalogTask(dialog.dialogId))
+                    val counts = totals.getValue(dialog)
+                    results.putInt("${prefix}Pages", counts[0])
+                    results.putString("${prefix}High", digest(db.device, task.high.toString()).take(8))
+                    results.putInt("${prefix}Added", counts[1])
+                    results.putInt("${prefix}Retired", counts[2])
+                    results.putInt("${prefix}Spans", task.coverage.size)
+                    results.putInt("${prefix}Gaps", task.gaps.size)
+                    results.putString("${prefix}Error", task.error?.name ?: "NONE")
+                    results.putString("${prefix}Cursor", if (task.offset == 0L) "0"
+                        else digest(db.device, task.offset.toString()).take(8))
+                }
+                val tasks = db.catalogTasks(account)
+                check(tasks.size == 2 && tasks.all { it.state == ScanState.COMPLETE && it.gaps.isEmpty() })
+                val added = totals.values.sumOf { it[1] }
+                if (round == 1) check(totals.values.all { it[1] > 0 })
+                else {
+                    results.putInt("replayAdded", added)
+                    check(added == 0)
+                }
+            }
+            results.putInt("headRetries", retries)
+            stage = "indexSearch"
+            val bytes = received()
+            selected.forEach { dialog ->
+                check(db.page(Browse.dialog(dialog.dialogId).copy(text = dialog.title)).items.isNotEmpty())
+            }
+            if (before >= 0) {
+                results.putLong("uidRxBytes", bytes - before)
+                results.putLong("searchRxBytes", received() - bytes)
+            }
+            results.putLong("extraBytes", app.media.cache.received.get() - media)
+            check(results.getLong("extraBytes") == 0L)
+        }
     }
 
     private fun cross() {
@@ -492,6 +573,7 @@ class AccountAcceptance : Instrumentation() {
         if (!response.optBoolean("ok")) {
             val code = response.optString("code")
             val category = when {
+                code == "INCOMPLETE_PAGE" -> "incomplete_page"
                 code.startsWith("FLOOD_WAIT") -> "rate_limit"
                 code.startsWith("NETWORK") -> "network"
                 code.startsWith("MEDIA_IO") -> "storage"

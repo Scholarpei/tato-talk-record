@@ -134,7 +134,9 @@ data class Browse(
     // Source diagnostics can still request raw rows. Dialog walls group each
     // content separately in each dialog, including when multiple are selected.
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
-    val byDialog: Boolean = false
+    val byDialog: Boolean = false,
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val dateZone: String = ""
 ) {
     companion object {
         fun dialog(id: String) = Browse(dialogs = setOf(id), byDialog = true)
@@ -186,7 +188,7 @@ data class Browse(
 
 data class Dialog(val id: String, val title: String, val total: Int, val fresh: Int, val origins: Int = total)
 @Serializable
-data class PageKey(val sortValue: Long, val id: String)
+data class PageKey(val sortValue: Long, val id: String, val snapshot: Long? = null)
 data class CardPage(val items: List<Card>, val next: PageKey?)
 
 enum class ViewMode { SMART, MOTION }

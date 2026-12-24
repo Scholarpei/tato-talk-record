@@ -8,7 +8,8 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use grammers_crypto::DequeBuffer;
@@ -67,6 +68,35 @@ struct MediaPool {
 }
 
 static MEDIA_POOL: Lazy<Mutex<MediaPool>> = Lazy::new(Mutex::default);
+
+const PHOTO_LIMIT: usize = 6;
+static PHOTO_SLOTS: Lazy<(Mutex<usize>, Condvar)> =
+    Lazy::new(|| (Mutex::new(PHOTO_LIMIT), Condvar::new()));
+static WRITE_SEQUENCE: AtomicUsize = AtomicUsize::new(0);
+
+#[must_use]
+struct PhotoSlot;
+
+impl PhotoSlot {
+    fn acquire() -> Self {
+        let (lock, signal) = &*PHOTO_SLOTS;
+        let mut left = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while *left == 0 {
+            left = signal.wait(left).unwrap_or_else(|e| e.into_inner());
+        }
+        *left -= 1;
+        PhotoSlot
+    }
+}
+
+impl Drop for PhotoSlot {
+    fn drop(&mut self) {
+        let (lock, signal) = &*PHOTO_SLOTS;
+        let mut left = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *left += 1;
+        signal.notify_one();
+    }
+}
 
 #[derive(Clone)]
 struct PendingLogin {
@@ -214,6 +244,8 @@ struct HistoryResponse {
     oldest_id: u32,
     newest_id: u32,
     scanned: u32,
+    oldest_sent: i64,
+    ended: bool,
     photos: u32,
     gif_images: u32,
     animated_videos: u32,
@@ -464,6 +496,56 @@ fn fetch_history(
     }
 }
 
+fn history_count(raw: &[u8]) -> Result<usize, String> {
+    let mut reader = TLReader::new(raw);
+    let fields = match reader.ctor()? {
+        types::C_MESSAGES_MESSAGES => 0,
+        types::C_MESSAGES_SLICE => 1,
+        types::C_MESSAGES_CHANNEL_HISTORY => 3,
+        _ => return Err("INVALID_PAGE".into()),
+    };
+    for _ in 0..fields {
+        reader.uint()?;
+    }
+    if reader.ctor()? != types::C_VECTOR {
+        return Err("INVALID_PAGE".into());
+    }
+    Ok(reader.uint()? as usize)
+}
+
+// The upstream video parser omits messageService. Count these non-video
+// records only when the peer, timestamp and typed action all agree.
+fn service_edge(raw: &[u8], kind: &str, id: u32) -> Option<(u32, i64)> {
+    let mut reader = TLReader::new(raw);
+    let ctor = reader.ctor().ok()?;
+    let flags = reader.uint().ok()?;
+    if ctor == 0x8C75_C832 {
+        reader.uint().ok()?; // Tato flags2
+    } else if ctor != 0x9E19_A1F6 {
+        return None;
+    }
+    let message = reader.uint().ok()?;
+    let from = if flags & 256 != 0 || ctor == 0x8C75_C832 {
+        Some(reader.uint().ok()?)
+    } else {
+        None
+    };
+    let peer = types::read_peer(&mut reader).ok()?;
+    let incoming = kind == "user" && flags & 2 == 0;
+    if peer.ptype != kind || (if incoming { from } else { Some(peer.id) }) != Some(id) {
+        return None;
+    }
+    if flags & 8 != 0 {
+        reader.uint().ok()?;
+    }
+    let sent = reader.uint().ok()?;
+    let action = reader.ctor().ok()?;
+    let known = schema::RPC_METHODS.iter().any(|method| {
+        method.ctor == action && method.name.starts_with("messageAction")
+    });
+    (message > 0 && sent > 0 && known).then_some((message, i64::from(sent) * 1000))
+}
+
 fn fetch_history_inner(
     config_dir: &Path,
     endpoint: &str,
@@ -498,6 +580,21 @@ fn fetch_history_inner(
     let client = current_client();
     let response = invoke_tato(&mut connection, request.build(), &client)?;
     let messages = types::parse_messages_container(&response)?;
+    // The dependency skips records it cannot decode. Only the wire vector
+    // count can establish an empty final page.
+    let declared = history_count(&response)?;
+    let services = if declared > messages.len() {
+        (0..response.len()).step_by(4)
+            .filter_map(|pos| service_edge(&response[pos..], peer_type, peer_id))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if declared != messages.len() + services.len() {
+        return Err("INCOMPLETE_PAGE".into());
+    }
+    let senders = types::parse_users_from_raw(&response);
+    let mut oldest_sent = 0;
     let mut media_registry = load_media_registry(config_dir);
     let mut videos = Vec::new();
     let headers = identity::headers(&response);
@@ -520,6 +617,10 @@ fn fetch_history_inner(
         let header = headers
             .get(&message.real_id)
             .filter(|row| row.belongs_to(peer_type, peer_id));
+        let sent = i64::from(header.map_or(message.date_unix, |row| row.sent)) * 1000;
+        if message.real_id == oldest_id {
+            oldest_sent = sent;
+        }
         let fallback;
         let media = if let Some(row) = header {
             row.media
@@ -553,7 +654,6 @@ fn fetch_history_inner(
             continue;
         };
         let flags = header.map_or(0, |row| row.flags);
-        let sent = i64::from(header.map_or(message.date_unix, |row| row.sent)) * 1000;
         let details = identity::document_details(media, flags);
         let edited = details
             .edited
@@ -609,7 +709,11 @@ fn fetch_history_inner(
                 _ => message.text.clone(),
             },
             file_name: file_name.unwrap_or_default(),
-            sender: message.from_id.to_string(),
+            sender: senders
+                .iter()
+                .find(|(id, _)| *id == header.and_then(|row| row.from).unwrap_or(message.from_id))
+                .map(|(_, name)| name.clone())
+                .unwrap_or_else(|| message.from_id.to_string()),
             width,
             height,
             duration,
@@ -622,6 +726,14 @@ fn fetch_history_inner(
             },
         });
     }
+    for (message, sent) in services {
+        next_offset = next_offset.min(message);
+        newest_id = newest_id.max(message);
+        if oldest_id == 0 || message < oldest_id {
+            oldest_id = message;
+            oldest_sent = sent;
+        }
+    }
     save_media_registry(config_dir, &media_registry)?;
     MEDIA_POOL
         .lock()
@@ -630,10 +742,12 @@ fn fetch_history_inner(
     Ok(HistoryResponse {
         ok: true,
         status: "history",
-        next_offset: if messages.is_empty() { 0 } else { next_offset },
+        next_offset: if declared == 0 { 0 } else { next_offset },
         oldest_id,
         newest_id,
-        scanned: messages.len() as u32,
+        scanned: declared as u32,
+        oldest_sent,
+        ended: declared == 0,
         photos,
         gif_images,
         animated_videos,
@@ -890,7 +1004,6 @@ fn fetch_avatar(
     peer_id: u32,
     output_path: &Path,
 ) -> String {
-    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let result = (|| {
         require_scope(config_dir, account)?;
         let key = format!("{account}:{peer_type}:{peer_id}");
@@ -915,7 +1028,6 @@ fn fetch_thumbnail(
     reference: MediaRef<'_>,
     output_path: &Path,
 ) -> String {
-    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let result = (|| {
         require_scope(config_dir, reference.account)?;
         let registry = load_media_registry(config_dir);
@@ -938,6 +1050,7 @@ fn fetch_photo(
     photo: &PhotoPart,
     output_path: &Path,
 ) -> Result<(), String> {
+    let _slot = PhotoSlot::acquire();
     let mut connection = connect(config_dir, endpoint)?;
     let client = current_client();
     let expected = photo.size as usize;
@@ -1422,28 +1535,35 @@ fn map_rpc_error(error: String) -> String {
 }
 
 fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let temporary = path.with_extension("bin.tmp");
-    let mut options = fs::OpenOptions::new();
-    options.create(true).truncate(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options
-        .open(&temporary)
-        .map_err(|e| format!("CONFIG_IO:{e}"))?;
-    file.write_all(bytes)
-        .map_err(|e| format!("CONFIG_IO:{e}"))?;
-    file.sync_all().map_err(|e| format!("CONFIG_IO:{e}"))?;
-    fs::rename(&temporary, path).or_else(|first| {
-        if path.exists() {
-            fs::remove_file(path).map_err(|e| format!("CONFIG_IO:{e}"))?;
-            fs::rename(&temporary, path).map_err(|e| format!("CONFIG_IO:{e}"))
-        } else {
-            Err(format!("CONFIG_IO:{first}"))
+    let sequence = WRITE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let temporary = path.with_extension(format!("bin.{}.{}.tmp", std::process::id(), sequence));
+    let result = (|| {
+        let mut options = fs::OpenOptions::new();
+        options.create(true).truncate(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
         }
-    })
+        let mut file = options
+            .open(&temporary)
+            .map_err(|e| format!("CONFIG_IO:{e}"))?;
+        file.write_all(bytes)
+            .map_err(|e| format!("CONFIG_IO:{e}"))?;
+        file.sync_all().map_err(|e| format!("CONFIG_IO:{e}"))?;
+        fs::rename(&temporary, path).or_else(|first| {
+            if path.exists() {
+                fs::remove_file(path).map_err(|e| format!("CONFIG_IO:{e}"))?;
+                fs::rename(&temporary, path).map_err(|e| format!("CONFIG_IO:{e}"))
+            } else {
+                Err(format!("CONFIG_IO:{first}"))
+            }
+        })
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
 }
 
 fn jni_string(env: &mut JNIEnv<'_>, value: jstring) -> Result<String, String> {
@@ -1779,6 +1899,23 @@ pub extern "system" fn Java_tato_NativeTatoSource_readRange(
 mod tests {
     use super::*;
 
+    #[test]
+    fn service_message_is_a_page_edge_even_without_video() {
+        let mut page = TLWriter::new();
+        page.ctor(types::C_MESSAGES_SLICE).int(10).ctor(types::C_VECTOR).int(1);
+        let mut record = TLWriter::new();
+        record.ctor(0x8C75_C832).int(256).int(0).int(12).int(4)
+            .ctor(types::C_PEER_CHAT).int(9).int(1700000000).ctor(0xA663_8B9A);
+        let raw = record.build();
+        page.buf.extend_from_slice(&raw);
+        let container = page.build();
+        assert_eq!(history_count(&container), Ok(1));
+        assert!(types::parse_messages_container(&container).unwrap().is_empty());
+        assert_eq!(service_edge(&raw, "chat", 9), Some((12, 1700000000000)));
+        assert_eq!(service_edge(&raw, "chat", 10), None);
+        assert_eq!(service_edge(&raw[..28], "chat", 9), None);
+    }
+
     fn sent_code(constructor: u32, code_type: u32, digits: i32) -> Vec<u8> {
         let mut writer = TLWriter::new();
         writer.ctor(constructor);
@@ -2022,5 +2159,19 @@ mod tests {
         assert_eq!(thumbnail.volume_id, 55);
         assert_eq!(thumbnail.local_id, 66);
         assert_eq!(thumbnail.size, 2048);
+    }
+
+    #[test]
+    fn photo_slots_limit_concurrent_fetches() {
+        let slots: Vec<PhotoSlot> = (0..PHOTO_LIMIT).map(|_| PhotoSlot::acquire()).collect();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let _slot = PhotoSlot::acquire();
+            sender.send(()).unwrap();
+        });
+        assert!(receiver.recv_timeout(Duration::from_millis(200)).is_err());
+        drop(slots);
+        receiver.recv_timeout(Duration::from_secs(2)).unwrap();
+        waiter.join().unwrap();
     }
 }

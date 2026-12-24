@@ -4,6 +4,20 @@ import kotlinx.serialization.decodeFromString
 import java.time.YearMonth
 import java.time.ZoneId
 
+// One ASCII token per Unicode scalar. FTS phrase positions implement literal
+// substrings, including punctuation, without giving input any query syntax.
+private fun tokens(text: String) = text.codePoints().toArray().joinToString(" ") { it.toString(16) }
+
+internal fun Sql.indexText(id: String, text: String): Long {
+    exec("""INSERT OR REPLACE INTO clip_search(rowid,terms)
+        VALUES((SELECT doc FROM clips WHERE id=?),?)""", id, tokens(text))
+    return number("SELECT last_insert_rowid()")
+}
+
+private val whitespace = Regex("\\s+")
+
+fun searchTerms(text: String) = text.trim().lowercase().split(whitespace).filter(String::isNotEmpty).take(20)
+
 data class DayCount(val total: Int, val fresh: Int)
 
 fun PageKey.inclusiveBoundary(oldest: Boolean): PageKey {
@@ -77,9 +91,10 @@ private fun sourceFilters(query: Browse, args: MutableList<Any?>, includeDates: 
         args.add(query.minDuration)
         args.add(query.maxDuration)
     }
-    for (term in query.text.trim().lowercase().split(Regex("\\s+")).filter { it.isNotEmpty() }.take(20)) {
-        predicates.add("instr(c.haystack,?)>0")
-        args.add(term)
+    val terms = searchTerms(query.text)
+    if (terms.isNotEmpty()) {
+        predicates.add("c.doc IN (SELECT rowid FROM clip_search WHERE clip_search MATCH ?)")
+        args.add(terms.joinToString(" AND ") { "\"" + tokens(it) + "\"" })
     }
     return predicates
 }
@@ -115,6 +130,11 @@ internal fun Sql.selectCards(query: Browse, cursor: PageKey?, count: Int, row: S
     val args = mutableListOf<Any?>()
     val history = query.filter == Filter.HISTORY
     val predicates = sourceFilters(query, args, includeDates = true)
+    val snapshot = cursor?.snapshot ?: number("SELECT MAX(doc) FROM clips")
+    if (cursor?.snapshot != null) {
+        predicates.add("c.doc<=?")
+        args.add(snapshot)
+    }
     if (row != null) {
         predicates.add("c.id=?")
         args.add(row)
@@ -195,7 +215,7 @@ internal fun Sql.selectCards(query: Browse, cursor: PageKey?, count: Int, row: S
         val lists = getText(3)
         val listIds = if (lists == "[]") emptySet() else format.decodeFromString<Set<String>>(lists)
         Card(video, getBoolean(1), getBoolean(2), listIds, getBoolean(4), getLong(5),
-            getBoolean(6), getInt(7), getText(8), getText(9), getBoolean(11), getText(13)) to PageKey(getLong(10), video.rowId)
+            getBoolean(6), getInt(7), getText(8), getText(9), getBoolean(11), getText(13)) to PageKey(getLong(10), video.rowId, snapshot)
     }
     return CardPage(results.take(count).map { it.first }, if (results.size > count) results[count - 1].second else null)
 }

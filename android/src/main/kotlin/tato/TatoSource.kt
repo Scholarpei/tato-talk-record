@@ -7,12 +7,12 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
@@ -37,12 +37,10 @@ import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import coil.compose.AsyncImage
 import java.io.File
+import java.time.LocalDate
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -156,13 +154,7 @@ fun TatoAvatar(context: Context, dialogId: String, title: String) {
     }
 }
 
-internal data class NativeHistory(
-    val videos: List<Item>,
-    val nextOffset: Long,
-    val oldestId: Long,
-    val newestId: Long,
-    val scanned: Int
-)
+internal typealias NativeHistory = CatalogPage
 
 /** Page boundaries only identify candidates. Retirement always requires an
  * authoritative lookup, including a live same-dialog control for empty replies. */
@@ -266,8 +258,6 @@ internal class ScanStore(context: Context, name: String = "tato-scan-state-v1") 
     }
 }
 
-private class SourceFailure(val code: String) : Exception(code)
-
 class TatoSourceViewModel(application: Application) : AndroidViewModel(application) {
     private val native = NativeTatoSource()
     private val configDir = File(application.noBackupFilesDir, "tato-source")
@@ -283,205 +273,183 @@ class TatoSourceViewModel(application: Application) : AndroidViewModel(applicati
         private set
     var loaded by mutableStateOf(false)
         private set
-    var hasRead by mutableStateOf(false)
-        private set
     var error by mutableStateOf("")
         private set
     var status by mutableStateOf("")
         private set
 
-    fun loadDialogs() {
-        if (busy || loaded) return
+    var tasks by mutableStateOf<Map<String, CatalogTask>>(emptyMap())
+        private set
+    private val app get() = getApplication<RecordApp>()
+    private val queue = IndexQueue(app.library, { dialog, offset ->
+        checkedHistory(dialog, offset, PAGE_SIZE) { limit ->
+            parseHistory(native.history(configDir, dialog, offset, limit), dialog.account)
+        }
+    }, app.tatoMedia::confirmedMissing)
+    private var requested: Browse? = null
+
+    fun loadDialogs(owner: LibraryViewModel, automatic: Boolean = false) {
+        if (dialogsJob?.isActive == true || loaded) return
         busy = true
         error = ""
         dialogsJob = viewModelScope.launch {
             try {
-                val loadedDialogs = withContext(Dispatchers.IO) {
-                    val account = getApplication<RecordApp>().tatoMedia.ensureAccount() ?: throw SourceFailure("SESSION_MISSING")
-                    parseDialogs(native.dialogs(configDir)).also { rows -> check(rows.all { it.account == account }) }
+                val account = withContext(Dispatchers.IO) { app.tatoMedia.ensureAccount() }
+                    ?: throw SourceFailure("SESSION_MISSING")
+                val saved = withContext(Dispatchers.IO) { app.library.catalogTasks(account) }
+                tasks = saved.associateBy { it.dialog }
+                val legacy = scanStore.keys().filter { it.startsWith("$account:") }.toSet()
+                if (automatic && saved.none { it.state != ScanState.STOPPED } && legacy.isEmpty()) return@launch
+                val rows = withContext(Dispatchers.IO) {
+                    parseDialogs(native.dialogs(configDir)).also { list -> check(list.all { it.account == account }) }
                 }.sortedByDescending { it.topMessage }
-                loadedDialogs.forEach { dialog ->
-                    TatoAvatarCache.remember(getApplication(), dialog)
-                }
-                dialogs = loadedDialogs
-                val available = loadedDialogs.mapTo(hashSetOf()) { it.key }
-                selected = scanStore.keys().filterTo(linkedSetOf()) { it in available }
-                hasRead = selected.isNotEmpty()
+                rows.forEach { TatoAvatarCache.remember(app, it) }
+                dialogs = rows
+                selected = rows.filter { dialog ->
+                    tasks[dialog.dialogId]?.let { it.state != ScanState.STOPPED } ?: (dialog.key in legacy)
+                }.mapTo(linkedSetOf()) { it.key }
                 loaded = true
+                val now = System.currentTimeMillis()
+                val resume = rows.filter { dialog ->
+                    val savedTask = tasks[dialog.dialogId]
+                    dialog.key in selected && (savedTask == null || savedTask.runnable ||
+                        savedTask.state == ScanState.COMPLETE ||
+                        savedTask.state == ScanState.OFFLINE && now >= savedTask.retryAt ||
+                        savedTask.error == ScanError.LOGIN)
+                }
+                if (resume.isNotEmpty()) sync(owner, resume)
+                requested?.let { prioritize(owner, it) }
             } catch (failure: CancellationException) {
                 throw failure
             } catch (failure: SourceFailure) {
-                TatoDiagnostics.error("source.load", "source failure code=${failure.code}", failure)
                 error = message(failure.code)
-            } catch (failure: UnsatisfiedLinkError) {
-                TatoDiagnostics.error("source.load", "native library unavailable", failure)
+                tasks.values.filter { it.runnable || it.state == ScanState.COMPLETE }.forEach {
+                    update(withContext(Dispatchers.IO) {
+                        scanFailure(app.library, it, failure.code, System.currentTimeMillis())
+                    })
+                }
+            } catch (_: UnsatisfiedLinkError) {
                 error = "当前安装包不含 Tato 来源库"
-            } catch (failure: Exception) {
-                TatoDiagnostics.error("source.load", "dialog loading failed", failure)
+            } catch (_: Exception) {
                 error = "无法读取 Tato 对话，请检查网络后重试"
             } finally {
-                busy = false
+                busy = scanJob?.isActive == true
             }
         }
     }
 
-    fun toggle(dialog: TatoDialog) {
-        selected = if (dialog.key in selected) selected - dialog.key else selected + dialog.key
-        error = ""
-        status = ""
+    private fun update(task: CatalogTask) {
+        tasks = tasks + (task.dialog to task)
     }
 
-    fun sync(owner: LibraryViewModel) {
-        if (busy || selected.isEmpty()) return
-        val chosen = dialogs.filter { it.key in selected }
+    fun toggle(dialog: TatoDialog) {
+        if (dialog.key in selected) {
+            selected = selected - dialog.key
+            changeState(dialog, ScanState.STOPPED)
+        } else selected = selected + dialog.key
+    }
+
+    fun changeState(dialog: TatoDialog, state: ScanState) {
+        val task = tasks[dialog.dialogId] ?: return
+        queue.add(dialog, task.copy(state = state))
+        viewModelScope.launch {
+            val saved = withContext(Dispatchers.IO) {
+                synchronized(app.library) {
+                    app.library.scanState(requireNotNull(app.library.catalogTask(task.dialog)), state)
+                }
+            }
+            update(saved)
+        }
+    }
+
+    fun prioritize(owner: LibraryViewModel, view: Browse) {
+        requested = view
+        val range = view.dateRange() ?: return
+        if (!loaded) return
+        val now = System.currentTimeMillis()
+        if (range.start >= now) return
+        val chosen = dialogs.filter { dialog ->
+            val task = tasks[dialog.dialogId] ?: return@filter false
+            dialog.key in selected && (view.dialogs.isEmpty() || task.dialog in view.dialogs) &&
+                (task.runnable || task.state == ScanState.COMPLETE) && task.pending(range, now)
+        }
+        if (chosen.isNotEmpty()) sync(owner, chosen, requestedRange = range)
+    }
+
+    fun sync(owner: LibraryViewModel, chosen: List<TatoDialog> = dialogs.filter { it.key in selected },
+             days: Int? = null, custom: TimeRange? = null, requestedRange: TimeRange? = null) {
         if (chosen.isEmpty()) return
         busy = true
         error = ""
-        status = "准备同步"
+        viewModelScope.launch {
+            val now = System.currentTimeMillis()
+            for (dialog in chosen) {
+                val before = tasks[dialog.dialogId]
+                if (before?.error == ScanError.RATE_LIMIT && before.retryAt > now) {
+                    error = "请求过于频繁，请稍后重试"
+                    continue
+                }
+                val rolling = if (custom != null) -1 else days ?: before?.rollingDays ?: 30
+                val base = custom ?: if (rolling < 0) requireNotNull(before).target else scanTarget(rolling, now)
+                val target = if (requestedRange == null) base else TimeRange(
+                    minOf(base.start, requestedRange.start), maxOf(base.end, minOf(now, requestedRange.end)))
+                // Legacy checkpoints carried no raw timestamps. Re-read from
+                // the head to establish proof while retaining the known high ID.
+                val seed = before ?: CatalogTask(dialog.dialogId, dialog.account, target,
+                    high = scanStore.get(dialog.key)?.highWatermark ?: 0)
+                val task = withContext(Dispatchers.IO) {
+                    app.library.startCatalog(seed.copy(target = target, rollingDays = rolling), now)
+                }
+                update(task)
+                queue.add(dialog, task)
+            }
+            if (scanJob?.isActive != true) runQueue(owner)
+        }
+    }
+
+    private fun runQueue(owner: LibraryViewModel) {
         scanJob = viewModelScope.launch {
-            val app = getApplication<RecordApp>()
-            var scanned = 0
             var added = 0
             var retired = 0
-            var incomplete = false
             try {
-                val now = System.currentTimeMillis()
-                for (dialog in chosen) {
-                    currentCoroutineContext().ensureActive()
-                    var cursor = scanStore.get(dialog.key) ?: ScanCursor()
-                    val previousHigh = cursor.highWatermark
-                    val deepDue = !cursor.deepComplete || now - cursor.lastDeepAt >= DEEP_SCAN_INTERVAL
-
-                    if (previousHigh > 0L) {
-                        var offset = cursor.updateOffset
-                        var pages = 0
-                        while (currentCoroutineContext().isActive && pages < MAX_PAGES_PER_RUN) {
-                            status = "正在更新 ${dialog.title} · 新消息"
-                            val page = withContext(Dispatchers.IO) {
-                                parseHistory(native.history(configDir, dialog, offset, PAGE_SIZE), dialog.account)
-                            }
-                            currentCoroutineContext().ensureActive()
-                            val next = cursor.afterUpdate(page)
-                            scanned += page.scanned
-                            added += withContext(Dispatchers.IO) { app.library.ingest(page.videos) }
-                            if (offset == 0L) {
-                                retired += withContext(Dispatchers.IO) {
-                                    reconcileTato(app.library, dialog, page, verify = app.tatoMedia::confirmedMissing)
-                                }
-                            }
-                            cursor = next.copy(lastSyncAt = now)
-                            scanStore.save(dialog.key, cursor)
-                            pages++
-                            offset = cursor.updateOffset
-                            if (offset == 0L) break
-                        }
-                        if (cursor.updateOffset != 0L) {
-                            incomplete = true
-                            continue
-                        }
-                    }
-
-                    if (deepDue) {
-                        if (cursor.deepComplete) {
-                            cursor = cursor.copy(
-                                deepOffset = 0,
-                                deepComplete = false,
-                                deepVideoMessages = emptySet()
-                            )
-                            scanStore.save(dialog.key, cursor)
-                        }
-                        var offset = cursor.deepOffset
-                        var pages = 0
-                        var complete = false
-                        val seen = cursor.deepVideoMessages.toMutableSet()
-                        while (currentCoroutineContext().isActive && pages < MAX_PAGES_PER_RUN) {
-                            status = "正在校验 ${dialog.title} · 已扫描 $scanned 条"
-                            val page = withContext(Dispatchers.IO) {
-                                parseHistory(native.history(configDir, dialog, offset, PAGE_SIZE), dialog.account)
-                            }
-                            currentCoroutineContext().ensureActive()
-                            if (page.scanned == 0) {
-                                complete = true
-                                break
-                            }
-                            check(page.nextOffset > 0 && (offset == 0L || page.nextOffset < offset))
-                            scanned += page.scanned
-                            added += withContext(Dispatchers.IO) { app.library.ingest(page.videos) }
-                            page.videos.forEach { seen += it.video.message }
-                            cursor = cursor.copy(
-                                highWatermark = maxOf(cursor.highWatermark, page.newestId),
-                                deepOffset = page.nextOffset,
-                                lastSyncAt = now,
-                                deepVideoMessages = seen.toSet()
-                            )
-                            scanStore.save(dialog.key, cursor)
-                            pages++
-                            offset = page.nextOffset
-                        }
-                        if (complete) {
-                            cursor = cursor.copy(
-                                deepOffset = 0,
-                                deepComplete = true,
-                                lastDeepAt = now
-                            )
-                            scanStore.save(dialog.key, cursor)
-                            retired += withContext(Dispatchers.IO) {
-                                reconcileTato(app.library, dialog, observed = seen, verify = app.tatoMedia::confirmedMissing)
-                            }
-                        } else if (pages >= MAX_PAGES_PER_RUN) {
-                            incomplete = true
-                            status = "已读取较深历史，当前进度已保存"
-                        }
-                    }
+                queue.run({ owner.query }, { owner.playback != null }) { dialog, commit ->
+                    val task = commit.task
+                    update(task)
+                    added += commit.added
+                    retired += commit.retired
+                    status = "${dialog.title} · ${task.summary()}"
+                    if (commit.changed > 0 || commit.retired > 0) owner.catalogChanged()
                 }
-                hasRead = true
+                status = "本轮新增 $added 条出处，确认失效 $retired 条"
                 app.enqueueSync()
-                status = if (incomplete) "本轮同步暂停：扫描 $scanned 条，新增或更新 $added 个视频"
-                else "同步完成：扫描 $scanned 条，新增或更新 $added 个视频" +
-                    if (retired > 0) "，已保留 $retired 条失效消息的记录" else ""
-                if (added > 0 || retired > 0) owner.reload(Browse(), true)
-                owner.notice(status)
-            } catch (_: CancellationException) {
-                status = "同步已停止，当前进度已保存"
-            } catch (failure: SourceFailure) {
-                TatoDiagnostics.error("source.sync", "source failure code=${failure.code}", failure)
-                error = message(failure.code)
-                status = "同步已暂停，当前进度已保存"
-            } catch (failure: UnsatisfiedLinkError) {
-                TatoDiagnostics.error("source.sync", "native library unavailable", failure)
-                error = "当前安装包不含 Tato 来源库"
-                status = "同步已暂停"
-            } catch (failure: Exception) {
-                TatoDiagnostics.error("source.sync", "history sync failed", failure)
-                error = "历史读取中断，已经保存的条目不会丢失"
-                status = "同步已暂停，当前进度已保存"
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                error = "本地保存中断，请重试"
             } finally {
                 busy = false
-                scanJob = null
             }
         }
     }
 
     fun stop() {
-        scanJob?.cancel()
+        dialogs.forEach { dialog ->
+            if (tasks[dialog.dialogId]?.runnable == true) changeState(dialog, ScanState.PAUSED)
+        }
     }
 
     fun reset() {
         dialogsJob?.cancel()
-        stop()
+        scanJob?.cancel()
+        queue.clear()
         dialogs = emptyList()
         selected = emptySet()
+        tasks = emptyMap()
+        requested = null
         loaded = false
-        hasRead = false
+        busy = false
         error = ""
         status = ""
-    }
-
-    companion object {
-        // messages.getHistory has used 200-message pages throughout the upstream
-        // client. The native source clamps to the same protocol-verified limit.
-        private const val MAX_PAGES_PER_RUN = 1000
-        private const val DEEP_SCAN_INTERVAL = 7L * 24 * 60 * 60 * 1000
     }
 
     internal fun parseDialogs(raw: String): List<TatoDialog> {
@@ -541,7 +509,9 @@ class TatoSourceViewModel(application: Application) : AndroidViewModel(applicati
             nextOffset = root.optLong("next_offset"),
             oldestId = root.optLong("oldest_id"),
             newestId = root.optLong("newest_id"),
-            scanned = root.optInt("scanned")
+            scanned = root.getInt("scanned"),
+            oldestSent = root.getLong("oldest_sent"),
+            ended = root.getBoolean("ended")
         )
     }
 
@@ -555,67 +525,118 @@ class TatoSourceViewModel(application: Application) : AndroidViewModel(applicati
     }
 }
 
+internal fun CatalogTask.summary(): String {
+    val label = when (state) {
+        ScanState.WAITING -> "等待"
+        ScanState.RUNNING -> "索引中"
+        ScanState.PAUSED -> "已暂停"
+        ScanState.STOPPED -> "已停止更新"
+        ScanState.COMPLETE -> "目标已覆盖"
+        ScanState.OFFLINE -> "等待联网"
+        ScanState.AUTH -> if (error == ScanError.LOGIN) "需重新登录" else "需对话授权"
+        ScanState.FAILED -> when (error) {
+            ScanError.STALLED -> "游标停滞"
+            ScanError.REVERSED -> "游标回退"
+            ScanError.LOOP -> "游标循环"
+            ScanError.INVALID_PAGE -> "分页边界异常"
+            ScanError.STORAGE -> "本地保存中断"
+            ScanError.RATE_LIMIT -> "请求受限"
+            else -> "读取失败"
+        }
+    }
+    val boundary = when (val at = oldest) {
+        null -> "待索引"
+        0L -> "已到最早"
+        else -> "到 " + dateLabel(at)
+    }
+    return "$label · $pages 页 · $boundary · ${gaps.size} 段待补"
+}
+
 @Composable
 fun TatoSourceSheet(owner: LibraryViewModel, close: () -> Unit) {
     val source = viewModel<TatoSourceViewModel>()
     val context = LocalContext.current
-    LaunchedEffect(Unit) { source.loadDialogs() }
-    LaunchedEffect(source.loaded) {
-        if (source.loaded && source.hasRead && !source.busy) source.sync(owner)
-    }
+    var search by remember { mutableStateOf("") }
+    var days by remember { mutableStateOf<Int?>(null) }
+    var from by remember { mutableStateOf("") }
+    var until by remember { mutableStateOf("") }
+    val custom = if (days == -1) runCatching {
+        val start = LocalDate.parse(from)
+        val end = LocalDate.parse(until)
+        require(!end.isBefore(start) && !end.isAfter(LocalDate.now()))
+        val span = TimeRange.days(start, end)
+        span.copy(end = minOf(span.end, System.currentTimeMillis()))
+    }.getOrNull() else null
+    LaunchedEffect(Unit) { source.loadDialogs(owner) }
     Panel("Tato 对话与视频", close) {
-        Description("选择要持续索引的对话。首次会连续读取全部可见历史；以后只补新消息，并定期校验已删除视频。进度会保存，可以随时停止。")
-        if (source.busy && source.dialogs.isEmpty()) {
-            CircularProgressIndicator()
+        OutlinedTextField(search, { search = it }, singleLine = true, label = { Text("搜索对话") },
+            modifier = Modifier.fillMaxWidth())
+        Description(if (days == null) "新对话默认最近 30 天，已有对话沿用各自范围。" else "应用到本次同步的对话")
+        Row(Modifier.fillMaxWidth()) {
+            listOf(7, 30, 90, 0, -1).forEach { value ->
+                val title = when (value) {
+                    0 -> "全部"
+                    -1 -> "自定义"
+                    else -> "${value}天"
+                }
+                Text(title, color = if (days == value) Aqua else Ink, fontSize = 14.sp,
+                    modifier = Modifier.weight(1f).clickable { days = if (days == value) null else value }
+                        .padding(vertical = 12.dp))
+            }
         }
+        if (days == -1) {
+            Row {
+                OutlinedTextField(from, { from = it }, Modifier.weight(1f), label = { Text("起始日期") }, singleLine = true)
+                OutlinedTextField(until, { until = it }, Modifier.weight(1f), label = { Text("结束日期") }, singleLine = true)
+            }
+            if (custom == null) Description("填写起止日期，如 2026-12-01，截止到今天。")
+        }
+        if (source.busy && source.dialogs.isEmpty()) CircularProgressIndicator()
         if (source.error.isNotBlank()) {
             Text(source.error, color = androidx.compose.material3.MaterialTheme.colorScheme.error)
+            if (!source.loaded) TextButton(onClick = { source.loadDialogs(owner) }) { Text("重新加载") }
         }
-        source.dialogs.forEach { dialog ->
+        val valid = days != -1 || custom != null
+        Button(onClick = { source.sync(owner, days = days, custom = custom) },
+            enabled = !source.busy && source.selected.isNotEmpty() && valid, modifier = Modifier.fillMaxWidth()) {
+            Text("同步所选对话")
+        }
+        if (source.busy && source.dialogs.isNotEmpty()) {
+            OutlinedButton(onClick = { source.stop() }, modifier = Modifier.fillMaxWidth()) { Text("全部暂停") }
+        }
+        if (source.status.isNotBlank()) Text(source.status, color = Aqua)
+        source.dialogs.filter { it.title.contains(search.trim(), ignoreCase = true) }.forEach { dialog ->
             val checked = dialog.key in source.selected
-            Row(
-                Modifier.fillMaxWidth().clickable(enabled = !source.busy) { source.toggle(dialog) }
-                    .padding(vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Checkbox(checked = checked, onCheckedChange = { source.toggle(dialog) }, enabled = !source.busy)
+            val task = source.tasks[dialog.dialogId]
+            Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                Checkbox(checked = checked, onCheckedChange = { source.toggle(dialog) })
                 TatoAvatar(context, dialog.dialogId, dialog.title)
-                Column(Modifier.weight(1f).padding(start = 6.dp)) {
+                Column(Modifier.weight(1f).padding(start = 6.dp).clickable { source.toggle(dialog) }) {
                     Text(dialog.title, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text(
-                        dialog.typeLabel + if (dialog.unread > 0) " · ${dialog.unread} 条未读" else "",
-                        color = Hint,
-                        style = androidx.compose.material3.MaterialTheme.typography.bodySmall
-                    )
+                    Description(task?.summary() ?: dialog.typeLabel)
+                    if (task != null) {
+                        val start = if (task.target.start == 0L) "全部" else dateLabel(task.target.start)
+                        Description("$start 至 ${dateLabel(task.target.end - 1)}")
+                        if (task.retryAt > 0) Description("重试时间 " +
+                            java.time.Instant.ofEpochMilli(task.retryAt).atZone(java.time.ZoneId.systemDefault())
+                                .toLocalDateTime().withNano(0).toString().replace('T', ' '))
+                    }
+                }
+                if (checked) {
+                    if (task?.runnable == true) {
+                        TextButton(onClick = { source.changeState(dialog, ScanState.PAUSED) }) { Text("暂停") }
+                    } else {
+                        TextButton(enabled = valid, onClick = { source.sync(owner, listOf(dialog), days, custom) }) {
+                            Text(when (task?.state) {
+                                ScanState.FAILED, ScanState.OFFLINE, ScanState.AUTH -> "重试"
+                                ScanState.PAUSED, ScanState.STOPPED -> "继续"
+                                else -> "同步"
+                            })
+                        }
+                    }
                 }
             }
         }
-        if (source.loaded && source.dialogs.isEmpty()) {
-            Description("这个账号没有返回可见对话")
-        }
-        Spacer(Modifier.height(4.dp))
-        Button(
-            onClick = { source.sync(owner) },
-            enabled = !source.busy && source.selected.isNotEmpty(),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Text("同步所选对话")
-        }
-        if (source.busy) {
-            OutlinedButton(
-                onClick = { source.stop() },
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Text("停止同步")
-            }
-        }
-        if (source.busy && source.dialogs.isNotEmpty()) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                CircularProgressIndicator(Modifier.height(22.dp))
-                Text(source.status.ifBlank { "正在读取" }, Modifier.padding(start = 10.dp), color = Hint)
-            }
-        } else if (source.status.isNotBlank()) {
-            Text(source.status, color = Aqua)
-        }
+        if (source.loaded && source.dialogs.isEmpty()) Description("这个账号没有返回可见对话")
     }
 }
