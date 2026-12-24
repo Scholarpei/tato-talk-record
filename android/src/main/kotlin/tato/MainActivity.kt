@@ -16,8 +16,10 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.staggeredgrid.rememberLazyStaggeredGridState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.*
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -29,6 +31,7 @@ import androidx.lifecycle.ViewModelProvider
 
 val Base = Color(0xFF10151F)
 val Layer = Color(0xFF1C2636)
+val LayerRaised = Color(0xFF26364C)
 val Aqua = Color(0xFF70D6E5)
 val Ink = Color(0xFFF4F7FB)
 val Hint = Color(0xFFADBDCF)
@@ -36,8 +39,8 @@ val Night = darkColorScheme(
     primary = Aqua, onPrimary = Base, primaryContainer = Color(0xFF174954),
     onPrimaryContainer = Color(0xFFC6F8FF), background = Base, onBackground = Ink,
     surface = Base, onSurface = Ink, surfaceVariant = Layer, onSurfaceVariant = Hint,
-    secondaryContainer = Layer, onSecondaryContainer = Aqua, surfaceContainer = Layer,
-    surfaceContainerHigh = Layer, outline = Color(0xFF53647C)
+    secondaryContainer = LayerRaised, onSecondaryContainer = Aqua, surfaceContainer = Layer,
+    surfaceContainerHigh = Layer, outline = Color(0xFF6B7F9A)
 )
 
 class MainActivity : ComponentActivity() {
@@ -66,7 +69,13 @@ class MainActivity : ComponentActivity() {
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
         )
         if (savedInstanceState == null && intent.action != Intent.ACTION_MAIN) model.share(intent)
-        setContent { MaterialTheme(colorScheme = Night) { RecordRoot(model) } }
+        setContent {
+            MaterialTheme(colorScheme = Night) {
+                // Text outside a Material Surface (player overlays, card badges) inherits this
+                // instead of the platform default, which is black.
+                CompositionLocalProvider(LocalContentColor provides Ink) { RecordRoot(model) }
+            }
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -95,7 +104,8 @@ fun Tool(icon: ImageVector, title: String, tint: Color = Ink, onClick: () -> Uni
 
 @Composable
 fun Heading(label: String, modifier: Modifier = Modifier) {
-    Text(label, modifier, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+    Text(label, modifier, color = MaterialTheme.colorScheme.onBackground,
+        style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
 }
 
 @Composable
@@ -141,8 +151,9 @@ fun RecordRoot(vm: LibraryViewModel) {
     Box(Modifier.fillMaxSize().background(Base)) {
         Scaffold(
             containerColor = Base,
+            contentColor = Ink,
             bottomBar = {
-                NavigationBar(containerColor = Base, tonalElevation = 0.dp) {
+                NavigationBar(containerColor = Base, contentColor = Ink, tonalElevation = 0.dp) {
                     Section.entries.forEach { item ->
                         NavigationBarItem(
                             selected = item == section,
@@ -186,12 +197,16 @@ fun RecordRoot(vm: LibraryViewModel) {
         "tato-source" -> TatoSourceSheet(vm) { sheet = "" }
         "sync" -> SyncSheet(vm) { sheet = "" }
         "settings" -> PlaybackSettings(vm) { sheet = "" }
+        "appearance" -> AppearanceSettings(vm) { sheet = "" }
         "similar" -> if (play == null) SimilarSheet(vm) { sheet = "" }
     }
     if (vm.saving != null || vm.manageLists) FavoriteSheet(vm)
     vm.incoming?.let { incoming ->
         AlertDialog(
             onDismissRequest = { vm.incoming = null },
+            containerColor = Layer,
+            titleContentColor = Ink,
+            textContentColor = Ink,
             title = { Text(incoming.title) },
             text = { Text("仅加入你选择的条目。部分应用分享的临时视频，授权到期后需重新分享。") },
             confirmButton = {
@@ -209,7 +224,8 @@ fun RecordRoot(vm: LibraryViewModel) {
     }
     if (vm.busy.isNotEmpty()) {
         AlertDialog(
-            onDismissRequest = {}, title = { Text(vm.busy) }, text = { LinearProgressIndicator(Modifier.fillMaxWidth()) },
+            onDismissRequest = {}, containerColor = Layer, titleContentColor = Ink, textContentColor = Ink,
+            title = { Text(vm.busy) }, text = { LinearProgressIndicator(Modifier.fillMaxWidth()) },
             confirmButton = { TextButton(onClick = { vm.cancelTask() }) { Text("停止") } }
         )
     }

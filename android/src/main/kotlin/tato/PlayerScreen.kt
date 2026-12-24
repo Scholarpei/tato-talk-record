@@ -27,16 +27,16 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.*
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -48,7 +48,6 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -107,6 +106,18 @@ private fun clock(ms: Long) = if (ms <= 0) "0:00" else durationText(ms)
 private const val SKIP_SECONDS = 10
 private const val SWITCH_DISTANCE_DP = 65
 private const val FULLSCREEN_SWIPE_DP = 48
+
+// Text sits on arbitrary video frames, so both control bars carry a gradient scrim. The darkest
+// stops stay above 0.6 alpha, which keeps white text above WCAG AA even over a white frame.
+private val TopScrim = Brush.verticalGradient(
+    0f to Color.Black.copy(alpha = 0.90f),
+    0.7f to Color.Black.copy(alpha = 0.74f),
+    1f to Color.Black.copy(alpha = 0.58f)
+)
+private val BottomScrim = Brush.verticalGradient(
+    0f to Color.Black.copy(alpha = 0.74f),
+    1f to Color.Black.copy(alpha = 0.95f)
+)
 
 /** A transient pill above the picture. Sticky ones stay until the gesture ends. */
 private data class Hud(val icon: ImageVector?, val text: String, val sticky: Boolean = false)
@@ -172,9 +183,6 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
     var chrome by remember { mutableStateOf(true) }
     var videoWidth by remember { mutableIntStateOf(0) }
     var videoHeight by remember { mutableIntStateOf(0) }
-    var barLeft by remember { mutableFloatStateOf(0f) }
-    var barTop by remember { mutableFloatStateOf(0f) }
-    var barWidth by remember { mutableFloatStateOf(0f) }
     var previewFrame by remember { mutableStateOf<Pair<Long, Bitmap>?>(null) }
     var seekOrigin by remember { mutableLongStateOf(0) }
     var seekCancel by remember { mutableStateOf(false) }
@@ -425,6 +433,10 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
             player.prepare()
             player.setPlaybackSpeed(speed)
             player.playWhenReady = true
+            // Warm the frame at the opening position so the first drag has something to show while
+            // the requested keyframe is still being decoded.
+            preview.durationMs = duration
+            preview.request(start)
             var lastWrite = 0L
             var lastCacheScan = 0L
             var marked = card.watched
@@ -620,12 +632,7 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
             cached = cachedSpans,
             fileSize = video.size,
             enabled = duration > 0,
-            modifier = Modifier.weight(1f).onGloballyPositioned { bounds ->
-                val rect = bounds.boundsInRoot()
-                barLeft = rect.left
-                barTop = rect.top
-                barWidth = rect.width
-            },
+            modifier = Modifier.weight(1f),
             onValueChange = {
                 if (seek == null) seekOrigin = time
                 seek = it; media.prioritizePlayback(); preview.request(it.toLong())
@@ -638,7 +645,7 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
                 seek = null
             }
         )
-        Text(durationText(duration), style = MaterialTheme.typography.labelSmall)
+        Text(durationText(duration), style = MaterialTheme.typography.labelSmall, color = Hint)
     }
 
     Box(Modifier.fillMaxSize().background(Color.Black)) {
@@ -736,7 +743,7 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
             modifier = Modifier.align(if (skipHint?.forward == true) Alignment.CenterEnd else Alignment.CenterStart)
                 .padding(horizontal = 20.dp)) {
             skipHint?.let { hint ->
-                Row(Modifier.clip(RoundedCornerShape(14.dp)).background(Color.Black.copy(alpha = .55f))
+                Row(Modifier.clip(RoundedCornerShape(14.dp)).background(Color.Black.copy(alpha = .62f))
                     .border(1.dp, Color.White.copy(alpha = .16f), RoundedCornerShape(14.dp))
                     .padding(horizontal = 18.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -750,7 +757,8 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
             horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
             countdown?.let { left ->
                 Pill {
-                    Text(if (order == PlayRepeat.LOOP && index == cards.lastIndex) "即将回到第一条 · " else "即将播放下一条 · ")
+                    Text(if (order == PlayRepeat.LOOP && index == cards.lastIndex) "即将回到第一条 · " else "即将播放下一条 · ",
+                        color = Ink)
                     Text(left.toString(), color = Aqua, fontWeight = FontWeight.Bold)
                     TextButton(onClick = { cancelAdvance = true }) { Text("取消") }
                     TextButton(onClick = { player.seekTo(0) }) { Text("重播") }
@@ -758,7 +766,7 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
             }
             resumeHint?.let { resumed ->
                 Pill {
-                    Text("已从 " + clock(resumed) + " 继续")
+                    Text("已从 " + clock(resumed) + " 继续", color = Ink)
                     TextButton(onClick = { player.seekTo(0); resumeHint = null }) { Text("从头播放") }
                 }
             }
@@ -769,24 +777,28 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
                 }
             }
         }
-        if (waiting) Column(Modifier.align(Alignment.Center), horizontalAlignment = Alignment.CenterHorizontally) {
+        if (waiting) Column(Modifier.align(Alignment.Center)
+            .clip(RoundedCornerShape(16.dp)).background(Color.Black.copy(alpha = .62f)).padding(18.dp),
+            horizontalAlignment = Alignment.CenterHorizontally) {
             CircularProgressIndicator()
             val ahead = (bufferedUntil - time).coerceAtLeast(0) / 1000
             Text(if (time > 0 || ahead > 0) "缓冲中 · ${ahead}s" else "加载中…",
                 Modifier.padding(top = 12.dp), color = Ink, style = MaterialTheme.typography.labelMedium)
         }
         else if (help != null) {
-            Column(Modifier.align(Alignment.Center).padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                Text(help.orEmpty())
+            Column(Modifier.align(Alignment.Center).padding(24.dp)
+                .clip(RoundedCornerShape(16.dp)).background(Color.Black.copy(alpha = .72f)).padding(20.dp),
+                horizontalAlignment = Alignment.CenterHorizontally) {
+                Text(help.orEmpty(), color = Ink)
                 Row {
                     TextButton(onClick = { explicitPlay = true; failedSources.clear(); attempt++ }) { Text("重试") }
                     TextButton(onClick = { expanded = true }) { Text("查看来源") }
                     TextButton(onClick = { advance(1) }) { Text("下一条") }
                 }
             }
-        } else AnimatedVisibility(visible = chrome, enter = fadeIn(), exit = fadeOut(),
+        } else AnimatedVisibility(visible = chrome && seek == null, enter = fadeIn(), exit = fadeOut(),
             modifier = Modifier.align(Alignment.Center)) {
-            Box(Modifier.size(72.dp).clip(CircleShape).background(Color.Black.copy(alpha = .35f))
+            Box(Modifier.size(72.dp).clip(CircleShape).background(Color.Black.copy(alpha = .55f))
                 .border(1.dp, Color.White.copy(alpha = .28f), CircleShape)
                 .clickable(role = Role.Button, onClick = ::toggle), contentAlignment = Alignment.Center) {
                 Icon(if (playing) Icons.Outlined.Pause else Icons.Outlined.PlayArrow,
@@ -795,7 +807,7 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
         }
         AnimatedVisibility(visible = chrome, enter = fadeIn(), exit = fadeOut(), modifier = Modifier.fillMaxSize()) {
             Column(Modifier.fillMaxSize()) {
-                Column(Modifier.fillMaxWidth().background(Color.Black.copy(alpha = .6f)).statusBarsPadding()) {
+                Column(Modifier.fillMaxWidth().background(TopScrim).statusBarsPadding()) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Tool(Icons.AutoMirrored.Outlined.ArrowBack, "返回") { leave() }
                         Text("${index + 1} / ${cards.size}", color = Ink)
@@ -829,12 +841,12 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
                         val ahead = (bufferedUntil - time).coerceAtLeast(0) / 1000
                         Text("实际 $activeLanes/${vm.app.bridge.parallelism} 路 · 峰值 $peakLanes 路 · $throughput MB/s · 缓冲 ${ahead}s",
                             Modifier.padding(horizontal = 14.dp).padding(bottom = 8.dp),
-                            style = MaterialTheme.typography.labelMedium, color = Aqua)
+                            style = MaterialTheme.typography.labelMedium, color = Ink)
                     }
                 }
                 Spacer(Modifier.weight(1f))
                 Column(Modifier.fillMaxWidth().navigationBarsPadding()
-                    .background(Color.Black.copy(alpha = .48f)).padding(horizontal = 12.dp)) {
+                    .background(BottomScrim).padding(horizontal = 12.dp)) {
                     if (landscape) {
                         Row(Modifier.padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically, content = seekRow)
                         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -848,7 +860,8 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
                     } else {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Column(Modifier.weight(1f)) {
-                                Text(video.chatName, fontWeight = androidx.compose.ui.text.font.FontWeight.Bold,
+                                Text(video.chatName, color = Ink,
+                                    fontWeight = androidx.compose.ui.text.font.FontWeight.Bold,
                                     maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 Text(video.caption.ifBlank { video.fileName.ifBlank { dateLabel(video.sent) } },
                                     style = MaterialTheme.typography.bodySmall, color = Hint, maxLines = 2, overflow = TextOverflow.Ellipsis)
@@ -866,31 +879,39 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
                 }
             }
         }
+        // PiliPlus-style: the preview sits in the middle of the picture, its height follows the
+        // setting and its width follows the frame, so a portrait clip gets a portrait window.
         seek?.let { dragging ->
             val target = dragging.toLong()
-            val popupWidth = 132.dp
-            val popupHeight = 100.dp
-            val density = LocalDensity.current
-            val inset = with(density) { 10.dp.toPx() }
-            val barPx = barWidth - 2 * inset
-            val thumb = barLeft + inset + (dragging / duration.coerceAtLeast(1).toFloat()) * barPx
-            val x = (with(density) { thumb.toDp() } - popupWidth / 2).coerceIn(
-                with(density) { barLeft.toDp() }, with(density) { (barLeft + barWidth).toDp() } - popupWidth)
-            val y = with(density) { barTop.toDp() } - popupHeight - 6.dp
-            Box(Modifier.offset { IntOffset(x.roundToPx(), y.roundToPx()) }.size(popupWidth, popupHeight),
-                contentAlignment = Alignment.BottomCenter) {
+            val configuration = LocalConfiguration.current
+            val maxWidth = configuration.screenWidthDp.dp - 32.dp
+            val maxHeight = (configuration.screenHeightDp.dp - 160.dp).coerceAtLeast(120.dp)
+            val aspect = previewFrame?.second?.let { it.width.toFloat() / it.height }
+                ?: if (video.width > 0 && video.height > 0) video.width.toFloat() / video.height
+                else if (videoWidth > 0 && videoHeight > 0) videoWidth.toFloat() / videoHeight else 16f / 9f
+            val height = minOf(vm.previewSize.heightDp.dp, maxHeight, maxWidth / aspect)
+            val width = height * aspect
+            val ready = previewFrame?.first == preview.bucket(target)
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Box(Modifier.fillMaxWidth().height(74.dp).clip(RoundedCornerShape(8.dp))
-                        .background(Color.Black.copy(alpha = .55f)).border(1.dp, Color.White.copy(alpha = .18f), RoundedCornerShape(8.dp)),
-                        contentAlignment = Alignment.Center) {
+                    Box(Modifier.width(width).height(height).clip(RoundedCornerShape(12.dp))
+                        .background(Color.Black.copy(alpha = .62f))
+                        .border(1.dp, Color.White.copy(alpha = .18f), RoundedCornerShape(12.dp))
+                        .semantics { contentDescription = "关键帧预览" }, contentAlignment = Alignment.Center) {
                         if (seekCancel) Text("已取消", color = Ink, style = MaterialTheme.typography.labelLarge)
-                        else previewFrame?.takeIf { it.first == preview.bucket(target) }?.second?.let {
-                            Image(it.asImageBitmap(), null, Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
-                        } ?: CircularProgressIndicator(Modifier.size(18.dp), color = Hint, strokeWidth = 2.dp)
+                        else previewFrame?.second?.let {
+                            Image(it.asImageBitmap(), null, Modifier.fillMaxSize().alpha(if (ready) 1f else .55f),
+                                contentScale = ContentScale.Fit)
+                        }
+                        if (!seekCancel && !ready) CircularProgressIndicator(
+                            Modifier.size(18.dp).align(Alignment.BottomEnd).padding(6.dp), color = Hint, strokeWidth = 2.dp)
                     }
                     if (!seekCancel) {
                         val delta = (target - seekOrigin) / 1000
-                        Row(verticalAlignment = Alignment.CenterVertically) {
+                        Row(Modifier.clip(RoundedCornerShape(10.dp))
+                            .background(Color.Black.copy(alpha = .72f))
+                            .padding(horizontal = 10.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically) {
                             Text(clock(target), color = Ink, style = MaterialTheme.typography.labelMedium)
                             if (abs(delta) >= 1) Text("  " + (if (delta < 0) "−" else "+") + abs(delta) + "s",
                                 color = Hint, style = MaterialTheme.typography.labelMedium)
@@ -919,8 +940,8 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
 
 @Composable
 private fun Pill(content: @Composable RowScope.() -> Unit) {
-    Row(Modifier.clip(RoundedCornerShape(22.dp)).background(Color.Black.copy(alpha = .62f))
-        .border(1.dp, Color.White.copy(alpha = .14f), RoundedCornerShape(22.dp))
+    Row(Modifier.clip(RoundedCornerShape(22.dp)).background(Color.Black.copy(alpha = .72f))
+        .border(1.dp, Color.White.copy(alpha = .18f), RoundedCornerShape(22.dp))
         .padding(horizontal = 14.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically, content = content)
 }
 

@@ -84,7 +84,8 @@ fun SimilarSheet(vm: LibraryViewModel, close: () -> Unit) {
         } else {
             "按原文件恢复观看历史，合并期间的批量操作保留。以后可在「已排除」中重新确认。"
         }
-        AlertDialog(onDismissRequest = { ask = null },
+        AlertDialog(onDismissRequest = { ask = null }, containerColor = Layer,
+            titleContentColor = Ink, textContentColor = Ink,
             title = { Text(title) },
             text = { Text("${pair.first.chatName} · ${pair.second.chatName}\n涉及 ${pair.sourceCount} 个来源。$effect") },
             confirmButton = { TextButton(onClick = {

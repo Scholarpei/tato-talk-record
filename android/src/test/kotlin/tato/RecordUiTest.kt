@@ -4,9 +4,11 @@ import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.os.Looper
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.lifecycle.ViewModelProvider
@@ -41,6 +43,13 @@ class RecordUiTest {
     // Modal sheets are separate windows. Dispatch to their own accessibility nodes.
     private fun choose(label: String) = ui.onNodeWithText(label)
         .performScrollTo().assertIsDisplayed().performSemanticsAction(SemanticsActions.OnClick)
+
+    private fun assertTextColor(node: SemanticsNodeInteraction, expected: Color) {
+        val results = mutableListOf<TextLayoutResult>()
+        node.performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(results) }
+        assertTrue(results.isNotEmpty(), "text layout result missing")
+        assertEquals(expected, results.single().layoutInput.style.color)
+    }
 
     @Before
     fun awaitEmptyLibrary() {
@@ -78,6 +87,12 @@ class RecordUiTest {
         visible("选择历史目录")
         visible("选择设备上的视频")
         ui.onNodeWithText("验证并连接").assertIsNotEnabled()
+    }
+
+    @Test
+    fun sheetTextUsesLightInkOnDarkSurface() {
+        ui.onNodeWithText("选择来源").performClick()
+        assertTextColor(visible("选择历史目录"), Ink)
     }
 
     @Test
@@ -205,6 +220,17 @@ class RecordUiTest {
         visible("海岸")
         visible("森林")
         assertTrue(app.library.page().items.none { it.watched })
+    }
+
+    @Test
+    fun playerOverlayTextStaysLightOnDarkScrims() {
+        loadCatalog()
+        visible("海岸").performTouchInput { click() }
+        ui.mainClock.advanceTimeBy(400)
+        val help = visible("此设备缺少该视频的播放来源")
+        assertTextColor(help, Ink)
+        val title = visible("甲群")
+        assertTextColor(title, Ink)
     }
 
     @Test
@@ -337,10 +363,12 @@ class RecordUiTest {
             moveBy(Offset(width * 0.4f, 0f))
         }
         ui.mainClock.advanceTimeBy(200)
-        val popup = ui.onNodeWithText("+37s", substring = true).assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+        ui.onNodeWithText("+37s", substring = true).assertIsDisplayed()
+        val popup = ui.onNodeWithContentDescription("关键帧预览").fetchSemanticsNode().boundsInRoot
         val bar = ui.onNode(seekBar).fetchSemanticsNode().boundsInRoot
-        assertTrue(popup.bottom <= bar.top && popup.left >= bar.left - 1 && popup.right <= bar.right + 1,
-            "preview popup $popup stays above the seek bar $bar")
+        val root = ui.onRoot().fetchSemanticsNode().boundsInRoot
+        assertTrue(popup.bottom <= bar.top, "preview popup $popup stays above the seek bar $bar")
+        assertTrue(kotlin.math.abs(popup.center.x - root.center.x) < 2, "preview popup $popup is centred in $root")
         visible("1:00 / 1:00")
         ui.onRoot().performTouchInput { up() }
         ui.mainClock.advanceTimeBy(400)
@@ -359,6 +387,34 @@ class RecordUiTest {
         ui.mainClock.advanceTimeBy(200)
         ui.onNodeWithText("−60s", substring = true).assertDoesNotExist()
         visible("2 / 2")
+    }
+
+    @Test
+    fun seekPreviewFollowsVideoAspectAndSizeSetting() {
+        // A portrait clip must get a portrait preview window instead of a fixed landscape box.
+        val portrait = coast.copy(width = 720, height = 1280)
+        assertEquals(1, app.library.ingest(listOf(Item(portrait))))
+        ui.onNodeWithContentDescription("刷新").performClick()
+        visible("海岸").performTouchInput { click() }
+        ui.mainClock.advanceTimeBy(400)
+        visible("此设备缺少该视频的播放来源")
+        fun previewBounds(): androidx.compose.ui.geometry.Rect {
+            ui.onRoot().performTouchInput {
+                down(Offset(width * 0.1f, height * 0.35f))
+                moveBy(Offset(width * 0.2f, 0f))
+            }
+            ui.mainClock.advanceTimeBy(200)
+            val bounds = ui.onNodeWithContentDescription("关键帧预览").fetchSemanticsNode().boundsInRoot
+            ui.onRoot().performTouchInput { up() }
+            ui.mainClock.advanceTimeBy(200)
+            return bounds
+        }
+        val medium = previewBounds()
+        assertTrue(medium.height > medium.width, "portrait preview stays portrait: $medium")
+        ui.runOnIdle { model.previewSize = PreviewSize.LARGE }
+        val large = previewBounds()
+        assertTrue(large.height > medium.height && large.width > medium.width,
+            "large preview grows from $medium to $large")
     }
 
     @Test
@@ -498,6 +554,15 @@ class RecordUiTest {
         ui.onNodeWithText("智能预览").assertDoesNotExist()
         visible("动态封面墙")
         visible("森林")
+    }
+
+    @Test
+    fun appearanceSettingsPersistPreviewSize() {
+        visible("我的").performClick()
+        visible("外观设置").performClick()
+        choose("小")
+        ui.waitUntil(5_000) { app.library.setting("previewSize") == "S" }
+        assertEquals(PreviewSize.SMALL, model.previewSize)
     }
 
     @Test

@@ -121,7 +121,9 @@ fun FavoriteSheet(vm: LibraryViewModel) {
     }
 
     deleting?.let { list ->
-        AlertDialog(onDismissRequest = { deleting = null }, title = { Text("删除「" + list.title + "」？") },
+        AlertDialog(onDismissRequest = { deleting = null }, containerColor = Layer,
+            titleContentColor = Ink, textContentColor = Ink,
+            title = { Text("删除「" + list.title + "」？") },
             text = { Text("只收藏在这里的视频将移入默认收藏，其他收藏夹中的视频会保留。") },
             confirmButton = { TextButton(onClick = {
                 deleting = null

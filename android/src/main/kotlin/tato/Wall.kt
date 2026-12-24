@@ -7,6 +7,7 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.staggeredgrid.*
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.*
@@ -127,7 +128,8 @@ fun Wall(vm: LibraryViewModel, grid: LazyStaggeredGridState, saved: Boolean, cov
             verticalAlignment = Alignment.CenterVertically) {
             if (chosen.isNotEmpty()) {
                 Tool(Icons.Outlined.Close, "取消") { chosen.clear() }
-                Text("已选 " + chosen.values.distinctBy { it.groupId }.size + " 个内容", Modifier.weight(1f))
+                Text("已选 " + chosen.values.distinctBy { it.groupId }.size + " 个内容",
+                    Modifier.weight(1f), color = Ink)
                 Tool(Icons.Outlined.DoneAll, "标为已看") { vm.act(chosen.values.toList(), Action.WATCH); chosen.clear() }
                 Tool(Icons.Outlined.VisibilityOff, "不感兴趣") { vm.act(chosen.values.toList(), Action.DISLIKE); chosen.clear() }
                 Tool(Icons.Outlined.BookmarkAdd, "收藏到…") { vm.saving = chosen.values.toList(); chosen.clear() }
@@ -147,7 +149,8 @@ fun Wall(vm: LibraryViewModel, grid: LazyStaggeredGridState, saved: Boolean, cov
                     }
                     Row(Modifier.weight(1f).clickable { if (saved) vm.manageLists = true else sourceMenu = true }, verticalAlignment = Alignment.CenterVertically) {
                         Text(label, fontSize = 21.sp, fontWeight = FontWeight.Bold, maxLines = 1,
-                            overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+                            overflow = TextOverflow.Ellipsis, color = Ink,
+                            modifier = Modifier.weight(1f, fill = false))
                         Icon(Icons.Outlined.ExpandMore, if (saved) "切换收藏夹" else "切换对话", tint = Hint)
                     }
                     Tool(Icons.Outlined.Search, "搜索") { searching = true }
@@ -302,7 +305,8 @@ fun Wall(vm: LibraryViewModel, grid: LazyStaggeredGridState, saved: Boolean, cov
             }
         }
     }
-    if (sourceMenu) ModalBottomSheet(onDismissRequest = { sourceMenu = false }) {
+    if (sourceMenu) ModalBottomSheet(onDismissRequest = { sourceMenu = false },
+        containerColor = Layer, contentColor = Ink) {
         DialogsScreen(vm, { vm.reload(it, true); sourceMenu = false }) { sourceMenu = false; open("source") }
     }
     if (filterSheet) FilterSheet(vm) { filterSheet = false }
@@ -334,7 +338,7 @@ private fun VideoCard(vm: LibraryViewModel, card: Card, animate: Boolean, select
         }
         if (card.playable) LoopPreview(vm, video, animate)
         Box(Modifier.fillMaxSize().background(Brush.verticalGradient(
-            listOf(Color.Black.copy(alpha = .24f), Color.Transparent, Color.Black.copy(alpha = .56f)))))
+            listOf(Color.Black.copy(alpha = .30f), Color.Transparent, Color.Black.copy(alpha = .70f)))))
         if (vm.query.text.isNotBlank()) {
             val terms = searchTerms(vm.query.text)
             val match = listOf("说明" to video.caption, "文件名" to video.fileName,
@@ -342,23 +346,32 @@ private fun VideoCard(vm: LibraryViewModel, card: Card, animate: Boolean, select
                 .filter { (_, value) -> terms.any { value.contains(it, ignoreCase = true) } }
                 .joinToString("、") { it.first }
             Text("${video.chatName} · $match\n${dateLabel(video.sent)}", Modifier.align(Alignment.BottomStart)
-                .padding(start = 4.dp, bottom = 21.dp).background(Color.Black.copy(alpha = .56f)),
+                .padding(start = 4.dp, bottom = 21.dp).background(Color.Black.copy(alpha = .62f)),
                 fontSize = 10.sp, lineHeight = 13.sp, color = Color.White, maxLines = 3, overflow = TextOverflow.Ellipsis)
         }
         if (card.sources > 1) Text(card.sources.toString() + " 来源",
-            Modifier.align(Alignment.TopStart).clickable(onClick = sources).padding(5.dp),
+            Modifier.align(Alignment.TopStart).padding(5.dp)
+                .clip(RoundedCornerShape(4.dp)).background(Color.Black.copy(alpha = .62f))
+                .clickable(onClick = sources).padding(horizontal = 5.dp, vertical = 2.dp),
             fontSize = 10.sp, color = Color.White)
-        if (card.watched || selected) Icon(if (card.disliked) Icons.Outlined.VisibilityOff else Icons.Outlined.CheckCircle,
-            if (selected) "选中" else "已看", Modifier.align(Alignment.TopEnd).padding(4.dp).size(17.dp), tint = Aqua)
-        if (card.favorite) Icon(Icons.Outlined.Bookmark, "已收藏",
-            Modifier.align(Alignment.BottomStart).padding(4.dp).size(16.dp), tint = Color.White)
+        if (card.watched || selected) Box(Modifier.align(Alignment.TopEnd).padding(4.dp)
+            .size(22.dp).background(Color.Black.copy(alpha = .62f), CircleShape), contentAlignment = Alignment.Center) {
+            Icon(if (card.disliked) Icons.Outlined.VisibilityOff else Icons.Outlined.CheckCircle,
+                if (selected) "选中" else "已看", Modifier.size(16.dp), tint = Aqua)
+        }
+        if (card.favorite) Box(Modifier.align(Alignment.BottomStart).padding(5.dp)
+            .size(20.dp).background(Color.Black.copy(alpha = .62f), CircleShape), contentAlignment = Alignment.Center) {
+            Icon(Icons.Outlined.Bookmark, "已收藏", Modifier.size(15.dp), tint = Color.White)
+        }
         val label = when {
             video.unavailable && !card.playable -> "原消息失效"
             !card.playable -> "仅目录"
             video.duration > 0 -> durationText(video.duration)
             else -> ""
         }
-        Text(label, Modifier.align(Alignment.BottomEnd).padding(horizontal = 6.dp, vertical = 4.dp),
+        Text(label, Modifier.align(Alignment.BottomEnd).padding(4.dp)
+            .background(Color.Black.copy(alpha = .62f), RoundedCornerShape(3.dp))
+            .padding(horizontal = 5.dp, vertical = 2.dp),
             fontSize = 11.sp, lineHeight = 13.sp, fontWeight = FontWeight.Medium, color = Color.White)
         if (card.progress > 0) Box(Modifier.align(Alignment.BottomStart).fillMaxWidth(card.progress).height(2.dp).background(Aqua))
     }

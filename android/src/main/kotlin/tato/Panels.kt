@@ -39,7 +39,12 @@ internal fun <T> backgroundValue(initial: T, vararg keys: Any?, fetch: () -> T):
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun Panel(title: String, close: () -> Unit, content: @Composable ColumnScope.() -> Unit) {
-    ModalBottomSheet(onDismissRequest = close, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
+    ModalBottomSheet(
+        onDismissRequest = close,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = Layer,
+        contentColor = Ink
+    ) {
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).imePadding()
             .padding(horizontal = 20.dp).padding(bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Heading(title)
@@ -156,7 +161,7 @@ fun DialogsScreen(vm: LibraryViewModel, open: (Browse) -> Unit, add: () -> Unit)
             Tool(Icons.Outlined.Add, "添加来源", Aqua, add)
         }
         OutlinedTextField(search, { search = it }, singleLine = true, modifier = Modifier.fillMaxWidth(),
-            placeholder = { Text("搜索对话或分组") }, leadingIcon = { Icon(Icons.Outlined.Search, null) })
+            placeholder = { Text("搜索对话或分组") }, leadingIcon = { Icon(Icons.Outlined.Search, null, tint = Hint) })
         LazyColumn {
             item { Option(Icons.Outlined.Dashboard, "全部对话", "合并相同视频") { open(Browse()) } }
             items(vm.groups.filter { it.title.contains(search, true) }, key = { "folder" + it.id }) { folder ->
@@ -300,6 +305,9 @@ fun CardActions(vm: LibraryViewModel, card: Card, close: () -> Unit,
     switchTo?.let { target ->
         AlertDialog(
             onDismissRequest = { switchTo = null },
+            containerColor = Layer,
+            titleContentColor = Ink,
+            textContentColor = Ink,
             title = { Text("切换到" + target.chatName + "？") },
             text = { Text("当前 " + durationText(card.video.duration) + "，目标 " + durationText(target.duration) +
                 "。将从目标文件自己的播放位置继续。") },
@@ -378,6 +386,8 @@ fun SettingsScreen(vm: LibraryViewModel, browse: (Browse) -> Unit, open: (String
         }
         Option(Icons.Outlined.SettingsSuggest, "浏览与播放",
             vm.columns.toString() + " 列 · 有效播放 " + vm.seconds + " 秒标记已看") { open("settings") }
+        Option(Icons.Outlined.Palette, "外观设置",
+            "进度条预览 " + vm.previewSize.label + " · 画面中央关键帧预览") { open("appearance") }
         HorizontalDivider(color = Layer)
         Option(Icons.Outlined.History, "观看历史") { browse(Browse(Filter.HISTORY)) }
         Option(Icons.Outlined.VisibilityOff, "不感兴趣") { browse(Browse(Filter.SKIPPED)) }
@@ -473,6 +483,21 @@ fun PlaybackSettings(vm: LibraryViewModel, close: () -> Unit) {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun AppearanceSettings(vm: LibraryViewModel, close: () -> Unit) {
+    Panel("外观设置", close) {
+        Text("进度条预览大小")
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            PreviewSize.entries.forEach { size ->
+                FilterChip(vm.previewSize == size, { vm.previewSize = size; vm.save("previewSize", size.key) },
+                    label = { Text(size.label) })
+            }
+        }
+        Description("拖动进度条时在画面中央显示关键帧预览，窗口高度按此设置，宽度随视频比例。")
+    }
+}
+
 @Composable
 fun SyncSheet(vm: LibraryViewModel, close: () -> Unit) {
     var base by remember { mutableStateOf("") }
@@ -521,7 +546,9 @@ fun SyncSheet(vm: LibraryViewModel, close: () -> Unit) {
                     }
                 }
                 revoke?.let { target ->
-                    AlertDialog(onDismissRequest = { revoke = null }, title = { Text("撤销「" + target.name + "」的同步权限？") },
+                    AlertDialog(onDismissRequest = { revoke = null }, containerColor = Layer,
+                        titleContentColor = Ink, textContentColor = Ink,
+                        title = { Text("撤销「" + target.name + "」的同步权限？") },
                         confirmButton = { TextButton(onClick = {
                             revoke = null
                             vm.launchTask("撤销授权") {
@@ -532,6 +559,7 @@ fun SyncSheet(vm: LibraryViewModel, close: () -> Unit) {
                         dismissButton = { TextButton(onClick = { revoke = null }) { Text("取消") } })
                 }
                 if (restore) AlertDialog(onDismissRequest = { restore = false },
+                    containerColor = Layer, titleContentColor = Ink, textContentColor = Ink,
                     title = { Text("核对并重新同步？") },
                     text = { Text("将校验两端共有的历史，保存本机副本，并补传恢复点之后保留在本机的操作。") },
                     confirmButton = { TextButton(onClick = { close(); vm.sync(reconcile = true) }) { Text("开始核对") } },

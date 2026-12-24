@@ -405,7 +405,7 @@ fun TatoLoginSheet(owner: LibraryViewModel, openSource: () -> Unit, close: () ->
     }
     Panel("Tato 邮箱登录", close) {
         if (vm.cleanupFailed) {
-            Text(vm.error)
+            Text(vm.error, color = androidx.compose.material3.MaterialTheme.colorScheme.error)
             Button(onClick = { vm.forget(source) }) { Text("重新清理本机会话") }
             return@Panel
         }
@@ -435,7 +435,7 @@ fun TatoLoginSheet(owner: LibraryViewModel, openSource: () -> Unit, close: () ->
             },
             modifier = Modifier.fillMaxWidth(),
             label = { Text("邮箱地址") },
-            leadingIcon = { androidx.compose.material3.Icon(Icons.Outlined.Email, null) },
+            leadingIcon = { androidx.compose.material3.Icon(Icons.Outlined.Email, null, tint = Hint) },
             singleLine = true,
             enabled = !vm.busy && !vm.codeRequested,
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email, imeAction = ImeAction.Send)
@@ -469,12 +469,14 @@ fun TatoLoginSheet(owner: LibraryViewModel, openSource: () -> Unit, close: () ->
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             if (!vm.codeRequested) {
                 Button(onClick = vm::sendCode, enabled = !vm.busy && vm.email.isNotBlank()) {
-                    if (vm.busy) CircularProgressIndicator(Modifier.height(18.dp), strokeWidth = 2.dp)
+                    if (vm.busy) CircularProgressIndicator(Modifier.height(18.dp),
+                        color = MaterialTheme.colorScheme.onPrimary, strokeWidth = 2.dp)
                     else Text("发送验证码")
                 }
             } else {
                 Button(onClick = vm::verify, enabled = !vm.busy && vm.code.isNotBlank()) {
-                    if (vm.busy) CircularProgressIndicator(Modifier.height(18.dp), strokeWidth = 2.dp)
+                    if (vm.busy) CircularProgressIndicator(Modifier.height(18.dp),
+                        color = MaterialTheme.colorScheme.onPrimary, strokeWidth = 2.dp)
                     else Text("验证并登录")
                 }
                 TextButton(onClick = vm::resetCodeRequest, enabled = !vm.busy) { Text("更换邮箱") }
