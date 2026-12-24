@@ -6,9 +6,9 @@ use identity::{account_scope, require_scope};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -72,20 +72,27 @@ static MEDIA_POOL: Lazy<Mutex<MediaPool>> = Lazy::new(Mutex::default);
 const PHOTO_LIMIT: usize = 6;
 static PHOTO_SLOTS: Lazy<(Mutex<usize>, Condvar)> =
     Lazy::new(|| (Mutex::new(PHOTO_LIMIT), Condvar::new()));
-static WRITE_SEQUENCE: AtomicUsize = AtomicUsize::new(0);
 
 #[must_use]
 struct PhotoSlot;
 
 impl PhotoSlot {
-    fn acquire() -> Self {
+    fn acquire() -> Result<Self, String> {
         let (lock, signal) = &*PHOTO_SLOTS;
+        let deadline = Instant::now() + Duration::from_secs(30);
         let mut left = lock.lock().unwrap_or_else(|e| e.into_inner());
         while *left == 0 {
-            left = signal.wait(left).unwrap_or_else(|e| e.into_inner());
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err("THUMBNAIL_BUSY".into());
+            }
+            left = signal
+                .wait_timeout(left, remaining)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
         }
         *left -= 1;
-        PhotoSlot
+        Ok(PhotoSlot)
     }
 }
 
@@ -304,7 +311,7 @@ fn establish_session_inner(config_dir: &Path, endpoint: &str) -> Result<(), Stri
     fs::create_dir_all(config_dir).map_err(|e| format!("CONFIG_IO:{e}"))?;
     let auth_key = create_auth_key(endpoint)?;
     // Never attach a previous account's private media registry to a new key.
-    for name in ["account.id", "media.json"] {
+    for name in ["account.id", "account.key", "media.json"] {
         let path = config_dir.join(name);
         if path.exists() {
             fs::remove_file(path).map_err(|_| "CONFIG_IO".to_string())?;
@@ -316,7 +323,13 @@ fn establish_session_inner(config_dir: &Path, endpoint: &str) -> Result<(), Stri
 }
 
 fn create_auth_key(endpoint: &str) -> Result<[u8; 256], String> {
-    let mut stream = TcpStream::connect(endpoint).map_err(|e| format!("NETWORK:{e}"))?;
+    let address = endpoint
+        .to_socket_addrs()
+        .map_err(|e| format!("NETWORK:{e}"))?
+        .next()
+        .ok_or("NETWORK:invalid endpoint")?;
+    let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(15))
+        .map_err(|e| format!("NETWORK:{e}"))?;
     stream
         .set_read_timeout(Some(DEFAULT_TIMEOUT))
         .map_err(|e| format!("NETWORK:{e}"))?;
@@ -353,6 +366,9 @@ fn exchange(
     mtp: &mut Plain,
     body: &[u8],
 ) -> Result<Vec<u8>, String> {
+    const MAX_HANDSHAKE_BYTES: usize = 1024 * 1024;
+    const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+    let started = Instant::now();
     let mut outgoing = DequeBuffer::with_capacity(body.len() + 128, 0);
     mtp.push(&mut outgoing, body);
     mtp.finalize(&mut outgoing);
@@ -363,6 +379,16 @@ fn exchange(
 
     let mut incoming = Vec::new();
     loop {
+        if incoming.len() >= MAX_HANDSHAKE_BYTES {
+            return Err("NETWORK:handshake response too large".into());
+        }
+        let elapsed = started.elapsed();
+        if elapsed >= HANDSHAKE_TIMEOUT {
+            return Err("NETWORK:handshake timed out".into());
+        }
+        stream
+            .set_read_timeout(Some(HANDSHAKE_TIMEOUT - elapsed))
+            .map_err(|e| format!("NETWORK:{e}"))?;
         let mut chunk = [0u8; 4096];
         let read = stream
             .read(&mut chunk)
@@ -370,10 +396,17 @@ fn exchange(
         if read == 0 {
             return Err("NETWORK:connection closed".into());
         }
+        if incoming.len() + read > MAX_HANDSHAKE_BYTES {
+            return Err("NETWORK:handshake response too large".into());
+        }
         incoming.extend_from_slice(&chunk[..read]);
-        match transport.unpack(&mut incoming) {
-            Ok(offset) => {
-                let payload = &mut incoming[offset.data_range];
+        match catch_unwind(AssertUnwindSafe(|| transport.unpack(&mut incoming))) {
+            Ok(Ok(offset)) => {
+                let range = offset.data_range;
+                if range.start > range.end || range.start > incoming.len() || range.end > incoming.len() {
+                    return Err("TRANSPORT:malformed frame".into());
+                }
+                let payload = &mut incoming[range];
                 let parsed = mtp
                     .deserialize(payload)
                     .map_err(|e| format!("PLAIN_RESPONSE:{e:?}"))?;
@@ -384,8 +417,9 @@ fn exchange(
                 }
                 return Err("PLAIN_RESPONSE:unexpected type".into());
             }
-            Err(grammers_mtproto::transport::Error::MissingBytes) => continue,
-            Err(e) => return Err(format!("TRANSPORT:{e:?}")),
+            Ok(Err(grammers_mtproto::transport::Error::MissingBytes)) => continue,
+            Ok(Err(e)) => return Err(format!("TRANSPORT:{e:?}")),
+            Err(_) => return Err("TRANSPORT:malformed frame".into()),
         }
     }
 }
@@ -617,6 +651,11 @@ fn fetch_history_inner(
         let header = headers
             .get(&message.real_id)
             .filter(|row| row.belongs_to(peer_type, peer_id));
+        if (message.peer.ptype != peer_type || message.peer.id != peer_id) && header.is_none() {
+            // Never attribute a message from another dialog to the requested
+            // peer. The old fallback scanned the whole response by id alone.
+            continue;
+        }
         let sent = i64::from(header.map_or(message.date_unix, |row| row.sent)) * 1000;
         if message.real_id == oldest_id {
             oldest_sent = sent;
@@ -1050,10 +1089,13 @@ fn fetch_photo(
     photo: &PhotoPart,
     output_path: &Path,
 ) -> Result<(), String> {
-    let _slot = PhotoSlot::acquire();
+    let _slot = PhotoSlot::acquire()?;
     let mut connection = connect(config_dir, endpoint)?;
     let client = current_client();
     let expected = photo.size as usize;
+    if expected == 0 || expected > 5_000_000 {
+        return Err("THUMBNAIL_TOO_LARGE".into());
+    }
     let mut offset = 0usize;
     let mut bytes = Vec::with_capacity(expected.max(262_144));
     loop {
@@ -1190,12 +1232,21 @@ fn read_media_range(
     let client = current_client();
     let wanted = length as usize;
     let mut output = Vec::with_capacity(wanted);
+    let started = Instant::now();
+    let mut attempts = 0usize;
 
     while output.len() < wanted {
+        attempts += 1;
+        if attempts > 64 || started.elapsed() > Duration::from_secs(30) {
+            return Err("MEDIA_RANGE_STALLED".into());
+        }
         let remaining = wanted - output.len();
         let request_offset = offset
             .checked_add(output.len() as u32)
             .ok_or_else(|| "MEDIA_RANGE_INVALID".to_string())?;
+        if request_offset % 4096 != 0 {
+            return Err("MEDIA_RANGE_UNALIGNED".into());
+        }
         let mut query = TLWriter::new();
         query.ctor(schema::find_ctor("upload.getFile").ok_or("UPLOAD_UNAVAILABLE")?);
         query.ctor(0x430F_0724);
@@ -1217,8 +1268,12 @@ fn read_media_range(
         if bytes.is_empty() {
             return Err("MEDIA_RANGE_EMPTY".into());
         }
-        let take = remaining.min(bytes.len());
-        output.extend_from_slice(&bytes[..take]);
+        if bytes.len() != remaining
+            && (bytes.len() > remaining || bytes.len() < 4096 || bytes.len() % 4096 != 0)
+        {
+            return Err("MEDIA_RANGE_SHORT".into());
+        }
+        output.extend_from_slice(&bytes);
     }
     connection.drain_updates();
     let mut pool = MEDIA_POOL.lock().unwrap_or_else(|e| e.into_inner());
@@ -1471,7 +1526,7 @@ fn sign_in_inner(pending: &PendingLogin, code: &str) -> Result<(), String> {
         return Err(format!("LOGIN_RESPONSE:0x{constructor:08X}"));
     }
     if let Some(scope) = identity::login_scope(&response) {
-        write_private_file(&pending.config_dir.join("account.id"), scope.as_bytes())?;
+        identity::write_scope(&pending.config_dir, &scope)?;
     }
     Ok(())
 }
@@ -1535,11 +1590,15 @@ fn map_rpc_error(error: String) -> String {
 }
 
 fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let sequence = WRITE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    let temporary = path.with_extension(format!("bin.{}.{}.tmp", std::process::id(), sequence));
+    let mut suffix = [0u8; 16];
+    getrandom::fill(&mut suffix).map_err(|e| format!("CONFIG_IO:{e}"))?;
+    let suffix: String = suffix.iter().map(|byte| format!("{byte:02x}")).collect();
+    let temporary = path.with_extension(format!("bin.{suffix}.tmp"));
     let result = (|| {
         let mut options = fs::OpenOptions::new();
-        options.create(true).truncate(true).write(true);
+        // O_EXCL / CREATE_NEW refuses a pre-existing symlink or file, so a
+        // local attacker cannot redirect the write through a predicted name.
+        options.create_new(true).write(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
@@ -2163,10 +2222,12 @@ mod tests {
 
     #[test]
     fn photo_slots_limit_concurrent_fetches() {
-        let slots: Vec<PhotoSlot> = (0..PHOTO_LIMIT).map(|_| PhotoSlot::acquire()).collect();
+        let slots: Vec<PhotoSlot> = (0..PHOTO_LIMIT)
+            .map(|_| PhotoSlot::acquire().unwrap())
+            .collect();
         let (sender, receiver) = std::sync::mpsc::channel();
         let waiter = std::thread::spawn(move || {
-            let _slot = PhotoSlot::acquire();
+            let _slot = PhotoSlot::acquire().unwrap();
             sender.send(()).unwrap();
         });
         assert!(receiver.recv_timeout(Duration::from_millis(200)).is_err());

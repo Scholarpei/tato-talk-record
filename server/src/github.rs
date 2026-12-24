@@ -1,7 +1,17 @@
 use crate::{backup::Manifest, store::checksum};
+use reqwest::StatusCode;
 use reqwest::blocking::{Client, RequestBuilder};
 use serde_json::{Value, json};
-use std::{env, error::Error, fs, path::Path, time::Duration};
+use std::{env, error::Error, fs, io::Write, path::{Path, PathBuf}, time::Duration};
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), Box<dyn Error>> {
+    let temp: PathBuf = path.with_extension(format!("{}.tmp", crate::store::nonce()));
+    let mut file = fs::File::create(&temp)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    fs::rename(&temp, path)?;
+    Ok(())
+}
 
 struct Releases {
     client: Client,
@@ -57,20 +67,62 @@ impl Releases {
         Ok(())
     }
 
+    fn find_draft(&self, tag: &str) -> Result<Option<Value>, Box<dyn Error>> {
+        for page in 1..=10 {
+            let releases = self.read(
+                self.client
+                    .get(format!("{}/releases", self.endpoint))
+                    .query(&[("per_page", "100"), ("page", &page.to_string())]),
+            )?;
+            let rows = releases.as_array().cloned().unwrap_or_default();
+            if rows.is_empty() {
+                break;
+            }
+            for release in rows {
+                if release["tag_name"] == tag && release["draft"] == true {
+                    return Ok(Some(release));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     fn send(&self, dir: &Path, m: &Manifest) -> Result<u64, Box<dyn Error>> {
         self.verify_private()?;
         let tag = format!("tato-snapshot-{}", m.id);
         let url = format!("{}/releases", self.endpoint);
         let state = dir.join("upload.json");
         let draft = if state.exists() {
-            let previous: Value = serde_json::from_slice(&fs::read(&state)?)?;
-            let id = previous["id"].as_u64().ok_or("missing release id")?;
-            self.read(self.client.get(format!("{url}/{id}")))?
+            match serde_json::from_slice::<Value>(&fs::read(&state)?) {
+                Ok(previous) => {
+                    let id = previous["id"].as_u64().ok_or("missing release id")?;
+                    self.read(self.client.get(format!("{url}/{id}")))?
+                }
+                Err(_) => {
+                    let _ = fs::remove_file(&state);
+                    match self.find_draft(&tag)? {
+                        Some(release) => {
+                            write_atomic(
+                                &state,
+                                &serde_json::to_vec(&json!({"id":release["id"]}))?,
+                            )?;
+                            release
+                        }
+                        None => {
+                            let release = self.read(self.client.post(&url).json(&json!({
+                                "tag_name":tag,"name":tag,"draft":true,"make_latest":"false"
+                            })))?;
+                            write_atomic(&state, &serde_json::to_vec(&json!({"id":release["id"]}))?)?;
+                            release
+                        }
+                    }
+                }
+            }
         } else {
             let release = self.read(self.client.post(&url).json(&json!({
                 "tag_name":tag,"name":tag,"draft":true,"make_latest":"false"
             })))?;
-            fs::write(&state, serde_json::to_vec(&json!({"id":release["id"]}))?)?;
+            write_atomic(&state, &serde_json::to_vec(&json!({"id":release["id"]}))?)?;
             release
         };
         let id = draft["id"].as_u64().ok_or("missing draft id")?;
@@ -87,7 +139,31 @@ impl Releases {
                 .as_array()
                 .and_then(|entries| entries.iter().find(|e| e["name"] == name));
             let asset = if let Some(existing) = existing {
-                existing.clone()
+                let stale = existing["state"] != "uploaded"
+                    || existing["size"] != size
+                    || existing["digest"] != digest;
+                if !stale {
+                    existing.clone()
+                } else {
+                    if draft["draft"] != true {
+                        return Err("incomplete published backup".into());
+                    }
+                    if let Some(asset_id) = existing["id"].as_u64() {
+                        self.client
+                            .delete(format!("{}/releases/{id}/assets/{asset_id}", self.endpoint))
+                            .bearer_auth(&self.token)
+                            .send()?
+                            .error_for_status()?;
+                    }
+                    let upload = format!("{}/releases/{id}/assets", self.upload);
+                    self.read(
+                        self.client
+                            .post(upload)
+                            .query(&[("name", name)])
+                            .header("Content-Type", "application/octet-stream")
+                            .body(data),
+                    )?
+                }
             } else {
                 if draft["draft"] != true {
                     return Err("incomplete published backup".into());
@@ -120,9 +196,9 @@ impl Releases {
 pub fn publish(repo: &str, dir: &Path, m: &Manifest) -> Result<(), Box<dyn Error>> {
     let api = Releases::new(repo)?;
     let id = api.send(dir, m)?;
-    fs::write(
-        dir.join("published.json"),
-        serde_json::to_vec(&json!({"repo":repo,"id":id}))?,
+    write_atomic(
+        &dir.join("published.json"),
+        &serde_json::to_vec(&json!({"repo":repo,"id":id}))?,
     )?;
     Ok(())
 }
@@ -142,7 +218,16 @@ pub fn expire(dir: &Path, m: &Manifest) -> Result<(), Box<dyn Error>> {
     let api = Releases::new(&repo)?;
     api.verify_private()?;
     let url = format!("{}/releases/{id}", api.endpoint);
-    let info = api.read(api.client.get(&url))?;
+    let response = api
+        .client
+        .get(&url)
+        .bearer_auth(&api.token)
+        .send()?;
+    if response.status() == StatusCode::NOT_FOUND {
+        fs::remove_file(receipt)?;
+        return Ok(());
+    }
+    let info: Value = response.error_for_status()?.json()?;
     if info["tag_name"] != format!("tato-snapshot-{}", m.id) {
         return Err("retention tag mismatch".into());
     }

@@ -40,7 +40,10 @@ val Muted = Color(0xFFADBDCF)
 fun main(arguments: Array<String>) {
     val base = System.getenv("TATO_RECORD_DIR")?.let(::File)
         ?: File(System.getenv("LOCALAPPDATA") ?: System.getProperty("user.home"), "TatoRecord")
-    val store = DesktopStore(base)
+    require(base.isAbsolute && !base.path.startsWith("\\\\")) {
+        "TATO_RECORD_DIR 必须是本地绝对路径，不能指向网络共享"
+    }
+    val store = DesktopStore(base.canonicalFile)
     try {
         application {
             val scope = rememberCoroutineScope()

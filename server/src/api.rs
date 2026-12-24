@@ -1,19 +1,37 @@
 use crate::{
     backup,
-    store::{Envelope, Error, Store, append, checksum, head, nonce, page, put, value},
+    store::{
+        Envelope, Error, Store, append, checksum, decode, encode, head, library_key_id, nonce,
+        page, put, value,
+    },
 };
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, Path, Query, State},
+    extract::{DefaultBodyLimit, Path, Query, Request, State},
     http::{HeaderMap, StatusCode},
+    middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{delete, get, post},
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+use tokio::sync::Semaphore;
 
 type Reply = Result<Json<Value>, Error>;
+
+static REQUEST_SLOTS: OnceLock<Arc<Semaphore>> = OnceLock::new();
+
+struct BackupFlag(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for BackupFlag {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
 
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
@@ -22,24 +40,76 @@ impl IntoResponse for Error {
             Error::Invalid => (StatusCode::BAD_REQUEST, "invalid request"),
             Error::Conflict => (StatusCode::CONFLICT, "version or operation conflict"),
             Error::Busy => (StatusCode::TOO_MANY_REQUESTS, "busy"),
+            Error::Quota => (StatusCode::INSUFFICIENT_STORAGE, "journal quota exceeded"),
             Error::Storage => (StatusCode::INTERNAL_SERVER_ERROR, "storage unavailable"),
         };
         (code, Json(json!({ "error":message }))).into_response()
     }
 }
 
+fn bearer(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get("authorization")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .filter(|token| !token.is_empty() && token.len() <= 128)
+        .map(str::to_owned)
+}
+
+/// Authenticate before an extractor buffers the request body, and bound the
+/// number of in-flight requests. Handlers still authenticate inside their
+/// transaction so a revoked device cannot win a race with the pre-flight check.
+async fn gate(State(store): State<Store>, request: Request, next: Next) -> Response {
+    if request.uri().path() == "/v1/devices/pair" {
+        return next.run(request).await;
+    }
+    let Some(token) = bearer(request.headers()) else {
+        return Error::Auth.into_response();
+    };
+    let slots = REQUEST_SLOTS.get_or_init(|| Arc::new(Semaphore::new(64))).clone();
+    let Ok(_permit) = slots.try_acquire_owned() else {
+        return Error::Busy.into_response();
+    };
+    let probe = store.clone();
+    let authorized = tokio::task::spawn_blocking(move || probe.authorized(&token, false))
+        .await
+        .unwrap_or(false);
+    if !authorized {
+        return Error::Auth.into_response();
+    }
+    tokio::time::timeout(Duration::from_secs(30), next.run(request))
+        .await
+        .unwrap_or_else(|_| Error::Busy.into_response())
+}
+
 pub fn router(store: Store) -> Router {
     Router::new()
-        .route("/v1/devices/pair", post(pair))
+        .route(
+            "/v1/devices/pair",
+            post(pair).layer(DefaultBodyLimit::max(16 * 1024)),
+        )
         .route("/v1/devices", get(devices))
         .route("/v1/devices/{id}", delete(revoke))
         .route("/v1/snapshot", get(changes))
         .route("/v1/changes", get(changes))
-        .route("/v1/operations", post(operations))
-        .route("/v1/index-leases", post(lease))
+        .route(
+            "/v1/operations",
+            post(operations).layer(DefaultBodyLimit::max(5 * 1024 * 1024)),
+        )
+        .route(
+            "/v1/index-leases",
+            post(lease).layer(DefaultBodyLimit::max(64 * 1024)),
+        )
         .route("/v1/status", get(status))
-        .route("/v1/backups", post(run_backup))
-        .layer(DefaultBodyLimit::max(5 * 1024 * 1024))
+        .route(
+            "/v1/library-key",
+            post(escrow_library_key).layer(DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            "/v1/backups",
+            post(run_backup).layer(DefaultBodyLimit::max(64 * 1024)),
+        )
+        .layer(middleware::from_fn_with_state(store.clone(), gate))
         .with_state(store)
 }
 
@@ -72,6 +142,10 @@ async fn pair(State(store): State<Store>, Json(body): Json<Pair>) -> Reply {
     if body.name.len() > 256
         || body.device.is_empty()
         || body.device.len() > 100
+        || !body
+            .device
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
         || body.key_id.len() != 64
         || !body.key_id.bytes().all(|c| c.is_ascii_hexdigit())
     {
@@ -96,11 +170,25 @@ async fn pair(State(store): State<Store>, Json(body): Json<Pair>) -> Reply {
         if !key.is_empty() && key != body.key_id {
             return Err(Error::Conflict);
         }
+        // A non-admin pairing code may create a new device, but it must never
+        // replace an existing row: doing so would revoke that device's token and
+        // could silently demote the only administrator.
+        let existing: Option<bool> = db
+            .query_row(
+                "SELECT admin FROM devices WHERE id=?1",
+                [&body.device],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if existing.is_some() && !admin {
+            return Err(Error::Conflict);
+        }
         let token = nonce();
         put(db, "key_id", &body.key_id)?;
         db.execute("DELETE FROM codes WHERE hash=?1", [hash])?;
         db.execute(
-            "INSERT OR REPLACE INTO devices(id,name,hash,admin) VALUES(?1,?2,?3,?4)",
+            "INSERT INTO devices(id,name,hash,admin) VALUES(?1,?2,?3,?4)
+             ON CONFLICT(id) DO UPDATE SET name=excluded.name,hash=excluded.hash,admin=excluded.admin",
             params![body.device, body.name, checksum(token.as_bytes()), admin],
         )?;
         Ok(Json(
@@ -245,19 +333,73 @@ async fn status(State(store): State<Store>, headers: HeaderMap) -> Reply {
         auth(db, &headers, false)?;
         Ok(Json(
             json!({"generation":value(db,"generation")?, "head":head(db)?,
-            "last_backup":value(db,"last_backup")?, "backup_status":value(db,"backup_status")?}),
+                "last_backup":value(db,"last_backup")?, "backup_status":value(db,"backup_status")?,
+                "escrowed": !value(db,"library_key_escrow")?.is_empty()}),
         ))
+    })
+}
+
+#[derive(Deserialize)]
+struct LibraryKey {
+    key: String,
+}
+
+/// Escrow the client library key under the configured age recipient. The
+/// server never keeps the plaintext key: it encrypts it immediately and only
+/// stores the ciphertext, which the offline age identity can recover during a
+/// restore. This closes the gap where a backup was unusable after every paired
+/// device was lost.
+async fn escrow_library_key(
+    State(store): State<Store>,
+    headers: HeaderMap,
+    Json(body): Json<LibraryKey>,
+) -> Reply {
+    if body.key.len() != 43 {
+        return Err(Error::Invalid);
+    }
+    if decode(&body.key).map_err(|_| Error::Invalid)?.len() != 32 {
+        return Err(Error::Invalid);
+    }
+    let recipient = std::env::var("TATO_BACKUP_RECIPIENT")
+        .ok()
+        .and_then(|value| value.parse::<age::x25519::Recipient>().ok())
+        .ok_or(Error::Invalid)?;
+    store.transaction(|db| {
+        auth(db, &headers, false)?;
+        let expected = value(db, "key_id")?;
+        if expected.is_empty() || library_key_id(&body.key) != expected {
+            return Err(Error::Conflict);
+        }
+        let existing = value(db, "library_key_escrow")?;
+        if !existing.is_empty() {
+            return if value(db, "library_key_escrow_id")? == expected {
+                Ok(Json(json!({"escrowed": true})))
+            } else {
+                Err(Error::Conflict)
+            };
+        }
+        let ciphertext = age::encrypt(&recipient, body.key.as_bytes())
+            .map_err(|_| Error::Storage)?;
+        put(db, "library_key_escrow", &encode(&ciphertext))?;
+        put(db, "library_key_escrow_id", &expected)?;
+        Ok(Json(json!({"escrowed": true})))
     })
 }
 
 async fn run_backup(State(store): State<Store>, headers: HeaderMap) -> Reply {
     store.transaction(|db| auth(db, &headers, true))?;
-    if store.backup_lock.try_lock().is_err() {
+    if store
+        .backup_running
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
         return Err(Error::Busy);
     }
     let task = nonce();
+    let worker = store.clone();
     tokio::task::spawn_blocking(move || {
-        let _ = backup::run(&store, true);
+        let _flag = BackupFlag(worker.backup_running.clone());
+        let _ = backup::run(&worker, true);
     });
     Ok(Json(json!({"task":task,"queued":true})))
 }

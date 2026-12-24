@@ -65,6 +65,12 @@ pub enum Error {
         size: usize,
     },
 
+    /// The server's PQ number could not be factored into two primes.
+    InvalidPq,
+
+    /// The server's Diffie-Hellman parameters were malformed or out of range.
+    InvalidDhParams,
+
     /// None of the server fingerprints are known to us.
     UnknownFingerprints {
         /// The list of fingerprint that we got.
@@ -136,6 +142,8 @@ impl fmt::Display for Error {
                 write!(f, "invalid nonce: got {got:?}, expected {expected:?}")
             }
             Self::InvalidPqSize { size } => write!(f, "invalid pq size {size}"),
+            Self::InvalidPq => write!(f, "the server's pq could not be factored"),
+            Self::InvalidDhParams => write!(f, "the server's DH parameters were invalid"),
             Self::UnknownFingerprints { fingerprints } => {
                 write!(f, "all server fingerprints are unknown: {fingerprints:?}")
             }
@@ -267,8 +275,15 @@ fn do_step2(
         buffer.copy_from_slice(&res_pq.pq);
         u64::from_be_bytes(buffer)
     };
+    if pq <= 1 || pq % 2 == 0 {
+        return Err(Error::InvalidPq);
+    }
 
-    let (p, q) = factorize(pq);
+    let (p, q) = std::panic::catch_unwind(|| factorize(pq))
+        .map_err(|_| Error::InvalidPq)?;
+    if p <= 1 || q <= 1 || p.checked_mul(q) != Some(pq) {
+        return Err(Error::InvalidPq);
+    }
     let new_nonce = {
         let mut buffer = [0; 32];
         buffer.copy_from_slice(&random_bytes[..32]);
@@ -421,7 +436,9 @@ fn do_step3(
     check_nonce(&server_dh_params.nonce, &nonce)?;
     check_server_nonce(&server_dh_params.server_nonce, &server_nonce)?;
 
-    if server_dh_params.encrypted_answer.len() % 16 != 0 {
+    if server_dh_params.encrypted_answer.len() < 32
+        || server_dh_params.encrypted_answer.len() % 16 != 0
+    {
         return Err(Error::EncryptedResponseNotPadded {
             len: server_dh_params.encrypted_answer.len(),
         });
@@ -464,9 +481,18 @@ fn do_step3(
     check_nonce(&server_dh_inner.nonce, &nonce)?;
     check_server_nonce(&server_dh_inner.server_nonce, &server_nonce)?;
 
-    // Safe to unwrap because the numbers are valid
+    // Validate every server-controlled DH parameter before any expensive
+    // modular exponentiation. The original code trusted the server's length
+    // and sign, which allowed a malformed response to panic or hang the app.
     let dh_prime = BigUint::from_bytes_be(&server_dh_inner.dh_prime);
-    let g = server_dh_inner.g.to_biguint().unwrap();
+    if dh_prime.bits() != 2048
+        || server_dh_inner.dh_prime.len() > 256
+        || server_dh_inner.g_a.len() > 256
+        || !(2..=7).contains(&server_dh_inner.g)
+    {
+        return Err(Error::InvalidDhParams);
+    }
+    let g = server_dh_inner.g.to_biguint().ok_or(Error::InvalidDhParams)?;
     let g_a = BigUint::from_bytes_be(&server_dh_inner.g_a);
 
     let time_offset = server_dh_inner.server_time - now;

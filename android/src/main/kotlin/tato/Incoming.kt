@@ -39,6 +39,16 @@ fun localVideo(context: Context, uri: Uri): Item? {
     if (context.checkUriPermission(uri, android.os.Process.myPid(), android.os.Process.myUid(),
             Intent.FLAG_GRANT_READ_URI_PERMISSION) != android.content.pm.PackageManager.PERMISSION_GRANTED) return null
     if (resolver.getType(uri)?.startsWith("video/") != true) return null
+    // Android caps persisted URI grants. Retain the most recent 400 so a new
+    // share does not silently fail after the limit is reached.
+    val persisted = resolver.persistedUriPermissions
+    if (persisted.size >= 400) {
+        persisted.sortedBy { it.persistedTime }.take(persisted.size - 399).forEach { grant ->
+            val flags = (if (grant.isReadPermission) Intent.FLAG_GRANT_READ_URI_PERMISSION else 0) or
+                (if (grant.isWritePermission) Intent.FLAG_GRANT_WRITE_URI_PERMISSION else 0)
+            runCatching { resolver.releasePersistableUriPermission(grant.uri, flags) }
+        }
+    }
     runCatching { resolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
     var label = "分享的视频"
     var size = 0L
@@ -51,7 +61,7 @@ fun localVideo(context: Context, uri: Uri): Item? {
         }
     }
     val id = digest(uri.toString())
-    val poster = File(context.cacheDir, "preview/poster-$id.jpg")
+    val poster = File(context.cacheDir, "shared-posters/poster-$id.jpg")
     var width = 0
     var height = 0
     var duration = 0L

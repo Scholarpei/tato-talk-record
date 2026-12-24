@@ -3,7 +3,10 @@ package tato
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import java.io.IOException
+import java.net.InetAddress
+import java.net.UnknownHostException
 import java.util.concurrent.TimeUnit
+import okhttp3.Dns
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
@@ -17,8 +20,37 @@ val network: OkHttpClient = OkHttpClient.Builder()
     .retryOnConnectionFailure(true)
     .build()
 
+/** Resolve again when the socket is opened. A hostname that passed import-time
+ * validation must not be able to rebind to a loopback or private address before
+ * the media request connects. */
+private object PublicDns : Dns {
+    private val literalV4 = Regex("""^\d{1,3}(?:\.\d{1,3}){3}$""")
+
+    override fun lookup(hostname: String): List<InetAddress> {
+        // Literal IPs were already checked when the catalog URL was imported.
+        // Re-resolving them here would only add latency and break local tests.
+        if (literalV4.matches(hostname) || hostname.contains(':')) {
+            return Dns.SYSTEM.lookup(hostname)
+        }
+        val addresses = Dns.SYSTEM.lookup(hostname)
+        if (addresses.isEmpty() || addresses.any { !isPublicAddress(it) }) {
+            throw UnknownHostException("blocked non-public address for $hostname")
+        }
+        return addresses
+    }
+}
+
+/** Media requests never follow redirects: a catalog URL must not be able to
+ * bounce the player to a loopback or private-network address. */
+val mediaNetwork: OkHttpClient = network.newBuilder()
+    .dns(PublicDns)
+    .followRedirects(false)
+    .followSslRedirects(false)
+    .build()
+
 data class BotIdentity(val account: String, val title: String)
 data class BotBatch(val items: List<Item>, val count: Int)
+private const val MAX_BOT_BODY = 16L * 1024 * 1024
 
 /** Only the public Bot API. Each installation uses its own explicitly configured bot. */
 class TatoBot internal constructor(
@@ -47,12 +79,19 @@ class TatoBot internal constructor(
         return try {
             api.newCall(request.build()).execute().use { response ->
                 if (!response.isSuccessful) throw BotFailure("来源请求失败（HTTP " + response.code + "）")
-                val json = JsonParser.parseReader(response.body!!.charStream()).asJsonObject
+                val body = response.body ?: throw BotFailure("来源没有返回响应体")
+                if (body.contentLength() > MAX_BOT_BODY) throw BotFailure("来源响应过大")
+                val source = body.source()
+                if (source.request(MAX_BOT_BODY + 1)) throw BotFailure("来源响应过大")
+                val json = JsonParser.parseReader(source.inputStream().reader()).asJsonObject
                 if (json.field("ok") != "true") throw BotFailure("机器人未获授权或暂不可用")
                 json
             }
         } catch (failure: BotFailure) {
             throw failure
+        } catch (failure: InterruptedException) {
+            Thread.currentThread().interrupt()
+            throw BotFailure("机器人请求已取消")
         } catch (_: Exception) {
             throw BotFailure("无法读取 Tato 机器人响应，请检查连接")
         }

@@ -13,6 +13,8 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+if ($Serial -and $Serial -notmatch '^[A-Za-z0-9._-]+$') { throw 'Invalid -Serial.' }
+if ($Group -and ($Group.Length -gt 64 -or $Group -match '[\x00-\x1f\x7f]')) { throw 'Invalid -Group.' }
 $installHelper = "$PSScriptRoot/android-install.ps1"
 if (!(Test-Path -LiteralPath $installHelper)) { throw "Missing install helper: $installHelper" }
 . $installHelper
@@ -80,8 +82,12 @@ function Stop-LogProcess([string] $session) {
         $logPid = [int](Get-Content -LiteralPath $pidFile -Raw).Trim()
         $process = Get-Process -Id $logPid -ErrorAction SilentlyContinue
         if ($process) {
-            Stop-Process -Id $logPid -Force
-            $process.WaitForExit()
+            if ($process.ProcessName -eq 'adb') {
+                Stop-Process -Id $logPid -Force
+                $process.WaitForExit()
+            } else {
+                Write-Warning "PID $logPid is now $($process.ProcessName), not adb; leaving it running."
+            }
         }
         Remove-Item -LiteralPath $pidFile -ErrorAction SilentlyContinue
     }
@@ -241,13 +247,21 @@ try {
     Install-AndroidApk $adb $device $testApk.FullName "$session/install-test.txt" | Out-File -LiteralPath "$session/install-test.txt.result" -Encoding utf8
 
     $instrumentArgs = @('-s', $device, 'shell', 'am', 'instrument', '-w', '-r', '-e', 'mode', $Mode)
-    if ($Group) { $instrumentArgs += @('-e', 'group', $Group) }
+    if ($Group) {
+        # adb shell joins its arguments into one device-side shell command, so a
+        # group name containing spaces must be quoted for that shell.
+        $groupArg = "'" + $Group.Replace("'", "'\''") + "'"
+        $instrumentArgs += @('-e', 'group', $groupArg)
+    }
     $instrumentArgs += "$testPackage/tato.AccountAcceptance"
     if ($Mode -ne 'index') {
         # vivo keeps the launcher in front, so startActivitySync blocks until the host is started
         # from the shell. Do it once the instrumentation is active, as the index mode already does.
+$adbLiteral = $adb.Replace("'", "''")
+$deviceLiteral = $device.Replace("'", "''")
+$packageLiteral = $packageName.Replace("'", "''")
         $kick = @"
-`$adb = '$adb'; `$device = '$device'; `$package = '$packageName'
+`$adb = '$adbLiteral'; `$device = '$deviceLiteral'; `$package = '$packageLiteral'
 for (`$i = 0; `$i -lt 60; `$i++) {
     Start-Sleep -Milliseconds 500
     `$active = & `$adb -s `$device shell dumpsys activity 2>`$null | Select-String 'ActiveInstrumentation.*AccountAcceptance' | Select-Object -First 1

@@ -446,6 +446,13 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
             var lastCacheScan = 0L
             var marked = card.watched
             while (isActive && current === watch) {
+                if (!owner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+                    // Backgrounded playback keeps the listener and the player,
+                    // but stops disk scans, database writes and speculative
+                    // downloads until the screen is visible again.
+                    delay(500)
+                    continue
+                }
                 delay(250)
                 time = player.currentPosition
                 bufferedUntil = player.bufferedPosition

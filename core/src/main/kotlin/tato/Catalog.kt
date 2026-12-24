@@ -116,8 +116,15 @@ private fun Sql.coverage(dialog: String) =
         TimeRange(getLong(0), getLong(1))
     }
 
-private fun Sql.readTasks(where: String, value: String) =
-    rows("SELECT * FROM scan_tasks WHERE $where=?", value) {
+private fun Sql.readTasks(field: String, value: String) =
+    rows(
+        "SELECT * FROM scan_tasks WHERE " + when (field) {
+            "account" -> "account=?"
+            "dialog" -> "dialog=?"
+            else -> error("unsupported task field")
+        },
+        value
+    ) {
         CatalogTask(getText(0), getText(1), TimeRange(getLong(2), getLong(3)), ScanState.valueOf(getText(4)),
             getLong(5), getLong(6), getLong(7), getLong(8), getBoolean(9), getLong(10), getLong(11),
             getInt(12), getLong(13), getLong(14), if (isNull(15)) null else ScanError.valueOf(getText(15)),

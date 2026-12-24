@@ -2,6 +2,7 @@ package tato
 
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
+import java.io.File
 import java.time.YearMonth
 import java.time.ZoneId
 
@@ -59,12 +60,24 @@ class Library(private val path: String) : AutoCloseable {
     internal fun adoptRestore(pair: Pairing, verified: Long) {
         check(generation().isNotBlank() && generation() == pair.restoredFrom)
         check(verified == minOf(cursor(), pair.restoredHead))
-        if (path != ":memory:") db.exec("VACUUM INTO ?", path + ".before-restore-" + newId())
+        if (path != ":memory:") {
+            db.exec("VACUUM INTO ?", path + ".before-restore-" + newId())
+            pruneRestoreCopies()
+        }
         db.transaction {
             db.exec("UPDATE log SET seq=NULL WHERE seq>?", verified)
             db.save("cursor", verified.toString())
             db.save("generation", pair.generation)
         }
+    }
+
+    private fun pruneRestoreCopies() {
+        val database = File(path)
+        val parent = database.parentFile ?: return
+        val prefix = database.name + ".before-restore-"
+        val copies = parent.listFiles { file -> file.name.startsWith(prefix) }
+            ?.sortedBy { it.lastModified() } ?: return
+        copies.dropLast(2).forEach { it.delete() }
     }
 
     @Synchronized
@@ -112,8 +125,7 @@ class Library(private val path: String) : AutoCloseable {
         require(account.startsWith("tato:") && account.length > 5)
         if (upgrade && db.setting("legacy_tato") == null &&
             db.number("SELECT EXISTS(SELECT 1 FROM files WHERE account='tato')") == 1L) {
-            bindLegacy(account)
-            add("scope", format.encodeToString(account))
+            if (bindLegacy(account)) add("scope", format.encodeToString(account))
         }
         if (db.setting("visible_tato") != account) {
             db.save("visible_tato", account)
@@ -132,11 +144,17 @@ class Library(private val path: String) : AutoCloseable {
         return current
     }
 
-    private fun bindLegacy(account: String) {
+    private fun bindLegacy(account: String): Boolean {
         require(account.startsWith("tato:") && account.length > 5)
         val bound = db.setting("legacy_tato")
-        check(bound == null || bound == account) { "旧目录已绑定到其他账号，请核对来源" }
-        if (bound == account) return
+        if (bound != null && bound != account) {
+            // Two devices can independently bind the pre-upgrade directory to
+            // different accounts. Keep this device's binding and surface the
+            // disagreement instead of aborting the whole sync transaction.
+            db.save("scope_conflict", "当前绑定 $bound，已忽略其他设备的 $account")
+            return false
+        }
+        if (bound == account) return true
         db.save("legacy_tato", account)
         val legacy = db.rows("""SELECT c.video FROM clips c JOIN files f ON c.file=f.id
             WHERE f.account='tato' ORDER BY c.active DESC,c.edited DESC,c.id""") {
@@ -180,6 +198,7 @@ class Library(private val path: String) : AutoCloseable {
                 marker?.copy(id = db.canonical(marker.id)))
         }
         db.refreshRelations()
+        return true
     }
 
     @Synchronized
@@ -189,7 +208,13 @@ class Library(private val path: String) : AutoCloseable {
             val v = scoped(item.video)
             applyVideo(v)?.let(updated::add)
             if (item.url.isNotBlank() || item.poster.isNotBlank()) {
-                db.exec("INSERT OR REPLACE INTO addresses VALUES(?,?,?)", v.rowId, item.url, item.poster)
+                db.exec(
+                    """INSERT INTO addresses(id,url,poster) VALUES(?,?,?)
+                       ON CONFLICT(id) DO UPDATE SET
+                         url=CASE WHEN excluded.url<>'' THEN excluded.url ELSE addresses.url END,
+                         poster=CASE WHEN excluded.poster<>'' THEN excluded.poster ELSE addresses.poster END""",
+                    v.rowId, item.url, item.poster
+                )
             }
         }
         if (updated.isNotEmpty() && resumeCatalog()) db.refreshRelations()
@@ -345,6 +370,11 @@ class Library(private val path: String) : AutoCloseable {
 
     @Synchronized
     fun encodingOf(file: String) = db.encodingOf(file)
+
+    @Synchronized
+    fun hasSha(file: String) = !db.string(
+        "SELECT value FROM fingerprints WHERE file=? AND type='sha256'", db.canonical(file)
+    ).isNullOrEmpty()
 
     @Synchronized
     fun contentOf(file: String) = db.clusterOf(file)
@@ -598,7 +628,12 @@ class Library(private val path: String) : AutoCloseable {
 
     /** A receipt never advances the pull cursor. Only contiguous server records may do so. */
     @Synchronized
-    fun accept(generation: String, records: List<Confirmed>) = db.transaction {
+    fun accept(
+        generation: String,
+        records: List<Confirmed>,
+        skipped: List<SkippedRecord> = emptyList(),
+        through: Long? = null
+    ) = db.transaction {
         require(generation.isNotBlank())
         check(generation() in setOf("", generation)) { "服务器已恢复，请先对账本地备份" }
         var last = cursor()
@@ -606,7 +641,21 @@ class Library(private val path: String) : AutoCloseable {
         val proofs = mutableSetOf<String>()
         var regroup = false
         var catalogChanged = false
+        for (record in skipped) {
+            db.exec(
+                "INSERT OR IGNORE INTO quarantine(seq,id,kind,reason,at) VALUES(?,?,?,?,?)",
+                record.seq, record.id, record.kind, record.reason, System.currentTimeMillis()
+            )
+        }
         for ((seq, change) in records) {
+            // A record that failed authentication is persisted above. Advance
+            // over its sequence without applying it, and keep the rest of the
+            // page moving.
+            while (last + 1 < seq &&
+                db.number("SELECT 1 FROM quarantine WHERE seq=?", last + 1) == 1L
+            ) {
+                last++
+            }
             if (seq <= last) {
                 check(db.string("SELECT id FROM log WHERE seq=?", seq) == change.id) { "历史版本冲突" }
                 continue
@@ -633,8 +682,7 @@ class Library(private val path: String) : AutoCloseable {
             }
             when (change.type) {
                 "scope" -> {
-                    bindLegacy(format.decodeFromString(change.data))
-                    catalogChanged = true
+                    if (bindLegacy(format.decodeFromString(change.data))) catalogChanged = true
                 }
                 "catalog" -> if (existing == null) {
                     for (raw in format.decodeFromString<List<Video>>(change.data)) {
@@ -650,6 +698,13 @@ class Library(private val path: String) : AutoCloseable {
             }
             last = seq
         }
+        if (through != null) {
+            while (last < through &&
+                db.number("SELECT 1 FROM quarantine WHERE seq=?", last + 1) == 1L
+            ) {
+                last++
+            }
+        }
         if (catalogChanged && resumeCatalog()) regroup = true
         for (file in proofs) if (db.replayFingerprints(db.canonical(file))) regroup = true
         if (regroup) db.refreshRelations()
@@ -660,6 +715,11 @@ class Library(private val path: String) : AutoCloseable {
         db.save("cursor", last.toString())
         db.save("generation", generation)
     }
+
+    @Synchronized
+    fun quarantined(): List<SkippedRecord> = db.rows(
+        "SELECT seq,id,kind,reason FROM quarantine ORDER BY seq"
+    ) { SkippedRecord(getLong(0), getText(1), getText(2), getText(3)) }
 
     @Synchronized
     override fun close() = db.close()

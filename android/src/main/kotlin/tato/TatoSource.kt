@@ -107,7 +107,8 @@ object TatoAvatarCache {
 
     fun cached(context: Context, dialogId: String): File? {
         val parts = descriptor(context, dialogId) ?: return null
-        val key = if (parts[0] == "tato") parts[3] else digest(parts[0], parts[3])
+        // avatar_key comes from the server. Never use it as a path component.
+        val key = digest(parts[0], parts[3])
         return File(directory(context), "$key.img").takeIf { it.length() > 0L }
     }
 
@@ -116,7 +117,9 @@ object TatoAvatarCache {
         val parts = descriptor(context, dialogId) ?: return@withContext null
         val peerId = parts[2].toLongOrNull() ?: return@withContext null
         val app = context.applicationContext as RecordApp
-        if (parts[0] != app.tatoMedia.ensureAccount()) return@withContext null
+        val account = runCatching { app.tatoMedia.ensureAccount() }.getOrNull()
+            ?: return@withContext null
+        if (parts[0] != account) return@withContext null
         val output = File(directory(context), digest(parts[0], parts[3]) + ".img")
         runCatching {
             NativeTatoSource().avatar(
@@ -395,9 +398,11 @@ class TatoSourceViewModel(application: Application) : AndroidViewModel(applicati
         viewModelScope.launch {
             val saved = withContext(Dispatchers.IO) {
                 synchronized(app.library) {
-                    app.library.scanState(requireNotNull(app.library.catalogTask(task.dialog)), state)
+                    app.library.catalogTask(task.dialog)?.let { current ->
+                        app.library.scanState(current, state)
+                    }
                 }
-            }
+            } ?: return@launch
             update(saved)
         }
     }

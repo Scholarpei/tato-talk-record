@@ -35,9 +35,13 @@ private suspend fun preview(store: DesktopStore, video: Video): List<ImageBitmap
     val temp = File(store.thumbs, video.fileId + ".tiles.jpg")
     try {
         val input = lease?.url ?: source.second
-        val process = ProcessBuilder("ffmpeg", "-nostdin", "-loglevel", "error", "-i", input, "-an",
+        val ffmpeg = store.ffmpegPath() ?: return emptyList()
+        val builder = ProcessBuilder(ffmpeg, "-nostdin", "-loglevel", "error", "-i", input, "-an",
             "-vf", "fps=4,scale=240:160:force_original_aspect_ratio=increase,crop=240:160,tile=4x3",
-            "-frames:v", "1", "-q:v", "4", "-y", temp.path).redirectError(ProcessBuilder.Redirect.DISCARD).start()
+            "-frames:v", "1", "-q:v", "4", "-y", temp.path).redirectError(ProcessBuilder.Redirect.DISCARD)
+        builder.environment().remove("FFREPORT")
+        builder.environment().remove("FFMPEG_DATADIR")
+        val process = builder.start()
         try {
             repeat(80) {
                 currentCoroutineContext().ensureActive()

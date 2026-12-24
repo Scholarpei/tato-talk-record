@@ -20,7 +20,8 @@ function Confirm-AndroidInstallPrompt([string] $adb, [string] $device) {
 
 function Install-AndroidApk([string] $adb, [string] $device, [string] $apk, [string] $outputPath) {
     $errorPath = "$outputPath.stderr"
-    $process = Start-Process -FilePath $adb -ArgumentList @('-s', $device, 'install', '-r', '-d', $apk) `
+    $quotedApk = '"' + $apk + '"'
+    $process = Start-Process -FilePath $adb -ArgumentList @('-s', $device, 'install', '-r', '-d', $quotedApk) `
         -RedirectStandardOutput $outputPath -RedirectStandardError $errorPath -WindowStyle Hidden -PassThru
     $deadline = [DateTime]::UtcNow.AddMinutes(3)
     $confirmed = $false

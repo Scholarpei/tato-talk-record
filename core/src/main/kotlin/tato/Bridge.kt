@@ -9,7 +9,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
 import java.util.concurrent.ExecutionException
-import java.util.concurrent.Semaphore
+import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.thread
 import okhttp3.Request
 
@@ -17,11 +17,11 @@ internal class AdaptiveWindow(limit: Int, initial: Int = 1) {
     private var maximum = limit.coerceIn(1, MAX_DOWNLOAD_LANES)
     // A seek can open a new HTTP request before the previous one unwinds.
     // Limit real transfers across both pipelines, including requests in JNI.
-    private val slots = object : Semaphore(maximum, true) {
-        fun resize(delta: Int) {
-            if (delta > 0) release(delta) else reducePermits(-delta)
-        }
-    }
+    // Semaphore.reducePermits is explicitly not thread-safe, so keep a small
+    // condition-based window whose resize and acquire/release share one lock.
+    private val lock = ReentrantLock()
+    private val available = lock.newCondition()
+    private var free = maximum
     private var threshold = maximum
     private var acknowledged = 0
 
@@ -31,15 +31,48 @@ internal class AdaptiveWindow(limit: Int, initial: Int = 1) {
     @Synchronized
     fun maximum(value: Int) {
         val next = value.coerceIn(1, MAX_DOWNLOAD_LANES)
-        slots.resize(next - maximum)
+        val delta = next - maximum
         maximum = next
         threshold = maximum
         acknowledged = 0
         if (current > maximum) current = maximum
+        if (delta != 0) {
+            lock.lock()
+            try {
+                free = (free + delta).coerceAtLeast(0)
+                available.signalAll()
+            } finally {
+                lock.unlock()
+            }
+        }
     }
 
-    fun acquire() = slots.acquire()
-    fun release() = slots.release()
+    fun acquire() {
+        lock.lock()
+        try {
+            while (free <= 0) {
+                try {
+                    available.await()
+                } catch (failure: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    throw failure
+                }
+            }
+            free--
+        } finally {
+            lock.unlock()
+        }
+    }
+
+    fun release() {
+        lock.lock()
+        try {
+            free++
+            available.signalAll()
+        } finally {
+            lock.unlock()
+        }
+    }
 
     /**
      * Grow once per window, following TCP slow start followed by AIMD
@@ -116,7 +149,11 @@ class Bridge(
                 clients.execute {
                     client.use {
                         it.soTimeout = 8000
-                        try { handle(it) } catch (_: IOException) { /* Player seek or stream cancellation. */ }
+                        try {
+                            handle(it)
+                        } catch (_: Exception) {
+                            // Player seek, malformed range or source cancellation.
+                        }
                     }
                 }
             }
@@ -239,7 +276,7 @@ class Bridge(
 
     private fun sequential(socket: Socket, lease: Lease, head: Boolean) {
         val request = Request.Builder().url(lease.source).header("Accept-Encoding", "identity").build()
-        network.newCall(request).execute().use { response ->
+        mediaNetwork.newCall(request).execute().use { response ->
             val body = response.body ?: return
             if (!response.isSuccessful) return
             val output = socket.getOutputStream()

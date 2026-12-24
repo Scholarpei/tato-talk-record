@@ -547,7 +547,6 @@ dependencies = [
 [[package]]
 name = "tatotalk-cli"
 version = "0.2.0"
-source = "git+https://github.com/Jhoan-JS/tatotalk-cli?rev=b278fa4#b278fa413b2d976581feb6fd8e6de0fda10a0eca"
 dependencies = [
  "flate2",
  "serde_json",

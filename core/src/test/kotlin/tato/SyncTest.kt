@@ -1,7 +1,9 @@
 package tato
 
 import java.io.File
+import java.net.HttpURLConnection
 import java.net.ServerSocket
+import java.net.URL
 import java.nio.file.Files
 import java.util.concurrent.TimeUnit
 import kotlin.test.*
@@ -48,8 +50,10 @@ class SyncTest {
             val endpoint = "http://$host"
             Library(":memory:").use { a ->
                 Library(":memory:").use { b ->
-                    val phone = SyncClient(a, SyncClient.pair(a, endpoint, code(), key, "Android"))
-                    val win = SyncClient(b, SyncClient.pair(b, endpoint, code(), key, "Windows"))
+                    val phonePairing = SyncClient.pair(a, endpoint, code(), key, "Android")
+                    val winPairing = SyncClient.pair(b, endpoint, code(), key, "Windows")
+                    val phone = SyncClient(a, phonePairing)
+                    val win = SyncClient(b, winPairing)
                     val items = (1..150).map { i ->
                         Item(Video("personal", "A", "示例对话", i.toString(), i.toLong(),
                             mediaId = "media$i", caption = "本地目录 $i"), "https://example.invalid/not-synced")
@@ -132,6 +136,26 @@ class SyncTest {
                         assertTrue(client.candidates().none { it.first.account == origin.account })
                     }
                     assertEquals(2, phone.devices().size)
+                    // A paired device can persist a well-formed base64 blob that
+                    // no client can decrypt. The server accepts it; the client
+                    // must quarantine it and keep syncing later operations.
+                    val poison = """{"generation":"${phonePairing.generation}","records":""" +
+                        """[{"id":"poison","kind":"user","blob":"${"A".repeat(64)}","seq":0}]}"""
+                    val connection = URL("$endpoint/v1/operations").openConnection() as HttpURLConnection
+                    connection.requestMethod = "POST"
+                    connection.setRequestProperty("Authorization", "Bearer ${phonePairing.token}")
+                    connection.setRequestProperty("Content-Type", "application/json")
+                    connection.doOutput = true
+                    connection.outputStream.use { it.write(poison.toByteArray()) }
+                    assertEquals(200, connection.responseCode)
+                    connection.inputStream.use { it.readBytes() }
+                    val laterVideo = items[5].video
+                    a.act(listOf(laterVideo.fileId), Action.WATCH)
+                    phone.sync()
+                    win.sync()
+                    assertEquals(1, b.quarantined().size)
+                    assertEquals(0L, b.backlog())
+                    assertTrue(b.watched(laterVideo.fileId))
                     phone.revoke(b.device)
                     assertFails { win.sync() }
                     assertEquals(0L, a.backlog())

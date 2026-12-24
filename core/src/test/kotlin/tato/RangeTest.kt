@@ -2,6 +2,7 @@ package tato
 
 import java.io.File
 import java.io.IOException
+import java.net.InetAddress
 import java.nio.file.Files
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
@@ -35,8 +36,10 @@ class RangeTest {
                     .setBodyDelay(90, TimeUnit.MILLISECONDS)
             }
         }
-        server.start()
+        server.start(InetAddress.getByName("127.0.0.1"), 0)
     }
+
+    private fun mediaUrl(path: String) = server.url(path).newBuilder().host("127.0.0.1").build().toString()
 
     @Test fun adaptiveWindowStartsSlowAndBacksOffOnFailure() {
         val window = AdaptiveWindow(4)
@@ -129,7 +132,7 @@ class RangeTest {
     }
 
     @Test fun randomAccessAndIndependentCancellation() {
-        val url = server.url("/video").toString()
+        val url = mediaUrl("/video")
         val pool = Executors.newFixedThreadPool(2)
         try {
             val first = ReadTicket()
@@ -154,7 +157,7 @@ class RangeTest {
 
     @Test fun bridgeEnforcesExactRangesAndRevokesPlayback() {
         Bridge(cache).use { bridge ->
-            val lease = bridge.lease(video, server.url("/clip").toString())
+            val lease = bridge.lease(video, mediaUrl("/clip"))
             val request = Request.Builder().url(lease.url)
                 .header("Range", "bytes=262140-262162").build()
             network.newCall(request).execute().use { response ->
@@ -366,7 +369,7 @@ class RangeTest {
                 bridge.parallelism = lanes
                 cache.clear()
                 val before = server.requestCount
-                bridge.lease(video, server.url("/clip").toString()).use { lease ->
+                bridge.lease(video, mediaUrl("/clip")).use { lease ->
                     val end = BLOCK * 7 + 421
                     val request = Request.Builder().url(lease.url).header("Range", "bytes=271-" + end).build()
                     network.newCall(request).execute().use { response ->
@@ -391,7 +394,7 @@ class RangeTest {
                     .setBody(Buffer().write(ByteArray(BLOCK)))
             }
         }
-        val url = server.url("/file").toString()
+        val url = mediaUrl("/file")
         cache.read(video, url, 0)
         RangeCache(dir).use { reopened ->
             reopened.read(video, url, 0)
@@ -407,8 +410,8 @@ class RangeTest {
                     .setHeader("Content-Range", "bytes 1-4/5").setBody("1234")
                 else MockResponse().setBody("x".repeat(1000))
         }
-        assertFailsWith<IOException> { cache.read(video, server.url("/bad").toString(), 0) }
-        assertFailsWith<SequentialOnly> { cache.read(video, server.url("/none").toString(), BLOCK.toLong()) }
+        assertFailsWith<IOException> { cache.read(video, mediaUrl("/bad"), 0) }
+        assertFailsWith<SequentialOnly> { cache.read(video, mediaUrl("/none"), BLOCK.toLong()) }
         assertEquals(0L, cache.size())
     }
 }

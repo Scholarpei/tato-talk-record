@@ -7,6 +7,9 @@ import com.google.gson.Strictness
 import com.google.gson.stream.JsonReader
 import com.google.gson.stream.JsonToken
 import java.io.InputStream
+import java.io.IOException
+import java.io.Reader
+import java.net.InetAddress
 import java.time.Instant
 import java.time.LocalDateTime
 import java.time.ZoneId
@@ -18,15 +21,30 @@ internal fun JsonObject.field(name: String): String =
 internal fun JsonObject.number(name: String) = field(name).toLongOrNull() ?: 0L
 internal fun JsonObject.obj(name: String) = get(name)?.takeIf { it.isJsonObject }?.asJsonObject
 
+internal fun isPublicAddress(address: InetAddress): Boolean =
+    !address.isAnyLocalAddress && !address.isLoopbackAddress &&
+        !address.isLinkLocalAddress && !address.isSiteLocalAddress &&
+        !address.isMulticastAddress &&
+        (address.address.size != 16 || (address.address[0].toInt() and 0xfe) != 0xfc)
+
+private fun publicAddress(host: String): Boolean {
+    if (host.isBlank() || host.equals("localhost", ignoreCase = true)) return false
+    val addresses = runCatching { InetAddress.getAllByName(host) }.getOrDefault(emptyArray())
+    if (addresses.isEmpty()) return false
+    return addresses.all(::isPublicAddress)
+}
+
 fun safeHttps(address: String): String {
     val url = address.toHttpUrlOrNull() ?: return ""
-    return if (url.isHttps && url.username.isEmpty() && url.password.isEmpty()) url.toString() else ""
+    return if (url.isHttps && url.username.isEmpty() && url.password.isEmpty() &&
+        publicAddress(url.host) && url.toString().length <= 2048) url.toString() else ""
 }
 
 fun safePost(link: String): String {
     if (link.matches(Regex("""pt://resolve/?\?domain=[a-zA-Z0-9_]+&post=[0-9]+"""))) return link
     val url = safeHttps(link).toHttpUrlOrNull() ?: return ""
-    return if (url.host in setOf("tato.im", "tatotalk.cc", "potato.im", "pt.im") && url.query == null)
+    return if (url.host in setOf("tato.im", "tatotalk.cc", "potato.im", "pt.im") && url.query == null &&
+        url.toString().length <= 2048)
         url.toString() else ""
 }
 
@@ -44,9 +62,32 @@ private val videoFile = Regex("""(?i)\.(mp4|m4v|avi|mkv|webm|mov|3gp|ts|flv|mpg|
 
 private fun caption(parts: JsonArray): String = buildString {
     for (part in parts) {
+        if (length > 16384) break
         if (part.isJsonPrimitive) append(part.asString)
         if (part.isJsonObject) append(part.asJsonObject.field("text"))
     }
+}
+
+private const val MAX_VALUE_CHARS = 8 * 1024 * 1024
+private const val MAX_OBJECT_KEYS = 512
+private const val MAX_ATTACHMENTS = 64
+private const val MAX_MESSAGES = 1_000_000
+private const val MAX_VIDEOS = 2_000_000
+
+/** Gson 2.11 has no public nesting/size limit. Bound the amount of a single
+ * JSON value that can be materialized by an untrusted export. */
+private class ValueBudget(private val input: Reader, private val limit: Int) : Reader() {
+    private var used = 0
+    fun resetBudget() { used = 0 }
+    override fun read(buffer: CharArray, offset: Int, length: Int): Int {
+        val read = input.read(buffer, offset, length)
+        if (read > 0) {
+            used += read
+            if (used > limit) throw IOException("目录中的单个值过大")
+        }
+        return read
+    }
+    override fun close() = input.close()
 }
 
 data class ImportReport(val messages: Int, val videos: Int, val skipped: Int)
@@ -127,9 +168,11 @@ object CatalogImport {
         }
         fun accept(raw: JsonObject, parent: JsonObject) {
             messages++
+            if (messages > MAX_MESSAGES) throw IllegalArgumentException("目录消息数量过多")
             val record = raw.obj("message") ?: raw.obj("edited_message") ?: raw
             val parts = record.get("attachments")?.takeIf { it.isJsonArray }?.asJsonArray
             val attachments = parts?.filter { it.isJsonObject }?.map { it.asJsonObject } ?: listOf(record)
+            if (attachments.size > MAX_ATTACHMENTS) throw IllegalArgumentException("单条消息附件过多")
             attachments.forEachIndexed { index, media ->
                 val item = try {
                     parse(record, media, parent, account, fallbackTitle, index)
@@ -140,11 +183,13 @@ object CatalogImport {
                 if (item != null) {
                     batch.add(item)
                     videos++
+                    if (videos > MAX_VIDEOS) throw IllegalArgumentException("目录视频数量过多")
                     if (batch.size >= 128) flush()
                 }
             }
         }
-        JsonReader(input.bufferedReader()).use { reader ->
+        val budget = ValueBudget(input.bufferedReader(), MAX_VALUE_CHARS)
+        JsonReader(budget).use { reader ->
             // Multiple top-level objects (JSONL) and arrays are both supported.
             reader.strictness = Strictness.LENIENT
             fun visit(depth: Int, parent: JsonObject) {
@@ -160,14 +205,17 @@ object CatalogImport {
                         reader.beginObject()
                         val obj = JsonObject()
                         var wrapper = false
+                        var keys = 0
                         while (reader.hasNext()) {
                             val key = reader.nextName()
+                            if (++keys > MAX_OBJECT_KEYS) throw IllegalArgumentException("目录对象字段过多")
                             if (key in setOf("messages", "list", "chats", "result", "items") &&
                                 reader.peek() in setOf(JsonToken.BEGIN_ARRAY, JsonToken.BEGIN_OBJECT)
                             ) {
                                 wrapper = true
                                 visit(depth + 1, obj)
                             } else {
+                                budget.resetBudget()
                                 obj.add(key, JsonParser.parseReader(reader))
                             }
                         }
@@ -204,7 +252,7 @@ object CatalogImport {
         val chatTitle = chat?.field("title").orEmpty().ifBlank {
             msg.field("chat_name").ifBlank { parent.field("name").ifBlank { chatId.ifBlank { fallback } } }
         }
-        val chatType = chat?.field("type").orEmpty().ifBlank { parent.field("type") }
+        val chatType = chat?.field("type").orEmpty().ifBlank { parent.field("type") }.take(64)
         val message = msg.field("message_id").ifBlank {
             msg.field("real_id").takeUnless { it == "0" }.orEmpty().ifBlank { msg.field("id") }
         }
@@ -218,17 +266,19 @@ object CatalogImport {
             ?: media.number("duration_seconds").coerceAtLeast(media.number("duration")) * 1000
         val fileId = media.field("media_id").ifBlank { media.field("file_id") }
         val video = Video(
-            account = account, chat = chatType + ":" + chatId.ifBlank { digest(fallback, chatTitle) },
-            chatName = chatTitle.take(512), message = message, sent = date, slot = slot,
+            account = account, chat = (chatType + ":" + chatId.ifBlank { digest(fallback, chatTitle) }).take(512),
+            chatName = chatTitle.take(512), message = message.take(512), sent = date, slot = slot,
             version = media.number("revision"),
             edited = maxOf(date, timestamp(msg.field("edit_date")), timestamp(msg.field("edited_unixtime"))),
             caption = title.take(16384),
             fileName = file.ifBlank { desc.removePrefix("[视频]").trim() }.take(512),
-            sender = msg.field("from_name").ifBlank { msg.field("from").ifBlank { from?.field("first_name").orEmpty() } },
+            sender = msg.field("from_name").ifBlank {
+                msg.field("from").ifBlank { from?.field("first_name").orEmpty() }
+            }.take(512),
             width = media.number("width").toInt(), height = media.number("height").toInt(),
             duration = duration, size = media.number("file_size").coerceAtLeast(media.number("size")),
             mediaId = fileId.takeIf { "://" !in it }?.take(512).orEmpty(),
-            thumbId = media.obj("thumb")?.field("file_id").orEmpty(),
+            thumbId = media.obj("thumb")?.field("file_id").orEmpty().take(512),
             post = safePost(msg.field("post_url").ifBlank { msg.field("link") }),
             unavailable = msg.field("deleted") == "true"
         )

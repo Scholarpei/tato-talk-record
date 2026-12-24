@@ -1,12 +1,22 @@
 package tato
 
 import java.io.ByteArrayInputStream
+import java.net.InetAddress
 import kotlin.test.*
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 
 class SourceTest {
+    @Test fun publicAddressCheckRejectsPrivateAndLoopback() {
+        for (address in listOf("127.0.0.1", "10.0.0.1", "192.168.1.1", "169.254.169.254",
+                "::1", "fc00::1", "fe80::1")) {
+            assertFalse(isPublicAddress(InetAddress.getByName(address)), address)
+        }
+        assertTrue(isPublicAddress(InetAddress.getByName("1.1.1.1")))
+        assertTrue(isPublicAddress(InetAddress.getByName("2606:4700:4700::1111")))
+    }
+
     @Test fun exportHandlesLargeIdsCaptionsAndAttachments() {
         val rows = mutableListOf<Item>()
         val input = """

@@ -81,7 +81,7 @@ class ReadTicket(val budget: Long = Long.MAX_VALUE) {
 class RangeCache(
     private val folder: File,
     private val capacity: Long = 512L * 1024 * 1024,
-    private val http: OkHttpClient = network
+    private val http: OkHttpClient = mediaNetwork
 ) : Closeable {
     private class Transfer {
         val ticket = ReadTicket()
@@ -103,6 +103,7 @@ class RangeCache(
     init {
         folder.mkdirs()
         synchronized(disk) {
+            cleanParts()
             files().forEach { diskBytes += it.length() }
             trim()
         }
@@ -110,7 +111,15 @@ class RangeCache(
 
     private fun files() = folder.listFiles { f -> f.extension == "block" }?.toList().orEmpty()
 
+    private fun cleanParts() {
+        val cutoff = System.currentTimeMillis() - 86_400_000L
+        folder.listFiles { file -> file.extension == "part" }?.forEach { part ->
+            if (part.lastModified() < cutoff) part.delete()
+        }
+    }
+
     private fun trim() {
+        cleanParts()
         if (diskBytes <= capacity) return
         for (file in files().sortedBy { it.lastModified() }) {
             if (diskBytes <= capacity) break
@@ -193,6 +202,7 @@ class RangeCache(
     fun clear() = synchronized(disk) {
         cacheEpoch++
         files().forEach { it.delete() }
+        cleanParts()
         diskBytes = files().sumOf { it.length() }
         validators.clear()
     }
@@ -200,6 +210,7 @@ class RangeCache(
     fun clearPersonal() = synchronized(disk) {
         cacheEpoch++
         files().filter { it.name.startsWith("direct-") }.forEach { it.delete() }
+        cleanParts()
         diskBytes = files().sumOf { it.length() }
     }
 
@@ -284,16 +295,25 @@ class RangeCache(
                 ticket.reserve(amount)
                 created.readers = 1
                 inflight[key] = created
-                pool.execute {
-                    try {
-                        val chunk = ticket.transfer(created.ticket) { download(video, address, start, amount, created) }
-                        save(file, chunk, epoch)
-                        created.result.complete(chunk)
-                    } catch (error: Exception) {
-                        created.result.completeExceptionally(error)
-                    } finally {
-                        synchronized(inflight) { inflight.remove(key, created) }
+                try {
+                    pool.execute {
+                        try {
+                            val chunk = ticket.transfer(created.ticket) { download(video, address, start, amount, created) }
+                            save(file, chunk, epoch)
+                            created.result.complete(chunk)
+                        } catch (error: Exception) {
+                            created.result.completeExceptionally(error)
+                        } finally {
+                            synchronized(inflight) { inflight.remove(key, created) }
+                        }
                     }
+                } catch (error: RuntimeException) {
+                    // close() may shut the pool down between publishing the
+                    // in-flight entry and submitting the worker. Do not leave a
+                    // transfer that no reader can ever complete.
+                    inflight.remove(key, created)
+                    created.result.completeExceptionally(error)
+                    throw error
                 }
                 created
             }
@@ -357,22 +377,28 @@ class RangeCache(
                 ticket.reserve(amount)
                 created.readers = 1
                 inflight[key] = created
-                pool.execute {
-                    try {
-                        val chunk = ticket.transfer(created.ticket) {
-                            val bytes = fetch(start, amount.toInt(), created.ticket)
-                            if (bytes.size.toLong() != amount) throw IOException("个人来源返回的视频块长度不符")
-                            received.addAndGet(amount)
-                            Chunk(start, video.size, bytes, "direct:" + address + ":" + video.version)
+                try {
+                    pool.execute {
+                        try {
+                            val chunk = ticket.transfer(created.ticket) {
+                                val bytes = fetch(start, amount.toInt(), created.ticket)
+                                if (bytes.size.toLong() != amount) throw IOException("个人来源返回的视频块长度不符")
+                                received.addAndGet(amount)
+                                Chunk(start, video.size, bytes, "direct:" + address + ":" + video.version)
+                            }
+                            created.ticket.checkActive()
+                            save(file, chunk, epoch)
+                            created.result.complete(chunk)
+                        } catch (error: Exception) {
+                            created.result.completeExceptionally(error)
+                        } finally {
+                            synchronized(inflight) { inflight.remove(key, created) }
                         }
-                        created.ticket.checkActive()
-                        save(file, chunk, epoch)
-                        created.result.complete(chunk)
-                    } catch (error: Exception) {
-                        created.result.completeExceptionally(error)
-                    } finally {
-                        synchronized(inflight) { inflight.remove(key, created) }
                     }
+                } catch (error: RuntimeException) {
+                    inflight.remove(key, created)
+                    created.result.completeExceptionally(error)
+                    throw error
                 }
                 created
             }

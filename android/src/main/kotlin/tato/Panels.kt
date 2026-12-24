@@ -27,13 +27,23 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import java.util.UUID
 import kotlin.math.roundToInt
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 @Composable
 internal fun <T> backgroundValue(initial: T, vararg keys: Any?, fetch: () -> T): State<T> {
     val result = remember(*keys) { mutableStateOf(initial) }
-    LaunchedEffect(*keys) { result.value = withContext(Dispatchers.IO) { fetch() } }
+    LaunchedEffect(*keys) {
+        result.value = try {
+            withContext(Dispatchers.IO) { fetch() }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            TatoDiagnostics.error("ui.background", "background value failed", failure)
+            initial
+        }
+    }
     return result
 }
 
@@ -299,7 +309,8 @@ fun CardActions(vm: LibraryViewModel, card: Card, close: () -> Unit,
                     }
                 } else if (playVersion != null && !source.unavailable && source.rowId != card.video.rowId && source.post.isBlank()) {
                     switchTo = source
-                } else if (source.post.isNotBlank() && safePost(source.post).isNotBlank()) {
+                } else if (source.post.isNotBlank()) {
+                    // The catalog already stores only a validated public HTTPS URL.
                     runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(source.post))) }
                         .onFailure { vm.notice("此设备没有可用的原消息入口") }
                 }
@@ -533,7 +544,11 @@ fun SyncSheet(vm: LibraryViewModel, close: () -> Unit) {
     var revoke by remember { mutableStateOf<Device?>(null) }
     var restore by remember { mutableStateOf(false) }
     val info by backgroundValue("", vm.paired, vm.status) {
+        val quarantined = vm.library.quarantined()
+        val scopeConflict = vm.library.setting("scope_conflict")
         "本地版本 " + vm.library.cursor() + " · 待同步 " + vm.library.backlog() +
+            (if (quarantined.isEmpty()) "" else " · 已隔离 " + quarantined.size + " 条损坏记录") +
+            (if (scopeConflict.isNullOrBlank()) "" else "\n账号绑定：" + scopeConflict) +
             "\n" + vm.library.setting("syncError").orEmpty()
     }
     Panel("数据与同步", close) {
@@ -543,6 +558,13 @@ fun SyncSheet(vm: LibraryViewModel, close: () -> Unit) {
             auth?.let { credentials ->
                 val client = remember(credentials) { SyncClient(vm.library, credentials) }
                 Description(credentials.base)
+                val escrowed = online?.first?.escrowed ?: credentials.escrowed
+                Text(
+                    if (escrowed) "目录恢复密钥已托管到服务器备份"
+                    else if (online == null) "目录恢复密钥托管状态待确认"
+                    else "目录恢复密钥未托管：服务器尚未配置备份公钥",
+                    color = Hint
+                )
                 if (client.needsReconciliation()) {
                     Text("服务器已从版本 " + credentials.restoredHead + " 恢复")
                     Button(onClick = { restore = true }) { Text("核对恢复点") }

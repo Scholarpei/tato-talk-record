@@ -1,0 +1,20 @@
+[package]
+name = "tatotalk-cli"
+version = "0.2.0"
+edition = "2021"
+description = "Pure-protocol Rust CLI & MTProto 2.0 library for Tato Talk (formerly Potato Chat)"
+license = "MIT"
+keywords = ["tatotalk", "potato", "mtproto", "cli", "protocol"]
+categories = ["command-line-utilities", "network-programming"]
+
+[lib]
+name = "tatotalk_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "tatotalk"
+path = "src/main.rs"
+
+[dependencies]
+flate2 = "1.0"
+serde_json = "1"

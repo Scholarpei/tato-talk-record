@@ -41,10 +41,28 @@ pub(super) fn login_scope(response: &[u8]) -> Option<String> {
     scope_from_user(&mut reader)
 }
 
+fn authkey_fingerprint(dir: &Path) -> Option<String> {
+    let key = fs::read(dir.join("authkey.bin")).ok()?;
+    Some(format!("{:x}", Sha256::digest(key)))
+}
+
 pub(super) fn stored_scope(dir: &Path) -> Option<String> {
     let scope = fs::read_to_string(dir.join("account.id")).ok()?;
     let id = scope.strip_prefix("tato:")?;
-    (id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit())).then_some(scope)
+    if !(id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit())) {
+        return None;
+    }
+    // A copied account.id must not authorize media from a different session.
+    // The fingerprint ties the scope to the authkey that discovered it.
+    let fingerprint = authkey_fingerprint(dir)?;
+    let stored = fs::read_to_string(dir.join("account.key")).ok()?;
+    (stored.trim() == fingerprint).then_some(scope)
+}
+
+pub(super) fn write_scope(dir: &Path, scope: &str) -> Result<(), String> {
+    let fingerprint = authkey_fingerprint(dir).ok_or("SESSION_MISSING")?;
+    write_private_file(&dir.join("account.id"), scope.as_bytes())?;
+    write_private_file(&dir.join("account.key"), fingerprint.as_bytes())
 }
 
 pub(super) fn require_scope(dir: &Path, expected: &str) -> Result<(), String> {
@@ -79,7 +97,7 @@ pub(super) fn account_scope(dir: &Path, endpoint: &str) -> Result<String, String
     request.ctor(types::C_VECTOR).int(1).ctor(0xF7C1_B13F); // inputUserSelf
     let raw = invoke_tato(&mut connection, request.build(), &current_client())?;
     let scope = self_response(&raw)?;
-    write_private_file(&dir.join("account.id"), scope.as_bytes())?;
+    write_scope(dir, &scope)?;
     Ok(scope)
 }
 
@@ -594,5 +612,22 @@ mod tests {
             assert_eq!(message_status(&raw, "chat", 88, 8), Some("other"));
             assert_eq!(status(&raw[4..]), None);
         }
+    }
+
+    #[test]
+    fn stored_scope_is_bound_to_the_authkey() {
+        let dir = std::env::temp_dir().join(format!("tato-scope-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let scope = format!("tato:{}", "a".repeat(64));
+        fs::write(dir.join("authkey.bin"), b"first-key").unwrap();
+        write_scope(&dir, &scope).unwrap();
+        assert_eq!(stored_scope(&dir).as_deref(), Some(scope.as_str()));
+        // A different session must not inherit the old account scope.
+        fs::write(dir.join("authkey.bin"), b"second-key").unwrap();
+        assert_eq!(stored_scope(&dir), None);
+        write_scope(&dir, &scope).unwrap();
+        assert_eq!(stored_scope(&dir).as_deref(), Some(scope.as_str()));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

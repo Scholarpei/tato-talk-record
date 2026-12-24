@@ -55,7 +55,7 @@ fun DeskDialog(vm: DesktopLibrary, frame: Frame) {
                             items(items) { item ->
                                 DeskButton(Icons.Outlined.Link,
                                     item.chatName + " · " + desktopDate(item.sent) + if (item.unavailable) " · 已失效" else "") {
-                                    if (safePost(item.post).isNotBlank()) {
+                                    if (item.post.isNotBlank()) {
                                         runCatching { Desktop.getDesktop().browse(URI(item.post)) }
                                             .onFailure { vm.status = "没有可用的原消息入口" }
                                     }
@@ -84,6 +84,7 @@ private fun Settings(vm: DesktopLibrary, frame: Frame) {
         vm.pick(frame, "选择已安装的 libmpv-2.dll") { file ->
             if (file.name.equals("libmpv-2.dll", true) || file.name.equals("mpv-2.dll", true)) {
                 vm.library.set("libmpv", file.absolutePath)
+                vm.library.set("libmpv.sha256", vm.store.hash(file))
                 path = file.absolutePath
             } else vm.status = "请选择 libmpv-2.dll"
         }
@@ -143,7 +144,10 @@ private fun Bot(vm: DesktopLibrary) {
             "收到 " + batch.items.size + " 个视频"
         }
     }) { Text(if (linked) "检查新消息" else "连接机器人") }
-    if (linked) TextButton(onClick = { vm.store.disconnectBot(); linked = false }) { Text("断开此设备的机器人") }
+    if (linked) TextButton(onClick = {
+        if (vm.store.disconnectBot()) linked = false
+        else vm.status = "机器人会话删除失败，请检查文件权限"
+    }) { Text("断开此设备的机器人") }
 }
 
 @Composable
@@ -162,6 +166,12 @@ private fun SyncPanel(vm: DesktopLibrary) {
             server = withContext(Dispatchers.IO) { runCatching { client.status() }.getOrNull() }
         }
         Text(paired!!.base)
+        Text(
+            if (server?.escrowed == true) "目录恢复密钥已托管到服务器备份"
+            else if (server == null) "目录恢复密钥托管状态待确认"
+            else "目录恢复密钥未托管：服务器尚未配置备份公钥",
+            color = Muted
+        )
         Text(server?.backupLabel ?: "等待服务器状态", color = Muted)
         if (client.needsReconciliation()) {
             Text("服务器恢复点 " + paired!!.restoredHead + "，校验后保存本机副本并补传本地变化。")
@@ -180,7 +190,10 @@ private fun SyncPanel(vm: DesktopLibrary) {
                 "已提交备份请求"
             }
         }) { Text("立即备份") }
-        TextButton(onClick = { vm.store.disconnect(); paired = null }) { Text("断开配对") }
+        TextButton(onClick = {
+            if (vm.store.disconnect()) paired = null
+            else vm.status = "配对信息删除失败，请检查文件权限"
+        }) { Text("断开配对") }
         return
     }
     OutlinedTextField(base, { base = it }, Modifier.fillMaxWidth(), singleLine = true, label = { Text("服务器 HTTPS 地址") })

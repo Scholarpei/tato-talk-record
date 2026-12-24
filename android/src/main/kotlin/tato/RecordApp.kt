@@ -15,6 +15,7 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
@@ -37,22 +38,31 @@ class DeviceSecrets(context: Context) {
 
     fun save(name: String, value: String?) {
         if (value == null) {
-            check(store.edit().remove(name).commit())
+            if (!store.edit().remove(name).commit()) {
+                TatoDiagnostics.error("secrets", "remove commit failed name=$name")
+            }
             return
         }
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, key)
         cipher.updateAAD(name.toByteArray())
         val data = cipher.iv + cipher.doFinal(value.toByteArray())
-        check(store.edit().putString(name, Base64.encodeToString(data, Base64.NO_WRAP)).commit())
+        if (!store.edit().putString(name, Base64.encodeToString(data, Base64.NO_WRAP)).commit()) {
+            TatoDiagnostics.error("secrets", "save commit failed name=$name")
+        }
     }
 
     fun read(name: String): String? {
-        val data = Base64.decode(store.getString(name, null) ?: return null, Base64.DEFAULT)
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, data, 0, 12))
-        cipher.updateAAD(name.toByteArray())
-        return cipher.doFinal(data, 12, data.size - 12).decodeToString()
+        val raw = store.getString(name, null) ?: return null
+        return runCatching {
+            val data = Base64.decode(raw, Base64.DEFAULT)
+            if (data.size < 12) null else {
+                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, data, 0, 12))
+                cipher.updateAAD(name.toByteArray())
+                cipher.doFinal(data, 12, data.size - 12).decodeToString()
+            }
+        }.getOrNull()
     }
 }
 
@@ -132,6 +142,8 @@ class DirectoryWorker(context: Context, parameters: WorkerParameters) : Coroutin
             app.library.set("lastSync", System.currentTimeMillis().toString())
             app.library.set("syncError", "")
             Result.success()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (failure: Exception) {
             TatoDiagnostics.error("sync", "worker failed attempt=$runAttemptCount", failure)
             app.library.set("syncError", "同步尚未完成，请检查设备授权和网络")

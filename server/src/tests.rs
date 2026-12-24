@@ -1,5 +1,7 @@
 use super::*;
-use crate::store::{Envelope, Store, append, head, nonce, value};
+use crate::store::{
+    Envelope, Error, MAX_DEVICE_BYTES, Store, append, head, library_key_id, nonce, value,
+};
 use axum::{
     Router,
     body::{Body, to_bytes},
@@ -112,6 +114,106 @@ async fn authenticated_idempotent_sync_and_revocation() {
     );
 }
 
+#[tokio::test]
+async fn non_admin_pairing_cannot_replace_an_existing_device() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Store::open(tmp.path()).unwrap();
+    let app = api::router(db.clone());
+    let admin = json!({"device":"phone","name":"admin","code":db.pair_code(true).unwrap(),
+        "key_id":"e".repeat(64)});
+    let (status, _) = call(&app, "POST", "/v1/devices/pair", "", admin).await;
+    assert_eq!(status, 200);
+    let takeover = json!({"device":"phone","name":"attacker","code":db.pair_code(false).unwrap(),
+        "key_id":"e".repeat(64)});
+    let (status, _) = call(&app, "POST", "/v1/devices/pair", "", takeover).await;
+    assert_eq!(status, 409);
+}
+
+#[tokio::test]
+async fn per_device_quota_isolates_a_runaway_device() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Store::open(&tmp.path()).unwrap();
+    let app = api::router(db.clone());
+    let pair = |device: &str, admin: bool| {
+        json!({"device":device,"name":device,"code":db.pair_code(admin).unwrap(),
+            "key_id":"e".repeat(64)})
+    };
+    let (_, phone) = call(&app, "POST", "/v1/devices/pair", "", pair("phone", true)).await;
+    let (_, desktop) = call(&app, "POST", "/v1/devices/pair", "", pair("desktop", false)).await;
+    let phone_token = phone["token"].as_str().unwrap();
+    let desktop_token = desktop["token"].as_str().unwrap();
+    let generation = phone["generation"].as_str().unwrap();
+    db.database
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE devices SET bytes=?1 WHERE id='phone'",
+            [MAX_DEVICE_BYTES],
+        )
+        .unwrap();
+    let body = |id: &str| {
+        json!({"generation":generation,"records":[{"id":id,"kind":"catalog","blob":nonce()}]})
+    };
+    let (status, _) =
+        call(&app, "POST", "/v1/operations", phone_token, body("phone-blocked")).await;
+    assert_eq!(status, 507);
+    let (status, _) =
+        call(&app, "POST", "/v1/operations", desktop_token, body("desktop-ok")).await;
+    assert_eq!(status, 200);
+    let conn = db.database.lock().unwrap();
+    let phone_bytes: i64 = conn
+        .query_row("SELECT bytes FROM devices WHERE id='phone'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(phone_bytes, MAX_DEVICE_BYTES);
+    let desktop_bytes: i64 = conn
+        .query_row("SELECT bytes FROM devices WHERE id='desktop'", [], |r| r.get(0))
+        .unwrap();
+    assert!(desktop_bytes > 0);
+}
+
+#[test]
+fn append_rejects_poison_and_deduplicates_by_digest() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Store::open(tmp.path()).unwrap();
+    let poison = Envelope {
+        id: "poison".into(),
+        kind: "user".into(),
+        blob: "A".repeat(36),
+        seq: 0,
+        digest: String::new(),
+    };
+    assert!(matches!(
+        db.transaction(|conn| append(conn, &poison, "phone")),
+        Err(Error::Invalid)
+    ));
+    let first = Envelope {
+        id: "one".into(),
+        kind: "catalog".into(),
+        blob: nonce(),
+        seq: 0,
+        digest: "a".repeat(64),
+    };
+    assert_eq!(db.transaction(|conn| append(conn, &first, "phone")).unwrap(), 1);
+    // A retry after a restore may be re-encrypted with a fresh IV. The digest
+    // identifies the same plaintext and must be accepted idempotently.
+    let retry = Envelope {
+        blob: nonce(),
+        ..first.clone()
+    };
+    assert_eq!(db.transaction(|conn| append(conn, &retry, "phone")).unwrap(), 1);
+    let conflict = Envelope {
+        id: "one".into(),
+        kind: "catalog".into(),
+        blob: nonce(),
+        seq: 0,
+        digest: "b".repeat(64),
+    };
+    assert!(matches!(
+        db.transaction(|conn| append(conn, &conflict, "phone")),
+        Err(Error::Conflict)
+    ));
+}
+
 #[test]
 fn encrypted_restore_checks_identity_sequence_and_full_baseline() {
     use age::secrecy::ExposeSecret;
@@ -126,6 +228,7 @@ fn encrypted_restore_checks_identity_sequence_and_full_baseline() {
             kind: kind.to_string(),
             blob: nonce(),
             seq: 0,
+            digest: String::new(),
         };
         db.transaction(|conn| append(conn, &record, "phone"))
             .unwrap();
@@ -189,10 +292,57 @@ fn retained_deltas_protect_their_base() {
             weekly: false,
             monthly: false,
             parts: vec![],
+            escrow: None,
         });
     }
     let keep = backup::retained(&list);
     assert_eq!(keep.len(), 15);
     assert!(keep.contains("day-0"));
     assert!(!keep.contains("day-1"));
+}
+
+#[test]
+fn escrowed_library_key_is_restored_from_backup() {
+    use age::secrecy::ExposeSecret;
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            unsafe { std::env::remove_var("TATO_BACKUP_RECIPIENT") };
+        }
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let identity = age::x25519::Identity::generate();
+    let identity_path = tmp.path().join("backup.agekey");
+    std::fs::write(&identity_path, identity.to_string().expose_secret()).unwrap();
+    // Only this test reads TATO_BACKUP_RECIPIENT; other backup tests pass the
+    // recipient explicitly.
+    unsafe { std::env::set_var("TATO_BACKUP_RECIPIENT", identity.to_public().to_string()) };
+    let _reset = Reset;
+    let db = Store::open(&tmp.path().join("live")).unwrap();
+    let key = crate::store::encode(&rand::random::<[u8; 32]>());
+    let pair = json!({"device":"phone","name":"admin","code":db.pair_code(true).unwrap(),
+        "key_id":library_key_id(&key)});
+    let app = api::router(db.clone());
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let (status, first) =
+        runtime.block_on(call(&app, "POST", "/v1/devices/pair", "", pair));
+    assert_eq!(status, 200);
+    let token = first["token"].as_str().unwrap();
+    let (status, _) =
+        runtime.block_on(call(&app, "POST", "/v1/library-key", token, json!({"key":key})));
+    assert_eq!(status, 200);
+    let wrong = crate::store::encode(&rand::random::<[u8; 32]>());
+    let (status, _) =
+        runtime.block_on(call(&app, "POST", "/v1/library-key", token, json!({"key":wrong})));
+    assert_eq!(status, 409);
+    let (dir, manifest) = backup::export(&db, &identity.to_public(), true).unwrap();
+    assert!(manifest.escrow.is_some());
+    let output = tmp.path().join("restored");
+    backup::restore(&output, &dir, &identity_path).unwrap();
+    assert_eq!(std::fs::read_to_string(output.join("library.key")).unwrap(), key);
+    let restored = Store::open(&output).unwrap();
+    assert_eq!(
+        value(&restored.database.lock().unwrap(), "key_id").unwrap(),
+        library_key_id(&key)
+    );
 }

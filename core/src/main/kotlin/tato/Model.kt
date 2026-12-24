@@ -272,3 +272,12 @@ data class Change(
 )
 
 data class Confirmed(val seq: Long, val change: Change)
+
+/** A server record that could not be authenticated or decoded. It is retained
+ * for diagnostics and skipped so one poisoned row cannot stall every replica. */
+data class SkippedRecord(
+    val seq: Long,
+    val id: String,
+    val kind: String,
+    val reason: String
+)

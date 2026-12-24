@@ -40,6 +40,7 @@ function Get-AndroidSdk {
 }
 
 function Select-Device([string]$RequestedSerial) {
+    if ($RequestedSerial -and $RequestedSerial -notmatch '^[A-Za-z0-9._-]+$') { throw 'Invalid -Serial.' }
     $online = @(Invoke-Checked $adb @('devices') | ForEach-Object {
         if ($_ -match '^(\S+)\s+device\s*$') { $Matches[1] }
     })
@@ -124,6 +125,13 @@ if ($metadata.applicationId -ne $packageName -or $metadata.variantName -ne 'debu
     $output.outputFile -ne 'android-debug.apk') { throw 'Unexpected Gradle APK metadata.' }
 Assert-NativeLibrary
 $hash = (Get-FileHash -LiteralPath $apk).Hash
+$apksigner = "$sdk/build-tools/35.0.1/apksigner.bat"
+if (Test-Path -LiteralPath $apksigner) {
+    $signature = & $apksigner verify --verbose --print-certs $apk 2>&1
+    if ($LASTEXITCODE -ne 0) { throw "APK signature verification failed: $($signature -join ' ')" }
+} else {
+    Write-Warning 'apksigner not found; skipped APK signature verification.'
+}
 
 Write-Host "[3/5] Installing $apk"
 $installLog = "$repoRoot/.work/android-install.log"

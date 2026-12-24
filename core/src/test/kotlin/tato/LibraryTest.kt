@@ -65,6 +65,14 @@ class LibraryTest {
         assertEquals(1, lib.page(Browse(Filter.SEEN)).items.size)
     }
 
+    @Test fun hasShaReflectsStoredProof() = Library(":memory:").use { lib ->
+        val a = Video("source", "A", "素材 A", "1", 5000, size = 6500000, duration = 19000)
+        lib.ingest(listOf(Item(a)))
+        assertFalse(lib.hasSha(a.fileId))
+        lib.storeFingerprints(listOf(Fingerprint(a.fileId, "sha256", digest("complete"))))
+        assertTrue(lib.hasSha(a.fileId))
+    }
+
     @Test fun stableBoundaryAndOriginalRows() = Library(":memory:").use { lib ->
         lib.ingest(items)
         for (oldest in listOf(false, true)) {
@@ -170,5 +178,31 @@ class LibraryTest {
                 }
             }
         }
+    }
+
+    @Test fun quarantinedRecordDoesNotStallSync() = Library(":memory:").use { lib ->
+        lib.ingest(listOf(Item(x)))
+        lib.act(listOf(x.fileId), Action.WATCH)
+        val baseline = lib.pending().mapIndexed { index, operation -> Confirmed(index + 1L, operation) }
+        lib.accept("server", baseline)
+        val cursor = lib.cursor()
+        lib.act(listOf(x.fileId), Action.DISLIKE)
+        val later = lib.pending().single()
+        lib.accept(
+            "server", listOf(Confirmed(cursor + 2, later)),
+            listOf(SkippedRecord(cursor + 1, "poison", "user", "AEADBadTagException")),
+            through = cursor + 2
+        )
+        assertEquals(cursor + 2, lib.cursor())
+        assertEquals(0, lib.backlog())
+        assertEquals("poison", lib.quarantined().single().id)
+    }
+
+    @Test fun addressUpdateKeepsKnownValues() = Library(":memory:").use { lib ->
+        lib.ingest(listOf(Item(x, "https://example.com/a.mp4", "")))
+        lib.ingest(listOf(Item(x, "", "https://example.com/p.jpg")))
+        val item = lib.item(x.rowId)!!
+        assertEquals("https://example.com/a.mp4", item.url)
+        assertEquals("https://example.com/p.jpg", item.poster)
     }
 }

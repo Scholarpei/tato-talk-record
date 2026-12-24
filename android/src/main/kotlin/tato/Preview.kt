@@ -43,7 +43,10 @@ fun LoopPreview(vm: LibraryViewModel, video: Video, animate: Boolean) {
         }
         owner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             val online = vm.previewNetwork == "all" || (vm.previewNetwork == "wifi" && !app.metered)
+            var coverHash = false
             strip = withContext(Dispatchers.IO) {
+                fun coverHashReady() = video.size > 0 && video.size <= COVER_HASH_LIMIT &&
+                    app.media.cache.covers(video)
                 val target = File(app.previewDir, "v3-" + video.fileId + "-" + video.width + "x" + video.height + ".jpg")
                 if (target.isFile) {
                     target.setLastModified(System.currentTimeMillis())
@@ -57,7 +60,9 @@ fun LoopPreview(vm: LibraryViewModel, video: Video, animate: Boolean) {
                     try {
                         val ticket = app.media.previewTicket(online)
                         try {
-                            makeStrip(app, video, target, ticket)
+                            makeStrip(app, video, target, ticket).also { sheet ->
+                                coverHash = sheet != null && coverHashReady()
+                            }
                         } finally {
                             app.media.finishPreview(ticket)
                         }
@@ -70,7 +75,7 @@ fun LoopPreview(vm: LibraryViewModel, video: Video, animate: Boolean) {
                     }
                 }
             }
-            if (strip != null && video.size > 0 && video.size <= COVER_HASH_LIMIT) vm.fingerprint(video)
+            if (coverHash) vm.fingerprint(video)
             if (strip != null) while (isActive) {
                 delay(INTERVAL_MS.toLong())
                 frame = (frame + 1) % FRAMES
@@ -125,6 +130,9 @@ private suspend fun makeStrip(app: RecordApp, video: Video, file: File, ticket: 
         if (hashes.size >= 2) app.library.storeFingerprints(
             listOf(Fingerprint(source.fileId, "frames-v2", hashes.joinToString("|"), source.rowId, source.size))
         )
+        if (video.size > 0 && video.size <= COVER_HASH_LIMIT) TatoDiagnostics.info("identity",
+            "cover file=${video.fileId.take(8)} cache=" +
+                app.media.cache.cachedSpans(video).joinToString("|") { "${it.start}+${it.end - it.start}" })
         temp.outputStream().buffered().use { sheet.compress(Bitmap.CompressFormat.JPEG, 80, it) }
         if (temp.renameTo(file)) trimPreviews(app.previewDir)
         return sheet
@@ -146,7 +154,7 @@ internal fun MediaMetadataRetriever.frame(us: Long, option: Int, width: Int, hei
 }
 
 private fun trimPreviews(dir: File) {
-    val files = dir.listFiles { file -> file.extension == "jpg" }.orEmpty()
+    val files = dir.listFiles { file -> file.name.startsWith("v3-") && file.extension == "jpg" }.orEmpty()
     var total = files.sumOf { it.length() }
     if (total < 256L * 1024 * 1024) return
     for (file in files.sortedBy { it.lastModified() }) {

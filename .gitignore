@@ -22,6 +22,14 @@ local.properties
 *.apk
 *.aab
 *.p12
+*.pfx
+*.der
+*.crt
+*.cer
+*.kdbx
+*.ovpn
+*credentials*.json
+*service-account*.json
 *.bin
 captures/
 private/

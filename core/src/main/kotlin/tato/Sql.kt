@@ -140,6 +140,9 @@ internal class Sql(path: String) : AutoCloseable {
             createCatalogTables()
             exec("PRAGMA user_version=7")
         }
+        exec("""CREATE TABLE IF NOT EXISTS quarantine(
+            seq INTEGER PRIMARY KEY,id TEXT NOT NULL,kind TEXT NOT NULL,
+            reason TEXT NOT NULL,at INTEGER NOT NULL)""")
     }
 
     private fun addColumns(table: String, vararg declarations: String) {
@@ -242,5 +245,6 @@ private val schema = listOf(
     "CREATE TABLE conflicts(id TEXT PRIMARY KEY, file TEXT NOT NULL, description TEXT NOT NULL)",
     "CREATE TABLE fingerprints(file TEXT NOT NULL, type TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(file,type))",
     "CREATE INDEX fingerprint_value ON fingerprints(type,value)",
-    "CREATE TABLE progress(scope TEXT PRIMARY KEY, boundary TEXT NOT NULL, finished INTEGER NOT NULL)"
+    "CREATE TABLE progress(scope TEXT PRIMARY KEY, boundary TEXT NOT NULL, finished INTEGER NOT NULL)",
+    "CREATE TABLE quarantine(seq INTEGER PRIMARY KEY,id TEXT NOT NULL,kind TEXT NOT NULL,reason TEXT NOT NULL,at INTEGER NOT NULL)"
 )

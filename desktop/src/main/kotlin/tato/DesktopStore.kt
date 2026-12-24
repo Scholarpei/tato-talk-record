@@ -33,7 +33,10 @@ class DesktopStore(val folder: File) : AutoCloseable {
 
     fun pairing() = read("sync")?.let { format.decodeFromString<Pairing>(it) }
     fun connect(credentials: Pairing) = save("sync", format.encodeToString(credentials))
-    fun disconnect() { file("sync").delete() }
+    fun disconnect(): Boolean = runCatching {
+        Files.deleteIfExists(file("sync").toPath())
+        true
+    }.getOrDefault(false)
 
     fun pollBot(token: String): BotBatch {
         val bot = TatoBot(token.ifBlank { read("bot") ?: error("请填写令牌") })
@@ -46,18 +49,59 @@ class DesktopStore(val folder: File) : AutoCloseable {
         return batch
     }
 
-    fun disconnectBot() {
-        file("bot").delete()
+    fun disconnectBot(): Boolean {
+        val removed = runCatching { Files.deleteIfExists(file("bot").toPath()); true }.getOrDefault(false)
         library.set("bot", "")
         media.forgetAddresses()
         cache.clear()
+        return removed
     }
 
     fun mpvPath(): File? {
         val install = System.getProperty("compose.application.resources.dir")
-        return listOfNotNull(library.setting("libmpv"), System.getenv("TATO_LIBMPV"),
+        val dataRoot = runCatching { folder.canonicalPath + File.separator }.getOrNull()
+        val candidate = listOfNotNull(library.setting("libmpv"), System.getenv("TATO_LIBMPV"),
             install?.let { File(it, "libmpv-2.dll").path })
-            .map { File(it) }.firstOrNull { it.isFile }
+            .map { File(it) }
+            .firstOrNull {
+                val canonical = runCatching { it.canonicalPath }.getOrNull() ?: return@firstOrNull false
+                it.isAbsolute && it.isFile &&
+                    it.name.lowercase() in setOf("libmpv-2.dll", "mpv-2.dll") &&
+                    !it.path.startsWith("\\\\") &&
+                    (dataRoot == null || !canonical.startsWith(dataRoot))
+            } ?: return null
+        val expected = library.setting("libmpv.sha256")
+        return if (expected.isNullOrBlank() || hash(candidate).equals(expected, true)) candidate else null
+    }
+
+    fun hash(file: File): String {
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input ->
+            val buffer = ByteArray(64 * 1024)
+            while (true) {
+                val read = input.read(buffer)
+                if (read < 0) break
+                digest.update(buffer, 0, read)
+            }
+        }
+        return digest.digest().joinToString("") { (it.toInt() and 0xff).toString(16).padStart(2, '0') }
+    }
+
+    /** Resolve an absolute ffmpeg executable. Never let CreateProcess search
+     * the current directory or a writable PATH entry implicitly. */
+    fun ffmpegPath(): String? {
+        val executable = if (System.getProperty("os.name").lowercase().contains("win")) "ffmpeg.exe" else "ffmpeg"
+        val candidates = buildList {
+            library.setting("ffmpeg")?.takeIf { it.isNotBlank() }?.let(::add)
+            System.getenv("TATO_FFMPEG")?.takeIf { it.isNotBlank() }?.let(::add)
+            System.getenv("PATH").orEmpty().split(File.pathSeparator).forEach { directory ->
+                if (directory.isBlank() || directory == ".") return@forEach
+                add(File(directory, executable).absolutePath)
+            }
+        }
+        return candidates.map(::File).firstOrNull {
+            it.isAbsolute && it.isFile && !it.path.startsWith("\\\\")
+        }?.absolutePath
     }
 
     override fun close() {

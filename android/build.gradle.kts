@@ -75,7 +75,7 @@ tasks.register<Exec>("buildTatoSource") {
         "cargo", "ndk",
         "-t", "arm64-v8a",
         "-o", tatoJniDir.get().asFile.absolutePath,
-        "build", "--release", "--lib"
+        "build", "--release", "--lib", "--locked"
     )
 }
 

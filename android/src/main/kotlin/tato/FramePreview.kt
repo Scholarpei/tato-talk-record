@@ -68,14 +68,19 @@ internal class RangeDataSource(address: String, size: Long) : MediaDataSource() 
         }
     }
 
-    override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int = synchronized(blocks) {
+    override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int {
         if (closed || position >= length) return -1
         if (size <= 0) return 0
         var copied = 0
         var cursor = position
         while (copied < size && cursor < length) {
             val start = cursor / BLOCK * BLOCK
-            val block = blocks.getOrPut(start) { fetch(start) }
+            val cached = synchronized(blocks) { blocks[start] }
+            // Network I/O must not run while holding the cache lock: close()
+            // and a second reader would otherwise wait for the full 15 s timeout.
+            val block = cached ?: fetch(start).also { bytes ->
+                synchronized(blocks) { if (!closed) blocks[start] = bytes }
+            }
             val inner = (cursor - start).toInt()
             val count = min(min(size - copied, block.size - inner), (length - cursor).toInt())
             if (count <= 0) break
@@ -106,7 +111,19 @@ internal class RangeDataSource(address: String, size: Long) : MediaDataSource() 
             // The bridge answers a range with 206. A 200 means a sequential-only source is sending
             // the whole file, which must not be pulled into memory for a single block.
             if (code != 206) throw IOException("block $start-$end unavailable: HTTP $code")
-            val bytes = connection.inputStream.use { it.readBytes() }
+            val bytes = connection.inputStream.use { input ->
+                val output = java.io.ByteArrayOutputStream()
+                val chunk = ByteArray(8192)
+                var total = 0
+                while (true) {
+                    val read = input.read(chunk)
+                    if (read < 0) break
+                    total += read
+                    if (total > BLOCK) throw IOException("block $start-$end response too large")
+                    output.write(chunk, 0, read)
+                }
+                output.toByteArray()
+            }
             if (bytes.size.toLong() != end - start + 1) {
                 throw IOException("block $start-$end unavailable: ${bytes.size} of ${end - start + 1} bytes")
             }

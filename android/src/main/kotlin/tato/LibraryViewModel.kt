@@ -3,6 +3,7 @@ package tato
 import android.app.Application
 import android.content.Intent
 import android.net.Uri
+import android.provider.OpenableColumns
 import androidx.compose.runtime.*
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -31,6 +32,11 @@ data class Notice(val text: String, val undo: (() -> Unit)? = null)
 class LibraryViewModel(application: Application) : AndroidViewModel(application) {
     val app = application as RecordApp
     val library get() = app.library
+    private fun importSize(uri: Uri): Long = runCatching {
+        app.contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) cursor.getLong(0).coerceAtLeast(0L) else -1L
+        } ?: -1L
+    }.getOrDefault(-1L)
     val cards = mutableStateListOf<Card>()
     var query by mutableStateOf(Browse())
         private set
@@ -112,7 +118,7 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
                 if (library.setting("preview") == "MOTION") mode = ViewMode.MOTION
                 previewNetwork = library.setting("network") ?: "wifi"
                 botAccount = library.setting("bot").orEmpty()
-                paired = app.pairing() != null
+                paired = runCatching { app.pairing() != null }.getOrDefault(false)
                 app.enqueueSync()
             }
             val saved = withContext(Dispatchers.IO) { library.lastView() }
@@ -127,12 +133,25 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     fun refreshDialogs() {
         dialogCounts?.cancel()
         dialogCounts = viewModelScope.launch {
-            dialogs = withContext(Dispatchers.IO) { library.dialogs() }
+            dialogs = try {
+                withContext(Dispatchers.IO) { library.dialogs() }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                TatoDiagnostics.error("library.dialogs", "dialog counts failed", failure)
+                emptyList()
+            }
         }
     }
 
     fun save(key: String, value: String) {
-        viewModelScope.launch(Dispatchers.IO) { library.set(key, value) }
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                library.set(key, value)
+            } catch (failure: Exception) {
+                TatoDiagnostics.error("library.settings", "setting write failed key=$key", failure)
+            }
+        }
     }
 
     fun changeColumns(count: Int) {
@@ -235,13 +254,24 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
                 wallReady = true
                 refreshDialogs()
                 refreshDetails = viewModelScope.launch {
-                    val extra = withContext(Dispatchers.IO) { library.folders() to library.favorites() }
-                    groups = extra.first
-                    favorites = extra.second
-                    if (query.listId.isNotBlank() && favorites.lists.none { it.id == query.listId }) {
-                        reload(query.copy(listId = ""), true)
+                    try {
+                        val extra = withContext(Dispatchers.IO) { library.folders() to library.favorites() }
+                        groups = extra.first
+                        favorites = extra.second
+                        if (query.listId.isNotBlank() && favorites.lists.none { it.id == query.listId }) {
+                            reload(query.copy(listId = ""), true)
+                        }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (failure: Exception) {
+                        TatoDiagnostics.error("library.details", "folder and favorite load failed", failure)
                     }
                 }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                TatoDiagnostics.error("library.reload", "wall reload failed", failure)
+                notice("视频库读取失败，请重试")
             } finally {
                 if (isActive && task == coroutineContext[Job]) loading = false
             }
@@ -258,6 +288,11 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
                 val existing = cards.mapTo(hashSetOf(), query::cardKey)
                 cards.addAll(result.items.filter { query.cardKey(it) !in existing })
                 boundary = result.next
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                TatoDiagnostics.error("library.more", "wall page failed", failure)
+                notice("视频库读取失败，请重试")
             } finally {
                 if (isActive) loading = false
             }
@@ -271,7 +306,14 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
 
     fun review(video: Video) {
         viewModelScope.launch {
-            val target = withContext(Dispatchers.IO) { library.card(video.rowId) }
+            val target = try {
+                withContext(Dispatchers.IO) { library.card(video.rowId) }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                TatoDiagnostics.error("library.review", "card lookup failed", failure)
+                null
+            }
             if (target != null) playback = QueueState(0, false, target)
             else notice("该附件已被替换，可在历史中核对")
         }
@@ -321,6 +363,7 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
             val account = "import:" + scope.trim().ifBlank { "personal" }
             val summary = withContext(Dispatchers.IO) {
                 val job = currentCoroutineContext()
+                if (importSize(uri) > MAX_IMPORT_BYTES) throw IOException("目录文件超过 64 MB")
                 val input = app.contentResolver.openInputStream(uri) ?: throw IOException()
                 CatalogImport.inspect(input, account) { !job.isActive }
             }
@@ -350,6 +393,7 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
                     if (source.uri == null || source.summary == null) {
                         library.ingest(source.items.filter { it.video.dialogId in selected && it.video.sent >= since })
                     } else {
+                        if (importSize(source.uri) > MAX_IMPORT_BYTES) throw IOException("目录文件超过 64 MB")
                         val input = app.contentResolver.openInputStream(source.uri) ?: throw IOException()
                         var firstPage = true
                         CatalogImport.index(library, input, source.scope, source.summary, selected, since,
@@ -573,13 +617,16 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private val pendingProofs = linkedMapOf<String, Video>()
+    private val hashedFiles = mutableSetOf<String>()
     private var fingerprintJob: Job? = null
 
     fun fingerprint(video: Video) {
+        if (video.fileId in hashedFiles) return
         pendingProofs[video.fileId] = video
         if (fingerprintJob?.isActive == true) return
         fingerprintJob = viewModelScope.launch {
             var merged = false
+            try {
             while (pendingProofs.isNotEmpty()) {
                 // Neither the current clip nor a seek competes for the disk lock.
                 if (playback != null) {
@@ -587,20 +634,41 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
                     continue
                 }
                 val (file, target) = pendingProofs.entries.first()
+                val alreadyHashed = withContext(Dispatchers.IO) { library.hasSha(file) }
+                if (file in hashedFiles || alreadyHashed) {
+                    pendingProofs.remove(file)
+                    if (alreadyHashed) hashedFiles.add(file)
+                    continue
+                }
                 val job = currentCoroutineContext()
                 val proofs = withContext(Dispatchers.IO) {
+                    val spans = app.media.cache.cachedSpans(target)
+                    TatoDiagnostics.info("identity",
+                        "fingerprint file=${file.take(8)} cache=${spans.joinToString("|") { "${it.start}+${it.end - it.start}" }}")
                     app.media.cache.fingerprints(target) { playback == null && job.isActive }
                 }
                 if (playback != null) continue
                 pendingProofs.remove(file)
-                if (proofs.isNotEmpty()) withContext(Dispatchers.IO) {
-                    val previous = library.encodingOf(file)
-                    library.storeFingerprints(proofs)
-                    if (previous != library.encodingOf(file) || proofs.any { it.type == "sha256" }) merged = true
-                    app.enqueueSync()
+                if (proofs.isNotEmpty()) {
+                    withContext(Dispatchers.IO) {
+                        val previous = library.encodingOf(file)
+                        library.storeFingerprints(proofs)
+                        val current = library.encodingOf(file)
+                        TatoDiagnostics.info("identity",
+                            "proof file=${file.take(8)} ${proofs.joinToString { it.type + "@" + it.coverage }} " +
+                                "encoding=${current.take(8)} merged=${previous != current}")
+                        if (previous != current || proofs.any { it.type == "sha256" }) merged = true
+                        app.enqueueSync()
+                    }
+                    if (proofs.any { it.type == "sha256" }) hashedFiles.add(file)
                 }
             }
-            if (merged && playback == null) reload(restore = true)
+                if (merged && playback == null) reload(restore = true)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                TatoDiagnostics.error("identity", "fingerprint job failed", failure)
+            }
         }
     }
 
@@ -654,5 +722,6 @@ enum class PlayRepeat(val label: String, val hint: String) {
 val PLAY_SPEEDS = listOf(0.5f, 0.75f, 1f, 1.25f, 1.5f, 1.75f, 2f, 3f)
 const val SEEK_SPAN_DEFAULT = 90
 const val SEEK_SPAN_WHOLE = 0
+private const val MAX_IMPORT_BYTES = 64L * 1024 * 1024
 // "auto" doubles the current speed; the other keys are fixed multipliers.
 val LONG_PRESS_SPEEDS = linkedMapOf("auto" to "跟随当前 ×2", "1.5" to "1.5×", "2" to "2.0×", "3" to "3.0×")
