@@ -2,7 +2,7 @@
 param(
     [ValidateSet('Launch', 'Instrument', 'StartLog', 'StopLog', 'Tail', 'Status')]
     [string] $Action = 'Launch',
-    [ValidateSet('index', 'history', 'offline', 'resume', 'play', 'seek', 'album', 'cleanup', 'seed', 'signedOut', 'relogin', 'replay')]
+    [ValidateSet('index', 'history', 'offline', 'resume', 'play', 'seek', 'preview', 'album', 'cleanup', 'seed', 'signedOut', 'relogin', 'replay')]
     [string] $Mode = 'history',
     [string] $Group,
     [string] $Serial,
@@ -243,6 +243,20 @@ try {
     $instrumentArgs = @('-s', $device, 'shell', 'am', 'instrument', '-w', '-r', '-e', 'mode', $Mode)
     if ($Group) { $instrumentArgs += @('-e', 'group', $Group) }
     $instrumentArgs += "$testPackage/tato.AccountAcceptance"
+    if ($Mode -ne 'index') {
+        # vivo keeps the launcher in front, so startActivitySync blocks until the host is started
+        # from the shell. Do it once the instrumentation is active, as the index mode already does.
+        $kick = @"
+`$adb = '$adb'; `$device = '$device'; `$package = '$packageName'
+for (`$i = 0; `$i -lt 60; `$i++) {
+    Start-Sleep -Milliseconds 500
+    `$active = & `$adb -s `$device shell dumpsys activity 2>`$null | Select-String 'ActiveInstrumentation.*AccountAcceptance' | Select-Object -First 1
+    if (`$active) { & `$adb -s `$device shell am start -W -a tato.ACCEPTANCE -n "`$package/tato.MainActivity" 2>`$null | Out-Null; break }
+}
+"@
+        $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($kick))
+        Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', $encoded) -WindowStyle Hidden | Out-Null
+    }
     $instrumentOutput = & $adb @instrumentArgs 2>&1 | ForEach-Object {
         if ($Mode -eq 'index' -and $_ -match '^INSTRUMENTATION_STATUS: host=ready') {
             # Start from the shell so devices with background launch limits allow the test host.

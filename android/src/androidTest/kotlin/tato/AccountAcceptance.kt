@@ -63,7 +63,7 @@ class AccountAcceptance : Instrumentation() {
                 stage = "indexHost"
                 sendStatus(1, Bundle().apply { putString("host", "ready") })
                 check(foreground.await(15, java.util.concurrent.TimeUnit.SECONDS))
-            } else if (mode.startsWith("cross") || mode in setOf("identity", "album", "identityPlayback", "play", "seek")) {
+            } else if (mode.startsWith("cross") || mode in setOf("identity", "album", "identityPlayback", "play", "seek", "preview")) {
                 stage = "foreground"
                 startActivitySync(Intent(app, MainActivity::class.java).setAction("tato.ACCEPTANCE")
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
@@ -96,7 +96,7 @@ class AccountAcceptance : Instrumentation() {
                 check(root.deleteRecursively())
                 app.deleteSharedPreferences("account-acceptance")
             } else {
-                check(mode in listOf("history", "offline", "resume", "play", "seek"))
+                check(mode in listOf("history", "offline", "resume", "play", "seek", "preview"))
                 check(online == (mode != "offline"))
                 root.mkdirs()
                 Library(File(root, "test.sqlite").path).use { library ->
@@ -105,6 +105,7 @@ class AccountAcceptance : Instrumentation() {
                         "offline" -> offline(library)
                         "resume" -> resume(library)
                         "play", "seek" -> play()
+                        "preview" -> preview()
                     }
                 }
             }
@@ -755,6 +756,54 @@ class AccountAcceptance : Instrumentation() {
                     stream(it, media, upcoming)
                     results.putLong("receivedBytes", media.cache.received.get())
                     check(media.cache.received.get() < current.size)
+                }
+            }
+        }
+    }
+
+    // Seek-bar thumbnails: a keyframe per quarter read through the same bridge the player uses.
+    private fun preview() {
+        stage = "preview"
+        val queue = app.library.page(count = 200).items.map { it.video }.filter {
+            it.account.isTatoAccount && !it.unavailable && it.size in (512L * 1024)..(64L * 1024 * 1024) && it.duration > 10000
+        }
+        check(queue.isNotEmpty())
+        val current = queue.minBy { it.size }
+        val ranges = File(root, "ranges")
+        ranges.deleteRecursively()
+        MediaAccess(app.library, RangeCache(ranges), { null }, app.tatoMedia::poster,
+            app.tatoMedia::source, app.tatoMedia::readBlock).use { media ->
+            Bridge(media.cache) { video, _, offset, amount, ticket ->
+                app.tatoMedia.readBlock(video, offset, amount, ticket)
+            }.use { bridge ->
+                bridge.lease(current, media.locate(current)!!.second, startupLanes = app.startupLanes(current)).use { lease ->
+                    val frames = ArrayList<Pair<Long, Int>>()
+                    val done = java.util.concurrent.atomic.AtomicReference(java.util.concurrent.CountDownLatch(1))
+                    val preview = FramePreview(app)
+                    preview.durationMs = current.duration
+                    preview.onFrame = { bucket, bitmap -> frames += bucket to bitmap.width; done.get().countDown() }
+                    preview.open(lease.url, current.size)
+                    try {
+                        val start = SystemClock.elapsedRealtime()
+                        for (target in listOf(current.duration / 4, current.duration / 2, current.duration * 3 / 4)) {
+                            done.set(java.util.concurrent.CountDownLatch(1))
+                            val requested = SystemClock.elapsedRealtime()
+                            runOnMainSync { preview.request(target) }
+                            check(done.get().await(30, java.util.concurrent.TimeUnit.SECONDS)) { "frame at $target ms" }
+                            results.putLong("frame${frames.size}Ms", SystemClock.elapsedRealtime() - requested)
+                        }
+                        done.set(java.util.concurrent.CountDownLatch(1))
+                        runOnMainSync { preview.request(current.duration / 4) }
+                        results.putBoolean("cacheHit", done.get().await(5, java.util.concurrent.TimeUnit.SECONDS))
+                        check(results.getBoolean("cacheHit")) { "cached frame" }
+                        results.putLong("previewMs", SystemClock.elapsedRealtime() - start)
+                        results.putInt("previewFrames", frames.size)
+                        results.putInt("previewWidth", frames.first().second)
+                        results.putLong("previewVideoBytes", current.size)
+                    } finally {
+                        results.putInt("previewFrames", frames.size)
+                        runOnMainSync { preview.close() }
+                    }
                 }
             }
         }

@@ -1,8 +1,12 @@
 package tato
 
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.os.Looper
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.lifecycle.ViewModelProvider
@@ -201,6 +205,130 @@ class RecordUiTest {
         visible("海岸")
         visible("森林")
         assertTrue(app.library.page().items.none { it.watched })
+    }
+
+    @Test
+    fun pictureTapsToggleControlsFullscreenStaysOnItsButtonAndLeavingReturnsToPortrait() {
+        loadCatalog()
+        visible("海岸").performTouchInput { click() }
+        ui.mainClock.advanceTimeBy(400)
+        visible("此设备缺少该视频的播放来源")
+        visible("0:00 / 1:00")
+        ui.onNodeWithContentDescription("返回").assertIsDisplayed()
+        ui.onRoot().performTouchInput { click(Offset(8f, height / 2f)) }
+        ui.mainClock.advanceTimeBy(400)
+        ui.onNodeWithContentDescription("返回").assertDoesNotExist()
+        ui.onNodeWithText("0:00 / 1:00").assertDoesNotExist()
+        visible("重试")
+        ui.activityRule.scenario.onActivity {
+            assertEquals(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED, it.requestedOrientation)
+        }
+        ui.onRoot().performTouchInput { click(Offset(8f, height / 2f)) }
+        ui.mainClock.advanceTimeBy(400)
+        ui.onNodeWithContentDescription("返回").assertIsDisplayed()
+        ui.onNodeWithContentDescription("全屏").performClick()
+        ui.activityRule.scenario.onActivity {
+            assertEquals(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE, it.requestedOrientation)
+        }
+        ui.onNodeWithContentDescription("退出全屏").assertIsDisplayed()
+        ui.onRoot().performTouchInput { click(Offset(8f, height / 2f)) }
+        ui.mainClock.advanceTimeBy(400)
+        ui.onNodeWithContentDescription("退出全屏").assertDoesNotExist()
+        ui.activityRule.scenario.onActivity { it.onBackPressedDispatcher.onBackPressed() }
+        ui.activityRule.scenario.onActivity {
+            assertEquals(ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT, it.requestedOrientation)
+        }
+        ui.onNodeWithContentDescription("全屏").assertIsDisplayed()
+        ui.onNodeWithContentDescription("全屏").performClick()
+        ui.onNodeWithContentDescription("返回").performClick()
+        visible("海岸")
+        ui.activityRule.scenario.onActivity {
+            assertEquals(ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT, it.requestedOrientation)
+        }
+        ui.onNodeWithContentDescription("退出全屏").assertDoesNotExist()
+    }
+
+    @Test
+    @Config(qualifiers = "w891dp-h411dp-land")
+    fun landscapePlayerKeepsTransportTogetherAndShowsEverySheetActionWithoutScrolling() {
+        loadCatalog()
+        visible("海岸").performTouchInput { click() }
+        ui.mainClock.advanceTimeBy(400)
+        visible("此设备缺少该视频的播放来源")
+        visible("0:00 / 1:00")
+        ui.onNodeWithContentDescription("画面适应").assertDoesNotExist()
+        val isButton = SemanticsMatcher("Role is Button") {
+            it.config.contains(SemanticsProperties.Role) && it.config[SemanticsProperties.Role] == Role.Button
+        }
+        val dislikeButton = ui.onNode(hasText("不感兴趣") and isButton).assertIsDisplayed()
+        val previous = ui.onNodeWithContentDescription("上一条").fetchSemanticsNode().boundsInRoot
+        val play = ui.onNodeWithContentDescription("播放或暂停").fetchSemanticsNode().boundsInRoot
+        val next = ui.onNodeWithContentDescription("下一条").fetchSemanticsNode().boundsInRoot
+        val speed = ui.onNodeWithText("1.0×").fetchSemanticsNode().boundsInRoot
+        assertTrue(play.left - previous.right < 12 && next.left - play.right < 12,
+            "transport buttons stay grouped instead of spreading across the width")
+        assertTrue(speed.left - next.right < 12, "speed button sits beside transport")
+        val fullscreen = ui.onNodeWithContentDescription("全屏").fetchSemanticsNode().boundsInRoot
+        val bookmark = ui.onNodeWithContentDescription("收藏").fetchSemanticsNode().boundsInRoot
+        val dislike = dislikeButton.fetchSemanticsNode().boundsInRoot
+        assertTrue(kotlin.math.abs(dislike.center.y - play.center.y) < 2, "收藏 and 不感兴趣 share the control row")
+        assertTrue(dislike.left - bookmark.right < 8 && bookmark.left > fullscreen.right, "收藏 and 不感兴趣 stay together at the right end")
+        ui.onNodeWithContentDescription("更多").performClick()
+        ui.onNodeWithText("标为已看").assertIsDisplayed()
+        ui.onNodeWithText("稍后看").assertIsDisplayed()
+        ui.onNode(hasText("消息来源 · ", substring = true)).assertIsDisplayed()
+        ui.onNode(hasText("海岸转发", substring = true)).assertIsDisplayed()
+        val tags = ui.onNode(hasSetTextAction()).fetchSemanticsNode().boundsInRoot
+        val watch = ui.onNodeWithText("标为已看").fetchSemanticsNode().boundsInRoot
+        assertTrue(tags.right <= watch.left, "tags and actions share one row in landscape")
+    }
+
+    @Test
+    fun horizontalSwipeScrubsAgainstTheSeekBarWhileVerticalSwipeStillAdvances() {
+        loadCatalog()
+        visible("海岸").performTouchInput { click() }
+        ui.mainClock.advanceTimeBy(400)
+        visible("此设备缺少该视频的播放来源")
+        ui.onRoot().performTouchInput {
+            swipe(Offset(width * 0.2f, height * 0.7f), Offset(width * 0.2f, height * 0.3f), 400)
+        }
+        ui.mainClock.advanceTimeBy(400)
+        visible("2 / 2")
+        val seekBar = SemanticsMatcher("seek bar range") {
+            it.config.contains(SemanticsProperties.ProgressBarRangeInfo) &&
+                it.config[SemanticsProperties.ProgressBarRangeInfo].range.endInclusive > 0
+        }
+        // While the finger is down, a rightward swipe follows the bar: the popup sits above it,
+        // shows the clamped end and the offset; release seeks there and dismisses the popup.
+        ui.onRoot().performTouchInput {
+            down(Offset(width * 0.05f, height * 0.35f))
+            moveBy(Offset(width * 0.4f, 0f))
+            moveBy(Offset(width * 0.4f, 0f))
+            moveBy(Offset(width * 0.4f, 0f))
+        }
+        ui.mainClock.advanceTimeBy(200)
+        val popup = ui.onNodeWithText("+60s", substring = true).assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+        val bar = ui.onNode(seekBar).fetchSemanticsNode().boundsInRoot
+        assertTrue(popup.bottom <= bar.top && popup.left >= bar.left - 1 && popup.right <= bar.right + 1,
+            "preview popup $popup stays above the seek bar $bar")
+        visible("1:00 / 1:00")
+        ui.onRoot().performTouchInput { up() }
+        ui.mainClock.advanceTimeBy(200)
+        ui.onNodeWithText("+60s", substring = true).assertDoesNotExist()
+        // From the end, a leftward swipe clamps at the start.
+        ui.onRoot().performTouchInput {
+            down(Offset(width * 0.95f, height * 0.35f))
+            moveBy(Offset(-width * 0.4f, 0f))
+            moveBy(Offset(-width * 0.4f, 0f))
+            moveBy(Offset(-width * 0.4f, 0f))
+        }
+        ui.mainClock.advanceTimeBy(200)
+        ui.onNodeWithText("−60s", substring = true).assertIsDisplayed()
+        visible("0:00 / 1:00")
+        ui.onRoot().performTouchInput { up() }
+        ui.mainClock.advanceTimeBy(200)
+        ui.onNodeWithText("−60s", substring = true).assertDoesNotExist()
+        visible("2 / 2")
     }
 
     @Test

@@ -1,5 +1,6 @@
 package tato
 
+import android.content.res.Configuration
 import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -17,6 +18,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -214,6 +216,7 @@ fun DialogsScreen(vm: LibraryViewModel, open: (Browse) -> Unit, add: () -> Unit)
 fun CardActions(vm: LibraryViewModel, card: Card, close: () -> Unit,
                 playVersion: ((Video) -> Unit)? = null, choose: (() -> Unit)?) {
     val context = LocalContext.current
+    val landscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
     val sources by backgroundValue<List<Video>>(emptyList(), card.groupId) {
         vm.library.sources(card.video.fileId)
     }
@@ -223,27 +226,37 @@ fun CardActions(vm: LibraryViewModel, card: Card, close: () -> Unit,
         vm.act(listOf(card), action, value, text)
         close()
     }
-    Panel(card.video.chatName, close) {
-        Text(card.video.caption.ifBlank { card.video.fileName }, maxLines = 5, overflow = TextOverflow.Ellipsis)
-        Description(dateLabel(card.video.sent) + " · " + durationText(card.video.duration) +
-            if (card.video.size > 0) " · %.1f MiB".format(card.video.size / 1048576.0) else "")
+    val actions = mutableListOf<@Composable () -> Unit>()
+    actions += {
         Option(Icons.Outlined.DoneAll, if (card.watched) "标为未看" else "标为已看") {
             perform(if (card.watched) Action.RESET else Action.WATCH)
         }
+    }
+    actions += {
         Option(Icons.Outlined.BookmarkBorder, if (card.favorite) "编辑收藏夹" else "收藏到…") {
             close()
             vm.saving = listOf(card)
         }
-        Option(Icons.Outlined.Schedule, if (card.later) "移出稍后看" else "稍后看") { perform(Action.LATER, !card.later) }
-        if (choose != null) {
-            Option(Icons.Outlined.VisibilityOff, "不感兴趣") { perform(Action.DISLIKE) }
-            Option(Icons.Outlined.Checklist, "多选") { choose(); close() }
-        }
+    }
+    actions += { Option(Icons.Outlined.Schedule, if (card.later) "移出稍后看" else "稍后看") { perform(Action.LATER, !card.later) } }
+    if (choose != null) {
+        actions += { Option(Icons.Outlined.VisibilityOff, "不感兴趣") { perform(Action.DISLIKE) } }
+        actions += { Option(Icons.Outlined.Checklist, "多选") { choose(); close() } }
+    }
+    val details: @Composable () -> Unit = {
+        Text(card.video.caption.ifBlank { card.video.fileName }, maxLines = if (landscape) 3 else 5, overflow = TextOverflow.Ellipsis)
+        Description(dateLabel(card.video.sent) + " · " + durationText(card.video.duration) +
+            if (card.video.size > 0) " · %.1f MiB".format(card.video.size / 1048576.0) else "")
+    }
+    val tagEditor: @Composable () -> Unit = {
         Row(verticalAlignment = Alignment.CenterVertically) {
             OutlinedTextField(tags, { tags = it }, Modifier.weight(1f), label = { Text("标签，用逗号分隔") })
             TextButton(onClick = { perform(Action.TAGS, true, tags.split(',', '，').map { it.trim() }.distinct()
                 .filter { it.isNotEmpty() }.joinToString(",")) }) { Text("保存") }
         }
+    }
+    val actionList: @Composable () -> Unit = { if (landscape) ActionGrid(actions) else actions.forEach { it() } }
+    val sourceList: @Composable () -> Unit = {
         HorizontalDivider()
         Text("消息来源 · " + sources.size)
         sources.forEach { source ->
@@ -271,6 +284,18 @@ fun CardActions(vm: LibraryViewModel, card: Card, close: () -> Unit,
             }
         }
     }
+    Panel(card.video.chatName, close) {
+        if (landscape) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+            // Landscape has width but little height: keep actions and sources beside the text.
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(10.dp)) { details(); tagEditor() }
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(10.dp)) { actionList(); sourceList() }
+        } else {
+            details()
+            actionList()
+            tagEditor()
+            sourceList()
+        }
+    }
     switchTo?.let { target ->
         AlertDialog(
             onDismissRequest = { switchTo = null },
@@ -280,6 +305,18 @@ fun CardActions(vm: LibraryViewModel, card: Card, close: () -> Unit,
             confirmButton = { TextButton(onClick = { close(); playVersion?.invoke(target) }) { Text("切换来源") } },
             dismissButton = { TextButton(onClick = { switchTo = null }) { Text("取消") } }
         )
+    }
+}
+
+@Composable
+private fun ActionGrid(actions: List<@Composable () -> Unit>) {
+    Column(Modifier.fillMaxWidth()) {
+        actions.chunked(2).forEach { row ->
+            Row(Modifier.fillMaxWidth()) {
+                row.forEach { action -> Box(Modifier.weight(1f)) { action() } }
+                repeat(2 - row.size) { Spacer(Modifier.weight(1f)) }
+            }
+        }
     }
 }
 

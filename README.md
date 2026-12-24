@@ -83,11 +83,12 @@ Windows 真机部署时，连接已授权 USB 调试的 arm64 手机，在仓库
 
 启动命令返回后，`logcat.txt` 仍会持续写入，手机上复现问题时不需要重新运行测试。`app-diagnostics.txt` 是应用在 `noBackupFilesDir` 内写入的本机诊断文件，包含启动、来源读取、同步、收藏、导入、播放器和未捕获异常的阶段信息。日志会自动轮转，单个应用日志保留约 2 MiB。
 
-已有的设备验收入口也接入同一个会话目录。`history`、`offline`、`resume`、`play` 和 `seek` 使用日用包，登录验收使用隔离包。`album` 需要额外传入群名。
+已有的设备验收入口也接入同一个会话目录。`history`、`offline`、`resume`、`play`、`seek` 和 `preview` 使用日用包，登录验收使用隔离包。`album` 需要额外传入群名。`preview` 用日用包里的真实 Tato 视频经本地读取桥取四分之一、一半和四分之三处的关键帧缩略图，记录耗时和帧宽度。
 
 ```powershell
 ./tools/android-session.ps1 -Action Instrument -Mode play -NoBuild -Serial 10AG280YRH004QR
 ./tools/android-session.ps1 -Action Instrument -Mode seek -Serial 10AG280YRH004QR
+./tools/android-session.ps1 -Action Instrument -Mode preview -Serial 10AG280YRH004QR
 ./tools/android-session.ps1 -Action Instrument -Mode album -Group "测试群名称" -Serial 10AG280YRH004QR
 ./tools/android-session.ps1 -Action Instrument -Mode seed -IsolatedAccount -Serial 10AG280YRH004QR
 ```
