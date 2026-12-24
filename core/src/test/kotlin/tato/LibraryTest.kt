@@ -10,6 +10,26 @@ class LibraryTest {
     private val y = forward.copy(message = "101", sent = 100, mediaId = "Y", caption = "海的女儿")
     private val items = listOf(x, transfer, forward, y).map { Item(it, "https://source.invalid/private?local=1") }
 
+    @Test fun tatoAttachmentConflictsSurviveBothPageOrders() {
+        val old = x.copy(account = "tato", version = 1)
+        val next = old.copy(mediaId = "replacement", version = 2)
+        for (order in listOf(listOf(old, next), listOf(next, old))) {
+            Library(":memory:").use { lib ->
+                val page = order.map { Item(it) }
+                lib.ingest(page)
+                assertEquals(0, lib.ingest(page.reversed()))
+                assertEquals(next, lib.activeTato(old.chat).single())
+                val candidate = lib.candidates().single()
+                assertEquals(setOf(old, next), setOf(candidate.first, candidate.second))
+                assertFalse(candidate.combined)
+                lib.relate(old.fileId, next.fileId, false)
+                assertTrue(lib.candidates().isEmpty())
+                lib.ingest(listOf(Item(old.copy(slot = 1))))
+                assertEquals(2, lib.activeTato(old.chat).size)
+            }
+        }
+    }
+
     @Test fun deduplicatedWallAndOriginalGroup() = Library(":memory:").use { lib ->
         assertEquals(4, lib.ingest(items))
         assertEquals(0, lib.ingest(items))

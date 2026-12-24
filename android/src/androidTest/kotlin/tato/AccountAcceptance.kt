@@ -35,7 +35,7 @@ class AccountAcceptance : Instrumentation() {
                 check(root.deleteRecursively())
                 app.deleteSharedPreferences("account-acceptance")
             } else {
-                check(mode in listOf("history", "offline", "resume", "play"))
+                check(mode in listOf("history", "offline", "resume", "play", "seek"))
                 check(online == (mode != "offline"))
                 root.mkdirs()
                 Library(File(root, "test.sqlite").path).use { library ->
@@ -43,7 +43,7 @@ class AccountAcceptance : Instrumentation() {
                         "history" -> history(library)
                         "offline" -> offline(library)
                         "resume" -> resume(library)
-                        "play" -> play()
+                        "play", "seek" -> play()
                     }
                 }
             }
@@ -164,10 +164,12 @@ class AccountAcceptance : Instrumentation() {
             Bridge(media.cache) { video, _, offset, amount, ticket ->
                 app.tatoMedia.readBlock(video, offset, amount, ticket)
             }.use { bridge ->
-                bridge.parallelism = app.bridge.parallelism
+                bridge.parallelism = if (mode == "seek") 8 else app.bridge.parallelism
                 media.prioritizePlayback()
                 bridge.lease(current, media.locate(current)!!.second, startupLanes = app.startupLanes(current)).use {
                     stream(it, media, upcoming)
+                    results.putLong("receivedBytes", media.cache.received.get())
+                    check(media.cache.received.get() < current.size)
                 }
             }
         }
@@ -199,6 +201,9 @@ class AccountAcceptance : Instrumentation() {
                 }
                 check(!failed)
                 val plan = PlaybackBudget.next(buffered - position, ready, metered = app.metered)
+                if (plan.isEmpty() && position == 0L) {
+                    check(media.cache.cached(upcoming.first(), 0) == null)
+                }
                 media.preload(upcoming, plan)
                 if (position >= 3000 && media.cache.cached(upcoming.first(), 0) != null) break
             }
@@ -213,6 +218,36 @@ class AccountAcceptance : Instrumentation() {
             check(spans == listOf(CachedSpan(0, PERSONAL_BLOCK.toLong())))
             check(upcoming.drop(1).all { media.cache.cachedSpans(it).isEmpty() })
             results.putLong("nextBytes", spans.single().end)
+            val next = upcoming.first()
+            check(app.tatoMedia.poster(next) != null)
+            val address = media.locate(next)!!.second
+            val cached = media.cache.readDirect(next, address, 0) { _, _, _ ->
+                error("Expected cache hit")
+            }
+            check(cached.bytes.size == PERSONAL_BLOCK)
+            results.putBoolean("reused", true)
+            if (mode == "seek") {
+                stage = "seek"
+                media.prioritizePlayback()
+                val target = lease.video.duration / 2
+                runOnMainSync { player.seekTo(target) }
+                val seekStart = SystemClock.elapsedRealtime()
+                while (SystemClock.elapsedRealtime() - seekStart < 30000) {
+                    SystemClock.sleep(200)
+                    runOnMainSync {
+                        position = player.currentPosition
+                        ready = player.isPlaying
+                        failed = player.playerError != null
+                    }
+                    check(!failed)
+                    if (ready && position > target + 500) break
+                }
+                check(ready && position > target + 500)
+                results.putLong("seekPositionMs", position)
+                results.putInt("currentSpans", media.cache.cachedSpans(lease.video).size)
+                check(media.cache.cachedSpans(lease.video).size > 1)
+                check(media.cache.cachedSpans(next) == spans)
+            }
         } finally {
             runOnMainSync { player.release() }
             media.prioritizePlayback()

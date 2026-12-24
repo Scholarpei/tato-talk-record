@@ -199,6 +199,7 @@ class TatoLoginViewModel(application: Application) : AndroidViewModel(applicatio
     var error by mutableStateOf("")
     var notice by mutableStateOf("")
     var delivery by mutableStateOf("")
+    var cleanupFailed by mutableStateOf(false)
     var codeLength by mutableIntStateOf(6)
 
     fun refresh() {
@@ -301,6 +302,7 @@ class TatoLoginViewModel(application: Application) : AndroidViewModel(applicatio
     fun forget(source: TatoSourceViewModel) {
         if (busy) return
         busy = true
+        cleanupFailed = false
         source.reset()
         authorized = false
         email = ""
@@ -322,6 +324,7 @@ class TatoLoginViewModel(application: Application) : AndroidViewModel(applicatio
                     app.media.cache.clearPersonal()
                 }
             } catch (_: Exception) {
+                cleanupFailed = true
                 error = "本机会话清理未完成，请重试"
             } finally {
                 busy = false
@@ -352,6 +355,11 @@ fun TatoLoginSheet(openSource: () -> Unit, close: () -> Unit) {
     val source = androidx.lifecycle.viewmodel.compose.viewModel<TatoSourceViewModel>()
     LaunchedEffect(Unit) { vm.refresh() }
     Panel("Tato 邮箱登录", close) {
+        if (vm.cleanupFailed) {
+            Text(vm.error)
+            Button(onClick = { vm.forget(source) }) { Text("重新清理本机会话") }
+            return@Panel
+        }
         if (vm.authorized) {
             Row {
                 androidx.compose.material3.Icon(Icons.Outlined.LockOpen, null, tint = Aqua)
