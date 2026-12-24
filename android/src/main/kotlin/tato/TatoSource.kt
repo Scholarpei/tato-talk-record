@@ -136,7 +136,7 @@ fun TatoAvatar(context: Context, dialogId: String, title: String) {
     }
 }
 
-private data class NativeHistory(
+internal data class NativeHistory(
     val videos: List<Item>,
     val nextOffset: Long,
     val oldestId: Long,
@@ -144,8 +144,10 @@ private data class NativeHistory(
     val scanned: Int
 )
 
-private data class ScanCursor(
+internal data class ScanCursor(
     val highWatermark: Long = 0,
+    val pendingHigh: Long = 0,
+    val updateOffset: Long = 0,
     val deepOffset: Long = 0,
     val deepComplete: Boolean = false,
     val lastSyncAt: Long = 0,
@@ -153,9 +155,19 @@ private data class ScanCursor(
     val deepVideoMessages: Set<String> = emptySet()
 )
 
-private class ScanStore(context: Context) {
+// Publish a new high watermark only after reaching the last confirmed page.
+internal fun ScanCursor.afterUpdate(page: NativeHistory): ScanCursor {
+    val high = maxOf(highWatermark, pendingHigh, page.newestId)
+    if (page.scanned == 0 || page.oldestId in 1..highWatermark) {
+        return copy(highWatermark = high, pendingHigh = 0, updateOffset = 0)
+    }
+    check(page.nextOffset > 0 && (updateOffset == 0L || page.nextOffset < updateOffset))
+    return copy(pendingHigh = high, updateOffset = page.nextOffset)
+}
+
+internal class ScanStore(context: Context, name: String = "tato-scan-state-v1") {
     private val preferences =
-        context.getSharedPreferences("tato-scan-state-v1", Context.MODE_PRIVATE)
+        context.getSharedPreferences(name, Context.MODE_PRIVATE)
 
     fun keys(): Set<String> = preferences.all.keys.toSet()
 
@@ -166,6 +178,8 @@ private class ScanStore(context: Context) {
             val seen = json.optJSONArray("seen")
             ScanCursor(
                 highWatermark = json.optLong("high"),
+                pendingHigh = json.optLong("pending_high"),
+                updateOffset = json.optLong("update_offset"),
                 deepOffset = json.optLong("deep_offset"),
                 deepComplete = json.optBoolean("deep_complete"),
                 lastSyncAt = json.optLong("last_sync"),
@@ -182,12 +196,14 @@ private class ScanStore(context: Context) {
         cursor.deepVideoMessages.forEach(seen::put)
         val json = JSONObject()
             .put("high", cursor.highWatermark)
+            .put("pending_high", cursor.pendingHigh)
+            .put("update_offset", cursor.updateOffset)
             .put("deep_offset", cursor.deepOffset)
             .put("deep_complete", cursor.deepComplete)
             .put("last_sync", cursor.lastSyncAt)
             .put("last_deep", cursor.lastDeepAt)
             .put("seen", seen)
-        preferences.edit().putString(key, json.toString()).commit()
+        check(preferences.edit().putString(key, json.toString()).commit())
     }
 }
 
@@ -271,7 +287,7 @@ class TatoSourceViewModel(application: Application) : AndroidViewModel(applicati
                     val deepDue = !cursor.deepComplete || now - cursor.lastDeepAt >= DEEP_SCAN_INTERVAL
 
                     if (previousHigh > 0L) {
-                        var offset = 0L
+                        var offset = cursor.updateOffset
                         var pages = 0
                         while (currentCoroutineContext().isActive && pages < MAX_PAGES_PER_RUN) {
                             status = "正在更新 ${dialog.title} · 新消息"
@@ -279,18 +295,18 @@ class TatoSourceViewModel(application: Application) : AndroidViewModel(applicati
                                 parseHistory(native.history(configDir, dialog, offset, PAGE_SIZE))
                             }
                             currentCoroutineContext().ensureActive()
-                            if (page.scanned == 0) break
+                            val next = cursor.afterUpdate(page)
                             scanned += page.scanned
                             added += withContext(Dispatchers.IO) { app.library.ingest(page.videos) }
-                            cursor = cursor.copy(
-                                highWatermark = maxOf(cursor.highWatermark, page.newestId),
-                                lastSyncAt = now
-                            )
+                            cursor = next.copy(lastSyncAt = now)
                             scanStore.save(dialog.key, cursor)
                             pages++
-                            if (page.oldestId in 1..previousHigh) break
-                            if (page.nextOffset <= 0L || offset > 0L && page.nextOffset >= offset) break
-                            offset = page.nextOffset
+                            offset = cursor.updateOffset
+                            if (offset == 0L) break
+                        }
+                        if (cursor.updateOffset != 0L) {
+                            incomplete = true
+                            continue
                         }
                     }
 
@@ -317,6 +333,7 @@ class TatoSourceViewModel(application: Application) : AndroidViewModel(applicati
                                 complete = true
                                 break
                             }
+                            check(page.nextOffset > 0 && (offset == 0L || page.nextOffset < offset))
                             scanned += page.scanned
                             added += withContext(Dispatchers.IO) { app.library.ingest(page.videos) }
                             page.videos.forEach { seen += it.video.message }
@@ -328,10 +345,6 @@ class TatoSourceViewModel(application: Application) : AndroidViewModel(applicati
                             )
                             scanStore.save(dialog.key, cursor)
                             pages++
-                            if (page.nextOffset <= 0L || offset > 0L && page.nextOffset >= offset) {
-                                complete = true
-                                break
-                            }
                             offset = page.nextOffset
                         }
                         if (complete) {
@@ -345,7 +358,7 @@ class TatoSourceViewModel(application: Application) : AndroidViewModel(applicati
                             val missing = app.library.activeTato(chat)
                                 .filter { it.message !in cursor.deepVideoMessages }
                             retired += withContext(Dispatchers.IO) {
-                                val inaccessible = missing.filterNot { app.tatoMedia.stillAccessible(it) }
+                                val inaccessible = missing.filter { app.tatoMedia.confirmedMissing(it) }
                                 if (inaccessible.isEmpty()) 0 else app.library.retire(inaccessible)
                             }
                         } else if (pages >= MAX_PAGES_PER_RUN) {
@@ -391,7 +404,7 @@ class TatoSourceViewModel(application: Application) : AndroidViewModel(applicati
         private const val DEEP_SCAN_INTERVAL = 7L * 24 * 60 * 60 * 1000
     }
 
-    private fun parseDialogs(raw: String): List<TatoDialog> {
+    internal fun parseDialogs(raw: String): List<TatoDialog> {
         val root = JSONObject(raw)
         if (!root.optBoolean("ok")) throw SourceFailure(root.optString("code"))
         val rows = root.optJSONArray("dialogs") ?: return emptyList()
@@ -410,7 +423,7 @@ class TatoSourceViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
-    private fun parseHistory(raw: String): NativeHistory {
+    internal fun parseHistory(raw: String): NativeHistory {
         val root = JSONObject(raw)
         if (!root.optBoolean("ok")) throw SourceFailure(root.optString("code"))
         val rows = root.optJSONArray("videos")

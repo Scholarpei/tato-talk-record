@@ -59,6 +59,10 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     private var boundary: PageKey? = null
     private var task: Job? = null
     private var importing: Job? = null
+    // Keep the latest wall anchor in memory so a tab switch can restore it
+    // immediately while the durable preference write finishes in the background.
+    private var rememberedQuery: Browse? = null
+    private var rememberedAnchor: PageKey? = null
 
     init {
         viewModelScope.launch {
@@ -106,6 +110,8 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         val visible = cards.getOrNull(first) ?: return
         val view = query
         val marker = if (first > 0 || anchor != null) PageKey(visible.video.sent, visible.video.rowId) else null
+        rememberedQuery = view
+        rememberedAnchor = marker
         viewModelScope.launch(Dispatchers.IO) { library.rememberView(view, marker) }
     }
 
@@ -119,7 +125,11 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         task = viewModelScope.launch {
             try {
                 val (page, marker) = withContext(Dispatchers.IO) {
-                    val marker = if (restore) library.savedAnchor(next) else null
+                    val marker = if (restore && rememberedQuery == next) {
+                        rememberedAnchor
+                    } else if (restore) {
+                        library.savedAnchor(next)
+                    } else null
                     // Include the anchor itself and resume in the existing ordering.
                     val before = marker?.inclusiveBoundary(next.oldest)
                     val partial = library.page(next, before)

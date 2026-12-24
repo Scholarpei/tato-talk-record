@@ -42,7 +42,7 @@ fun LoopPreview(vm: LibraryViewModel, video: Video, animate: Boolean) {
         owner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             val online = vm.previewNetwork == "all" || (vm.previewNetwork == "wifi" && !app.metered)
             strip = withContext(Dispatchers.IO) {
-                val target = File(app.previewDir, "v2-" + video.fileId + "-" + video.width + "x" + video.height + ".jpg")
+                val target = File(app.previewDir, "v3-" + video.fileId + "-" + video.width + "x" + video.height + ".jpg")
                 if (target.isFile) {
                     target.setLastModified(System.currentTimeMillis())
                     BitmapFactory.decodeFile(target.path)?.let { return@withContext it }
@@ -99,7 +99,7 @@ private suspend fun makeStrip(app: RecordApp, video: Video, file: File, ticket: 
         // Sample the whole clip. Fixed early timestamps only described the intro
         // and could not distinguish videos that later diverged.
         val step = if (duration > 0) (duration / FRAMES).coerceAtLeast(1) else INTERVAL_MS.toLong()
-        val width = 168
+        val width = 240
         val height = (width / video.ratio).toInt().coerceIn(90, 300)
         val sheet = Bitmap.createBitmap(width, height * FRAMES, Bitmap.Config.RGB_565)
         val canvas = Canvas(sheet)

@@ -1,4 +1,5 @@
 .gradle/
+.cache/
 .kotlin/
 .work/
 .idea/

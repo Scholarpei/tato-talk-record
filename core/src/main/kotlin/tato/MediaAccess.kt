@@ -11,7 +11,8 @@ class MediaAccess(
     val cache: RangeCache,
     private val bot: (String) -> TatoBot?,
     private val personalPoster: (Video) -> String? = { null },
-    private val personalSource: (Video) -> String? = { null }
+    private val personalSource: (Video) -> String? = { null },
+    private val personalReader: ((Video, Long, Int, ReadTicket) -> ByteArray)? = null
 ) : Closeable {
     private val prefetch = Executors.newFixedThreadPool(2)
     private val urls = ConcurrentHashMap<String, Pair<Long, String>>()
@@ -64,7 +65,11 @@ class MediaAccess(
     @Synchronized
     fun preload(queue: List<Video>, plan: List<Preload>) {
         val requested = plan.mapNotNull { spec ->
-            queue.getOrNull(spec.distance - 1)?.let { media -> media.fileId to (spec to media) }
+            val media = queue.getOrNull(spec.distance - 1) ?: return@mapNotNull null
+            if (media.account == "tato") {
+                if (spec.distance != 1) return@mapNotNull null
+                media.fileId to (spec.copy(byteLimit = PERSONAL_BLOCK) to media)
+            } else media.fileId to (spec to media)
         }.toMap()
         for (file in tasks.keys.toList()) {
             val task = tasks.getValue(file)
@@ -82,6 +87,17 @@ class MediaAccess(
             tasks[file] = ticket to prefetch.submit {
                 try {
                     val (target, url) = locate(video) ?: return@submit
+                    if (url.startsWith("tato:")) {
+                        val reader = personalReader ?: return@submit
+                        ticket.checkActive()
+                        personalPoster(target)
+                        ticket.checkActive()
+                        if (target.size <= PERSONAL_BLOCK) return@submit
+                        cache.readDirect(target, url, 0, ticket) { start, amount, task ->
+                            reader(target, start, amount, task)
+                        }
+                        return@submit
+                    }
                     if (!url.startsWith("https://")) return@submit
                     val bytes = if (target.duration > 0 && target.size > 0)
                         (target.size.toDouble() * spec.milliseconds / target.duration).toLong()

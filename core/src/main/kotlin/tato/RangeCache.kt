@@ -14,14 +14,15 @@ import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import okhttp3.Call
 import okhttp3.OkHttpClient
 import okhttp3.Request
 
 const val BLOCK = 256 * 1024
-/** Tato's upload.getFile caps one chunk at 256 KiB minus the protocol envelope. */
-const val PERSONAL_BLOCK = 262_096
+/** Tato media offsets must stay on the 4096-byte upload.getFile boundary. */
+const val PERSONAL_BLOCK = BLOCK
 const val MAX_DOWNLOAD_LANES = 64
 private const val FORMAT = 0x54415434
 
@@ -33,6 +34,36 @@ class SourceChanged : IOException("媒体已更换，请刷新目录")
 
 class ReadTicket(val budget: Long = Long.MAX_VALUE) {
     private val used = AtomicLong()
+    internal var window: AdaptiveWindow? = null
+    private val active = AtomicInteger()
+    private val peak = AtomicInteger()
+    private val bytes = AtomicLong()
+    val activeLanes get() = active.get()
+    val peakLanes get() = peak.get()
+    val networkBytes get() = bytes.get()
+
+    // Account only for the worker doing I/O. Cache hits and consumers of
+    // another worker's transfer must not grow the window or inflate speed.
+    internal fun transfer(task: ReadTicket, fetch: () -> Chunk): Chunk {
+        task.checkActive()
+        val limiter = window
+        limiter?.acquire()
+        val lanes = active.incrementAndGet()
+        try {
+            task.checkActive()
+            peak.updateAndGet { maxOf(it, lanes) }
+            val chunk = fetch()
+            bytes.addAndGet(chunk.bytes.size.toLong())
+            if (!task.cancelled && !cancelled) limiter?.succeeded()
+            return chunk
+        } catch (error: IOException) {
+            if (!task.cancelled && !cancelled) limiter?.failed()
+            throw error
+        } finally {
+            active.decrementAndGet()
+            limiter?.release()
+        }
+    }
     @Volatile var cancelled = false
         private set
 
@@ -53,6 +84,7 @@ class RangeCache(
     private val http: OkHttpClient = network
 ) : Closeable {
     private class Transfer {
+        val ticket = ReadTicket()
         val result = CompletableFuture<Chunk>()
         var readers = 0
         var call: Call? = null
@@ -222,7 +254,7 @@ class RangeCache(
                 inflight[key] = created
                 pool.execute {
                     try {
-                        val chunk = download(video, address, start, amount, created)
+                        val chunk = ticket.transfer(created.ticket) { download(video, address, start, amount, created) }
                         save(file, chunk, epoch)
                         created.result.complete(chunk)
                     } catch (error: Exception) {
@@ -253,6 +285,7 @@ class RangeCache(
                 task.readers--
                 if (task.readers == 0 && !task.result.isDone) {
                     inflight.remove(key, task)
+                    task.ticket.cancel()
                     task.call?.cancel()
                 }
             }
@@ -294,9 +327,13 @@ class RangeCache(
                 inflight[key] = created
                 pool.execute {
                     try {
-                        val bytes = fetch(start, amount.toInt(), ticket)
-                        if (bytes.size.toLong() != amount) throw IOException("个人来源返回的视频块长度不符")
-                        val chunk = Chunk(start, video.size, bytes, "direct:" + address + ":" + video.version)
+                        val chunk = ticket.transfer(created.ticket) {
+                            val bytes = fetch(start, amount.toInt(), created.ticket)
+                            if (bytes.size.toLong() != amount) throw IOException("个人来源返回的视频块长度不符")
+                            received.addAndGet(amount)
+                            Chunk(start, video.size, bytes, "direct:" + address + ":" + video.version)
+                        }
+                        created.ticket.checkActive()
                         save(file, chunk, epoch)
                         created.result.complete(chunk)
                     } catch (error: Exception) {
@@ -325,7 +362,10 @@ class RangeCache(
         } finally {
             synchronized(inflight) {
                 task.readers--
-                if (task.readers == 0 && !task.result.isDone) inflight.remove(key, task)
+                if (task.readers == 0 && !task.result.isDone) {
+                    inflight.remove(key, task)
+                    task.ticket.cancel()
+                }
             }
         }
     }
@@ -376,6 +416,7 @@ class RangeCache(
     override fun close() {
         synchronized(inflight) {
             inflight.values.forEach {
+                it.ticket.cancel()
                 it.call?.cancel()
                 it.result.completeExceptionally(InterruptedIOException())
             }

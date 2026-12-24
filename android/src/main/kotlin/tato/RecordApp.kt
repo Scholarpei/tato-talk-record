@@ -69,7 +69,8 @@ class RecordApp : Application() {
             ),
             { account -> secrets.read(account)?.let { TatoBot(it) } },
             { video -> tatoMedia.poster(video) },
-            { video -> tatoMedia.source(video) }
+            { video -> tatoMedia.source(video) },
+            tatoMedia::readBlock
         )
     }
     val bridge by lazy {

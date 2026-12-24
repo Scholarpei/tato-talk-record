@@ -161,6 +161,18 @@ internal fun Sql.candidates(limit: Int): List<Candidate> {
         add(first.first, second.first, "关键帧相似 $matches/${shared.size}$suffix", 60 + matches * 5)
     }
 
+    // Show the original attachment even if it no longer has an active wall card.
+    for ((current, previous, cluster) in rows(
+        """SELECT c.file,p.video,f.cluster FROM clips p
+           JOIN clips c ON c.origin=p.origin AND c.active=1
+           JOIN files f ON f.id=p.file
+           WHERE p.active=0 AND p.file<>c.file AND json_extract(p.video,'$.account')='tato'"""
+    ) { Triple(getText(0), format.decodeFromString<Video>(getText(1)), getText(2)) }) {
+        videos.putIfAbsent(previous.fileId, previous)
+        clusters[previous.fileId] = cluster
+        add(current, previous.fileId, "同一消息和附件位置出现不同版本", 95)
+    }
+
     return evidence.entries
         .filter { it.key !in suppressed }
         .mapNotNull { (key, proof) ->

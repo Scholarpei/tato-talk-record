@@ -1,0 +1,245 @@
+package tato
+
+import android.content.Intent
+import android.os.Looper
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.*
+import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.lifecycle.ViewModelProvider
+import kotlin.test.assertEquals
+import kotlin.test.assertTrue
+import org.junit.After
+import org.junit.Before
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], qualifiers = "w411dp-h891dp")
+class RecordUiTest {
+    @get:Rule
+    val ui = createAndroidComposeRule<MainActivity>()
+
+    private val app get() = ui.activity.application as RecordApp
+    private val model get() = ViewModelProvider(ui.activity)[LibraryViewModel::class.java]
+    private val coast = Video("test", "A", "甲群", "101", 400, caption = "海岸", mediaId = "X", duration = 60_000)
+    private val forest = Video("test", "B", "乙群", "101", 100, caption = "森林", mediaId = "Y", duration = 60_001)
+
+    private fun visible(text: String): SemanticsNodeInteraction {
+        val node = ui.onNodeWithText(text)
+        ui.waitUntil(5_000) { node.isDisplayed() }
+        return node.assertIsDisplayed()
+    }
+
+    // Modal sheets are separate windows. Dispatch to their own accessibility nodes.
+    private fun choose(label: String) = ui.onNodeWithText(label)
+        .performScrollTo().assertIsDisplayed().performSemanticsAction(SemanticsActions.OnClick)
+
+    @Before
+    fun awaitEmptyLibrary() {
+        assertTrue(model.app === app, "ViewModel retained an earlier Application")
+        visible("添加你的第一组视频")
+    }
+
+    @After
+    fun closeLibrary() {
+        val library = app.library
+        val store = ui.activity.viewModelStore
+        ui.activityRule.scenario.close()
+        store.clear()
+        shadowOf(Looper.getMainLooper()).idle()
+        library.close()
+    }
+
+    // F1: four messages across two chats, two distinct videos. No media URLs.
+    private fun loadCatalog() {
+        val messages = listOf(
+            coast,
+            coast.copy(message = "102", sent = 300, caption = "海岸转发"),
+            coast.copy(chat = "B", chatName = "乙群", message = "202", sent = 200, caption = "海岸转载"),
+            forest
+        )
+        assertEquals(4, app.library.ingest(messages.map { Item(it) }))
+        ui.onNodeWithContentDescription("刷新").performClick()
+        visible("海岸")
+        visible("森林")
+    }
+
+    @Test
+    fun emptyLibraryOpensSourcePicker() {
+        ui.onNodeWithText("选择来源").performClick()
+        visible("选择历史目录")
+        visible("选择设备上的视频")
+        ui.onNodeWithText("验证并连接").assertIsNotEnabled()
+    }
+
+    @Test
+    fun chatShowsOriginalMessagesWhileWallGroupsSources() {
+        loadCatalog()
+        visible("3 来源")
+        ui.onNodeWithText("海岸转发").assertDoesNotExist()
+        visible("对话").performClick()
+        visible("甲群").performClick()
+        visible("海岸转发")
+        visible("海岸")
+        ui.onNodeWithText("森林").assertDoesNotExist()
+    }
+
+    @Test
+    fun searchAndCloseRestoreBothCards() {
+        loadCatalog()
+        ui.onNodeWithContentDescription("搜索").performClick()
+        ui.onNode(hasSetTextAction()).performTextInput("森")
+        ui.mainClock.advanceTimeBy(300)
+        ui.waitUntil(5_000) { !ui.onNodeWithText("海岸").isDisplayed() }
+        visible("森林")
+        ui.onNodeWithContentDescription("关闭搜索").performClick()
+        visible("海岸")
+        visible("森林")
+    }
+
+    @Test
+    fun durationFilterIncludesExactlyOneMinuteAndClears() {
+        loadCatalog()
+        ui.onNodeWithContentDescription("筛选").performClick()
+        choose("1 分钟内").assertIsSelected()
+        choose("应用筛选")
+        ui.waitUntil(5_000) { !ui.onNodeWithText("森林").isDisplayed() }
+        visible("海岸")
+        ui.onNodeWithContentDescription("筛选").performClick()
+        choose("清除筛选")
+        visible("森林")
+    }
+
+    @Test
+    fun longPressMarksAllCopiesWatched() {
+        loadCatalog()
+        visible("海岸").performTouchInput { longClick() }
+        choose("标为已看")
+        ui.waitUntil(5_000) { ui.onNodeWithContentDescription("已看").isDisplayed() }
+        visible("未看").performClick()
+        ui.waitUntil(5_000) { !ui.onNodeWithText("海岸").isDisplayed() }
+        visible("森林")
+        assertEquals(listOf(0, 1), app.library.dialogs().map { it.fresh })
+    }
+
+    @Test
+    fun doubleTapSavesCardAndLeavingFavoritesRestoresFilter() {
+        loadCatalog()
+        visible("森林").performTouchInput { doubleClick() }
+        ui.waitUntil(5_000) { ui.onNodeWithContentDescription("已收藏").isDisplayed() }
+        visible("已看").performClick()
+        visible("没有匹配的视频")
+        visible("收藏").performClick()
+        visible("森林")
+        ui.onNodeWithText("海岸").assertDoesNotExist()
+        visible("视频库").performClick()
+        visible("没有匹配的视频")
+    }
+
+    @Test
+    fun missingSourceCanSkipToNextCardAndReturnToWall() {
+        loadCatalog()
+        visible("海岸").performTouchInput { click() }
+        ui.mainClock.advanceTimeBy(400)
+        visible("此设备缺少该视频的播放来源")
+        visible("1 / 2")
+        visible("下一条").performClick()
+        visible("2 / 2")
+        visible("乙群")
+        ui.onNodeWithContentDescription("返回").performClick()
+        visible("海岸")
+        visible("森林")
+        assertTrue(app.library.page().items.none { it.watched })
+    }
+
+    @Test
+    fun undoDislikeRestoresUnwatchedCard() {
+        loadCatalog()
+        visible("未看").performClick()
+        visible("森林").performTouchInput { longClick() }
+        ui.onNode(hasText("不感兴趣") and hasAnySibling(hasText("标为已看")))
+            .performScrollTo().assertIsDisplayed().performSemanticsAction(SemanticsActions.OnClick)
+        visible("撤销")
+        ui.onNodeWithText("森林").assertDoesNotExist()
+        visible("撤销").performClick()
+        visible("森林")
+        assertTrue(app.library.page().items.none { it.watched || it.disliked })
+    }
+
+    @Test
+    fun previewModePersistsAndKeepsWallContent() {
+        loadCatalog()
+        visible("智能预览").performClick()
+        visible("动态封面墙").performClick()
+        ui.waitUntil(5_000) { app.library.setting("preview") == "MOTION" }
+        ui.onNodeWithText("智能预览").assertDoesNotExist()
+        visible("动态封面墙")
+        visible("森林")
+    }
+
+    @Test
+    fun playbackSettingsValidateThresholdAndApplyConcurrency() {
+        visible("我的").performClick()
+        visible("浏览与播放").performClick()
+        try {
+            choose("4 列").assertIsSelected()
+            for (lanes in listOf(8, 32, 64)) {
+                choose("最高 $lanes 路").assertIsSelected()
+                visible("当前视频最高并发 · $lanes 路")
+                assertEquals(lanes, app.bridge.parallelism)
+                ui.waitUntil(5_000) { app.library.setting("lanes") == lanes.toString() }
+            }
+            val seconds = ui.onNode(hasSetTextAction()).performScrollTo()
+            val save = ui.onNodeWithText("完成")
+            for (invalid in listOf("", "0", "301")) {
+                seconds.performTextReplacement(invalid)
+                save.assertIsNotEnabled()
+            }
+            seconds.performTextReplacement("300")
+            save.assertIsEnabled()
+            choose("完成")
+            visible("4 列 · 有效播放 300 秒标记已看")
+            ui.waitUntil(5_000) { app.library.setting("seconds") == "300" }
+        } finally {
+            app.bridge.close()
+        }
+    }
+
+    @Test
+    fun sharedPostRequiresConfirmationBeforeIngest() {
+        ui.mainClock.autoAdvance = false
+        val share = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_TEXT, "pt://resolve?domain=sample&post=101")
+        }
+        fun send() {
+            ui.runOnIdle { model.share(share) }
+            waitForImport()
+            visible("将链接加入视频库？")
+        }
+        send()
+        visible("取消").performClick()
+        ui.mainClock.advanceTimeByFrame()
+        assertTrue(app.library.page().items.isEmpty())
+        send()
+        visible("加入视频库").performClick()
+        waitForImport()
+        ui.mainClock.autoAdvance = true
+        visible("原消息")
+        assertEquals("收到的分享", app.library.page().items.single().video.chatName)
+    }
+
+    private fun waitForImport() {
+        // Let IO complete before Compose tries to idle the animated progress dialog.
+        val vm = model
+        ui.waitUntil(5_000) {
+            shadowOf(Looper.getMainLooper()).idle()
+            vm.busy.isEmpty()
+        }
+        ui.mainClock.advanceTimeBy(100)
+    }
+}

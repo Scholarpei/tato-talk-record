@@ -6,7 +6,7 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime};
 
 use grammers_crypto::DequeBuffer;
 use grammers_mtproto::mtp::{Deserialization, Mtp, Plain};
@@ -48,10 +48,22 @@ const TATO_APP_VERSION: &str = "3.03.200105 (30033)";
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(18);
 
 static SERIAL: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
+static HOME_INIT: std::sync::Once = std::sync::Once::new();
 static PENDING: Lazy<Mutex<Option<PendingLogin>>> = Lazy::new(|| Mutex::new(None));
 static CLIENT: Lazy<Mutex<ClientProfile>> = Lazy::new(|| Mutex::new(ClientProfile::default()));
 static DIALOGS: Lazy<Mutex<HashMap<String, CachedDialog>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
+
+// RangeCache rotates worker threads even at low concurrency. Lend an idle
+// socket to a single reader at a time, without holding a lock during RPCs.
+#[derive(Default)]
+struct MediaPool {
+    idle: Vec<(Instant, PotatoConnection)>,
+    session: Option<(PathBuf, String, SystemTime)>,
+    registry: Option<HashMap<String, StoredMedia>>,
+}
+
+static MEDIA_POOL: Lazy<Mutex<MediaPool>> = Lazy::new(Mutex::default);
 
 #[derive(Clone)]
 struct PendingLogin {
@@ -93,6 +105,8 @@ struct PhotoPart {
     volume_id: i64,
     local_id: i32,
     secret: i64,
+    #[serde(default)]
+    size: u32,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -478,6 +492,10 @@ fn fetch_history_inner(
         });
     }
     save_media_registry(config_dir, &media_registry)?;
+    MEDIA_POOL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .registry = None;
     Ok(HistoryResponse {
         ok: true,
         status: "history",
@@ -613,6 +631,7 @@ fn parse_photo_part(reader: &mut TLReader) -> Option<PhotoPart> {
                 volume_id,
                 local_id,
                 secret,
+                size: 0,
             })
         }
         0x4407_1204 => {
@@ -625,6 +644,7 @@ fn parse_photo_part(reader: &mut TLReader) -> Option<PhotoPart> {
                 volume_id,
                 local_id,
                 secret,
+                size: 0,
             })
         }
         _ => None,
@@ -661,14 +681,16 @@ fn document_thumbnail(media: &[u8]) -> Option<PhotoPart> {
                     return None;
                 }
                 let area = width * height;
-                let rank = if area >= 90 * 90 && area <= 320 * 320 {
-                    2_000_000_000 - area
-                } else if area < 90 * 90 {
-                    area
+                // Tato stores several thumbnail sizes in the document. The
+                // former ranking always preferred the 320px preview even when
+                // a sharper size was available. Prefer the largest bounded
+                // preview, and only fall back to a larger one when necessary.
+                let rank = if area <= 1280 * 1280 {
+                    1_000_000_000u64 + area
                 } else {
-                    1_000_000_000 - area
+                    area
                 };
-                Some((rank, part))
+                Some((rank, PhotoPart { size, ..part }))
             })();
             if let Some((rank, part)) = parsed {
                 if best.as_ref().map_or(true, |(current, _)| rank > *current) {
@@ -750,17 +772,35 @@ fn fetch_photo(
     output_path: &Path,
 ) -> Result<(), String> {
     let mut connection = connect(config_dir, endpoint)?;
-    let mut query = TLWriter::new();
-    query.ctor(schema::find_ctor("upload.getFile").ok_or("UPLOAD_UNAVAILABLE")?);
-    query.ctor(0x1463_7196);
-    query.long(photo.volume_id);
-    query.int(photo.local_id);
-    query.long(photo.secret);
-    query.int(0);
-    query.int(262_144);
     let client = current_client();
-    let response = invoke_tato(&mut connection, query.build(), &client)?;
-    let bytes = upload_bytes(&response)?;
+    let expected = photo.size as usize;
+    let mut offset = 0usize;
+    let mut bytes = Vec::with_capacity(expected.max(262_144));
+    loop {
+        let mut query = TLWriter::new();
+        query.ctor(schema::find_ctor("upload.getFile").ok_or("UPLOAD_UNAVAILABLE")?);
+        query.ctor(0x1463_7196);
+        query.long(photo.volume_id);
+        query.int(photo.local_id);
+        query.long(photo.secret);
+        query.int(offset as i32);
+        query.int(262_144);
+        let response = invoke_tato(&mut connection, query.build(), &client)?;
+        let part = upload_bytes(&response)?;
+        if part.is_empty() {
+            return Err("PHOTO_EMPTY".into());
+        }
+        let take = if expected == 0 {
+            part.len()
+        } else {
+            part.len().min(expected.saturating_sub(bytes.len()))
+        };
+        bytes.extend_from_slice(&part[..take]);
+        if expected == 0 || bytes.len() >= expected || part.len() < 262_144 {
+            break;
+        }
+        offset = bytes.len();
+    }
     if let Some(parent) = output_path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("PHOTO_IO:{e}"))?;
     }
@@ -823,21 +863,42 @@ fn read_media_range(
     if length <= 0 {
         return Err("MEDIA_RANGE_INVALID".into());
     }
-    let registry = load_media_registry(config_dir);
-    let media = registry
-        .get(media_id)
-        .ok_or_else(|| "MEDIA_NOT_INDEXED".to_string())?;
+    if offset % 4096 != 0 {
+        return Err("MEDIA_RANGE_OFFSET_UNALIGNED".into());
+    }
     let document_id = media_id
         .strip_prefix("tato-doc-")
         .and_then(|value| value.parse::<u64>().ok())
         .ok_or_else(|| "MEDIA_ID_INVALID".to_string())?;
-    let mut connection = connect(config_dir, endpoint)?;
+    let modified = fs::metadata(config_dir.join("authkey.bin"))
+        .and_then(|m| m.modified())
+        .map_err(|_| "SESSION_MISSING".to_string())?;
+    let session = (config_dir.to_owned(), endpoint.to_owned(), modified);
+    let (media, idle) = {
+        let mut pool = MEDIA_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.session.as_ref() != Some(&session) {
+            *pool = MediaPool::default();
+            pool.session = Some(session.clone());
+        }
+        let media = pool
+            .registry
+            .get_or_insert_with(|| load_media_registry(config_dir))
+            .get(media_id)
+            .cloned()
+            .ok_or_else(|| "MEDIA_NOT_INDEXED".to_string())?;
+        pool.idle
+            .retain(|(time, _)| time.elapsed() < Duration::from_secs(25));
+        (media, pool.idle.pop())
+    };
+    let mut reused = idle.is_some();
+    let mut connection = match idle {
+        Some((_, connection)) => connection,
+        None => connect(config_dir, endpoint)?,
+    };
     let client = current_client();
     let wanted = length as usize;
     let mut output = Vec::with_capacity(wanted);
 
-    // upload.getFile may ignore a smaller requested length or return a short
-    // prefix. Always turn that into the exact byte range promised to Kotlin.
     while output.len() < wanted {
         let remaining = wanted - output.len();
         let request_offset = offset
@@ -851,7 +912,15 @@ fn read_media_range(
         query.int(media.version);
         query.int(request_offset as i32);
         query.int(remaining.min(262_144) as i32);
-        let response = invoke_tato(&mut connection, query.build(), &client)?;
+        let response = match invoke_tato(&mut connection, query.build(), &client) {
+            Ok(response) => response,
+            Err(error) if reused && error == "NETWORK_OR_PROTOCOL" => {
+                reused = false;
+                connection = connect(config_dir, endpoint)?;
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         let bytes = upload_bytes(&response)?;
         if bytes.is_empty() {
             return Err("MEDIA_RANGE_EMPTY".into());
@@ -859,7 +928,20 @@ fn read_media_range(
         let take = remaining.min(bytes.len());
         output.extend_from_slice(&bytes[..take]);
     }
+    connection.drain_updates();
+    let mut pool = MEDIA_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    if pool.session.as_ref() == Some(&session) && pool.idle.len() < 64 {
+        pool.idle.push((Instant::now(), connection));
+    }
     Ok(output)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_tato_NativeTatoSource_resetMediaPool(
+    _env: JNIEnv<'_>,
+    _this: JObject<'_>,
+) {
+    *MEDIA_POOL.lock().unwrap_or_else(|e| e.into_inner()) = MediaPool::default();
 }
 
 fn send_email_code_inner(
@@ -1036,7 +1118,7 @@ fn connect(config_dir: &Path, endpoint: &str) -> Result<PotatoConnection, String
     if fs::metadata(&auth_key).map(|m| m.len()).unwrap_or(0) != 256 {
         return Err("SESSION_MISSING".into());
     }
-    std::env::set_var("TATOTALK_HOME", config_dir);
+    HOME_INIT.call_once(|| std::env::set_var("TATOTALK_HOME", config_dir));
     PotatoConnection::new_at(None, DEFAULT_TIMEOUT.as_secs(), Some(endpoint)).map_err(map_rpc_error)
 }
 
@@ -1446,5 +1528,6 @@ mod tests {
         let thumbnail = document_thumbnail(&document.build()).unwrap();
         assert_eq!(thumbnail.volume_id, 55);
         assert_eq!(thumbnail.local_id, 66);
+        assert_eq!(thumbnail.size, 2048);
     }
 }

@@ -3,6 +3,7 @@ package tato
 import java.io.File
 import java.io.IOException
 import java.nio.file.Files
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -104,6 +105,7 @@ class RangeTest {
         val source = video.copy(account = "tato", mediaId = "tato-doc-1", size = bytes.size.toLong())
         val fetches = AtomicInteger()
         Bridge(cache) { _, _, offset, amount, _ ->
+            assertEquals(0, offset % 4096, "Tato upload offsets must be 4096-byte aligned")
             fetches.incrementAndGet()
             bytes.copyOfRange(offset.toInt(), offset.toInt() + amount)
         }.use { bridge ->
@@ -113,6 +115,8 @@ class RangeTest {
                     assertEquals(206, response.code)
                     assertEquals(500, response.body!!.bytes().size)
                 } }
+                assertEquals(1, lease.ticket.peakLanes)
+                assertEquals(bytes.size.toLong(), lease.ticket.networkBytes)
             }
         }
         assertEquals(1, fetches.get())
@@ -128,6 +132,8 @@ class RangeTest {
                         assertEquals(206, response.code)
                         assertEquals(500, response.body!!.bytes().size)
                     }
+                    assertEquals(0, lease.ticket.peakLanes)
+                    assertEquals(0L, lease.ticket.networkBytes)
                 }
             }
         }
@@ -138,6 +144,7 @@ class RangeTest {
         val source = video.copy(account = "tato", mediaId = "tato-doc-2", size = bytes.size.toLong())
         val fetches = AtomicInteger()
         Bridge(cache) { _, _, offset, amount, _ ->
+            assertEquals(0, offset % 4096, "Tato upload offsets must be 4096-byte aligned")
             fetches.incrementAndGet()
             bytes.copyOfRange(offset.toInt(), offset.toInt() + amount)
         }.use { bridge ->
@@ -151,6 +158,40 @@ class RangeTest {
             }
         }
         assertEquals(4, fetches.get())
+    }
+
+    @Test fun personalBlockOffsetsStayUploadAligned() {
+        assertEquals(0, PERSONAL_BLOCK % 4096)
+        assertEquals(BLOCK, PERSONAL_BLOCK)
+    }
+
+    @Test fun personalSeekStartsInParallelAndCountsOnlyNetworkBytes() {
+        val source = video.copy(account = "tato", mediaId = "tato-doc-3")
+        val start = PERSONAL_BLOCK * 2400L
+        val started = CountDownLatch(3)
+        val fetches = AtomicInteger()
+        Bridge(cache) { _, _, offset, amount, _ ->
+            fetches.incrementAndGet()
+            started.countDown()
+            if (!started.await(2, TimeUnit.SECONDS)) throw IOException("Serialized startup")
+            ByteArray(amount) { ((offset + it) % 251).toByte() }
+        }.use { bridge ->
+            bridge.parallelism = 3
+            bridge.lease(source, "tato:tato-doc-3").use { lease ->
+                val end = start + 2 * PERSONAL_BLOCK + 37
+                val request = Request.Builder().url(lease.url).header("Range", "bytes=${start + 7}-$end").build()
+                network.newCall(request).execute().use { response ->
+                    assertEquals(206, response.code)
+                    val data = response.body!!.bytes()
+                    assertEquals(2 * PERSONAL_BLOCK + 31, data.size)
+                    assertTrue(data.indices.all { data[it] == ((start + 7 + it) % 251).toByte() })
+                }
+                assertEquals(3, fetches.get())
+                assertEquals(3, lease.ticket.peakLanes)
+                assertEquals(0, lease.ticket.activeLanes)
+                assertEquals(3L * PERSONAL_BLOCK, cache.received.get())
+            }
+        }
     }
 
     @Test fun persistedPersonalBlocksKeepPerVideoValidatorIdentity() {

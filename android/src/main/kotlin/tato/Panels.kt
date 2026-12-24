@@ -368,7 +368,7 @@ fun PlaybackSettings(vm: LibraryViewModel, close: () -> Unit) {
             onValueChangeFinished = { vm.save("lanes", lanes.toString()) },
             modifier = Modifier.fillMaxWidth()
         )
-        Description("可配置 1–64 路。播放从 1 路慢启动到上限，失败时减半；卡顿时优先保留当前片的请求。")
+        Description("非计量网络播放大视频时，首批最多 32 路，随后按下载结果调整。播放器顶部显示实时路数和网速，缓冲充足时会暂停下载。")
         OutlinedTextField(seconds, { seconds = it.filter(Char::isDigit).take(3) }, label = { Text("有效播放秒数 · 1 到 300") },
             modifier = Modifier.fillMaxWidth(), singleLine = true)
         Description("短于门槛的视频观看 80% 后记为已看。瀑布墙预览不计时。")

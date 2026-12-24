@@ -34,9 +34,8 @@ fun dateLabel(time: Long): String = if (time == 0L) "未知日期" else
 
 @OptIn(ExperimentalFoundationApi::class, ExperimentalMaterial3Api::class)
 @Composable
-fun Wall(vm: LibraryViewModel, saved: Boolean, covered: Boolean, open: (String) -> Unit) {
+fun Wall(vm: LibraryViewModel, grid: LazyStaggeredGridState, saved: Boolean, covered: Boolean, open: (String) -> Unit) {
     val scope = rememberCoroutineScope()
-    val grid = rememberLazyStaggeredGridState()
     val query = vm.query
     val cards = vm.cards
     var menu by remember { mutableStateOf<Card?>(null) }
@@ -51,11 +50,11 @@ fun Wall(vm: LibraryViewModel, saved: Boolean, covered: Boolean, open: (String) 
     val inFront = !covered && chosen.isEmpty() && menu == null && !filterSheet && !sourceMenu &&
         vm.saving == null && !vm.manageLists && !calendar
     val isScrolling = grid.isScrollInProgress
-    val first by remember { derivedStateOf { grid.firstVisibleItemIndex } }
-    LaunchedEffect(vm.refreshId) {
-        if (vm.refreshId > 0 && cards.isNotEmpty()) {
-            val index = cards.indexOfFirst { it.video.rowId == vm.anchor?.id }.coerceAtLeast(0)
-            grid.scrollToItem(index)
+    val first by remember(grid) { derivedStateOf { grid.firstVisibleItemIndex } }
+    val latestGrid by rememberUpdatedState(grid)
+    DisposableEffect(saved, query) {
+        onDispose {
+            if (!saved && vm.query == query) vm.rememberPosition(latestGrid.firstVisibleItemIndex)
         }
     }
     LaunchedEffect(first, vm.wallReady, isScrolling, query) {
@@ -234,7 +233,7 @@ fun Wall(vm: LibraryViewModel, saved: Boolean, covered: Boolean, open: (String) 
         } else {
             LazyVerticalStaggeredGrid(
                 columns = StaggeredGridCells.Fixed(vm.columns), state = grid,
-                modifier = Modifier.fillMaxSize().pointerInput(vm.columns) {
+                modifier = Modifier.fillMaxSize().pointerInput(vm.columns, grid) {
                     awaitEachGesture {
                         awaitFirstDown(requireUnconsumed = false)
                         var scale = 1f

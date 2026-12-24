@@ -16,10 +16,11 @@ android {
         applicationId = "com.scholarpei.tatorecord"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 3
+        versionName = "0.1.2-debug"
     }
     buildFeatures { compose = true }
+    testOptions.unitTests.isIncludeAndroidResources = true
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -46,6 +47,18 @@ dependencies {
     implementation("androidx.media3:media3-ui:1.5.1")
     implementation("androidx.work:work-runtime-ktx:2.10.0")
     implementation("io.coil-kt:coil-compose:2.7.0")
+
+    testImplementation(kotlin("test-junit"))
+    testImplementation("org.robolectric:robolectric:4.14.1")
+    testImplementation("androidx.compose.ui:ui-test-junit4")
+}
+
+// Local Android tests run on the host JVM and need its SQLite native library.
+configurations.matching { it.name.endsWith("UnitTestRuntimeClasspath") }.configureEach {
+    resolutionStrategy.dependencySubstitution {
+        substitute(module("androidx.sqlite:sqlite-bundled"))
+            .using(module("androidx.sqlite:sqlite-bundled-jvm:2.5.2"))
+    }
 }
 
 tasks.register<Exec>("buildTatoSource") {
@@ -63,6 +76,7 @@ tasks.register<Exec>("buildTatoSource") {
     )
 }
 
-tasks.named("preBuild").configure {
+// Only APK/AAB packaging consumes the arm64 library. JVM tests need no NDK.
+tasks.matching { it.name.startsWith("merge") && it.name.endsWith("JniLibFolders") }.configureEach {
     dependsOn("buildTatoSource")
 }

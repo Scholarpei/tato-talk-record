@@ -53,6 +53,8 @@ internal class NativeTatoSource {
     }
 
     private external fun establishSession(configDir: String, endpoint: String): String
+    private external fun resetMediaPool()
+
     private external fun sendEmailCode(
         configDir: String,
         endpoint: String,
@@ -141,6 +143,11 @@ internal class NativeTatoSource {
         return readRange(configDir.path, ENDPOINT, mediaId, offset, length)
     }
 
+    fun releaseMedia() {
+        loaded
+        resetMediaPool()
+    }
+
     private fun call(block: () -> String): NativeSourceResult {
         loaded
         return parse(block())
@@ -200,7 +207,7 @@ class TatoLoginViewModel(application: Application) : AndroidViewModel(applicatio
         viewModelScope.launch {
             try {
                 val result = withContext(Dispatchers.IO) {
-                    if (!hasSession()) {
+                    if (!hasTransportKey()) {
                         val created = native.establish(configDir)
                         if (!created.ok) return@withContext created
                     }
@@ -258,6 +265,7 @@ class TatoLoginViewModel(application: Application) : AndroidViewModel(applicatio
                         getApplication<RecordApp>().library.set("tatoSource", "1")
                     }
                     code = ""
+                    email = ""
                     codeRequested = false
                     notice = "Tato 邮箱账号已验证，会话只保存在本机"
                     authorized = hasSession()
@@ -280,9 +288,13 @@ class TatoLoginViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun forget() {
+        getApplication<RecordApp>().media.forgetAddresses()
         File(configDir, "authkey.bin").delete()
+        native.releaseMedia()
         configDir.deleteRecursively()
         authorized = false
+        email = ""
+        delivery = ""
         codeRequested = false
         code = ""
         notice = ""
@@ -290,7 +302,10 @@ class TatoLoginViewModel(application: Application) : AndroidViewModel(applicatio
         getApplication<RecordApp>().library.set("tatoSource", "0")
     }
 
-    private fun hasSession() = File(configDir, "authkey.bin").length() == 256L
+    private fun hasTransportKey() = File(configDir, "authkey.bin").length() == 256L
+
+    private fun hasSession() = hasTransportKey() &&
+        getApplication<RecordApp>().library.setting("tatoSource") == "1"
 
     private fun message(code: String): String = when {
         code.startsWith("EMAIL_INVALID") -> "邮箱地址无法登录，请检查拼写"
@@ -314,7 +329,7 @@ fun TatoLoginSheet(openSource: () -> Unit, close: () -> Unit) {
                 androidx.compose.material3.Icon(Icons.Outlined.LockOpen, null, tint = Aqua)
                 Text("本机会话已保存", Modifier.padding(start = 10.dp), color = Aqua)
             }
-            Description("登录材料保存在应用私有目录。后续阶段会从这里读取真实对话、视频条目和缩略图。")
+            Description("退出后仍可查看本地目录、已有封面、观看记录和收藏夹。")
             if (vm.notice.isNotBlank()) Text(vm.notice, color = Aqua)
             Spacer(Modifier.height(8.dp))
             Button(onClick = openSource, modifier = Modifier.fillMaxWidth()) {

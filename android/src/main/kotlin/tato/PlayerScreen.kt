@@ -38,17 +38,31 @@ import kotlinx.coroutines.*
 import kotlin.math.abs
 
 @OptIn(UnstableApi::class)
+internal fun RecordApp.createPlayer(): ExoPlayer {
+    val buffer = DefaultLoadControl.Builder().apply {
+        if (metered) {
+            setBufferDurationsMs(7000, 35000, 800, 1800)
+            setPrioritizeTimeOverSizeThresholds(true)
+        } else {
+            setBufferDurationsMs(15000, 90000, 800, 1800)
+            setTargetBufferBytes(48 * 1024 * 1024)
+            setPrioritizeTimeOverSizeThresholds(false)
+        }
+    }.build()
+    return ExoPlayer.Builder(this).setLoadControl(buffer).build()
+}
+
+internal fun RecordApp.startupLanes(video: Video) =
+    if (!metered && video.size >= 64L * 1024 * 1024) 32 else 8
+
+@OptIn(UnstableApi::class)
 @Composable
 fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
     val context = LocalContext.current
     val activity = context as? Activity
     val owner = LocalLifecycleOwner.current
     val media = vm.app.media
-    val player = remember {
-        val buffer = DefaultLoadControl.Builder().setBufferDurationsMs(7000, 35000, 800, 1800)
-            .setPrioritizeTimeOverSizeThresholds(true).build()
-        ExoPlayer.Builder(context).setLoadControl(buffer).build()
-    }
+    val player = remember { vm.app.createPlayer() }
     var index by remember { mutableIntStateOf(queue.index) }
     var attempt by remember { mutableIntStateOf(0) }
     var help by remember { mutableStateOf<String?>(null) }
@@ -64,7 +78,9 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
     var seek by remember { mutableStateOf<Float?>(null) }
     var current by remember { mutableStateOf<WatchSession?>(null) }
     var lease by remember { mutableStateOf<Bridge.Lease?>(null) }
-    var activeLanes by remember { mutableIntStateOf(vm.app.bridge.activeParallelism) }
+    var activeLanes by remember { mutableIntStateOf(0) }
+    var peakLanes by remember { mutableIntStateOf(0) }
+    var throughput by remember { mutableStateOf("0.0") }
     var speed by remember { mutableFloatStateOf(1f) }
     var zoom by remember { mutableStateOf(false) }
     val card = vm.cards.getOrNull(index)
@@ -123,6 +139,10 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
         changing = false
         media.prioritizePlayback()
         lease?.close()
+        lease = null
+        activeLanes = 0
+        peakLanes = 0
+        throughput = "0.0"
         player.stop()
         current = null
         waiting = true
@@ -141,7 +161,9 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
         }
         val (source, address) = target
         val playable = if (address.startsWith("content:")) address else {
-            vm.app.bridge.lease(source, address).also { lease = it }.url
+            // Bound the first batch to 8 MiB on large clips, 2 MiB otherwise.
+            val startup = vm.app.startupLanes(source)
+            vm.app.bridge.lease(source, address, startupLanes = startup).also { lease = it }.url
         }
         val watch = withContext(Dispatchers.IO) { vm.library.session(video, vm.seconds * 1000L) }
         current = watch
@@ -169,6 +191,9 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
         }
         player.addListener(listener)
         try {
+            val ticket = lease?.ticket
+            var sampleStart = SystemClock.elapsedRealtime()
+            var sampleBytes = 0L
             player.setMediaItem(MediaItem.fromUri(playable), if (card.completed) 0 else card.position)
             player.prepare()
             player.setPlaybackSpeed(speed)
@@ -180,9 +205,19 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
                 delay(250)
                 time = player.currentPosition
                 bufferedUntil = player.bufferedPosition
-                activeLanes = vm.app.bridge.activeParallelism
                 if (player.duration > 0) duration = player.duration
                 val clock = SystemClock.elapsedRealtime()
+                if (ticket != null) {
+                    activeLanes = ticket.activeLanes
+                    peakLanes = ticket.peakLanes
+                    val elapsed = clock - sampleStart
+                    if (elapsed >= 1000) {
+                        val bytes = ticket.networkBytes
+                        throughput = String.format(java.util.Locale.ROOT, "%.1f", (bytes - sampleBytes) / (elapsed * 1000.0))
+                        sampleStart = clock
+                        sampleBytes = bytes
+                    }
+                }
                 if (clock - lastCacheScan >= 750) {
                     lastCacheScan = clock
                     cachedSpans = withContext(Dispatchers.IO) { vm.app.media.cache.cachedSpans(video) }
@@ -236,16 +271,19 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
                 onDragEnd = { if (abs(drag) > 65.dp.toPx()) advance(if (drag < 0) 1 else -1, drag < 0) }
             ) { _, delta -> drag += delta }
         })
-        Row(Modifier.fillMaxWidth().statusBarsPadding().background(Color.Black.copy(alpha = .36f)),
-            verticalAlignment = Alignment.CenterVertically) {
-            Tool(Icons.AutoMirrored.Outlined.ArrowBack, "返回") { leave() }
-            Text(
-                (index + 1).toString() + " / " + vm.cards.size + " · " +
-                    activeLanes + "/" + vm.app.bridge.parallelism + " 路",
-                Modifier.weight(1f)
-            )
-            TextButton(onClick = { continuous = !continuous }) { Text(if (continuous) "连续播放中" else "连续播放") }
-            Tool(Icons.Outlined.MoreVert, "更多") { expanded = true }
+        Column(Modifier.fillMaxWidth().statusBarsPadding().background(Color.Black.copy(alpha = .6f))) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Tool(Icons.AutoMirrored.Outlined.ArrowBack, "返回") { leave() }
+                Text("${index + 1} / ${vm.cards.size}", Modifier.weight(1f), color = Ink)
+                TextButton(onClick = { continuous = !continuous }) { Text(if (continuous) "连续播放中" else "连续播放") }
+                Tool(Icons.Outlined.MoreVert, "更多") { expanded = true }
+            }
+            if (lease != null) {
+                val ahead = (bufferedUntil - time).coerceAtLeast(0) / 1000
+                Text("实际 $activeLanes/${vm.app.bridge.parallelism} 路 · 峰值 $peakLanes 路 · $throughput MB/s · 缓冲 ${ahead}s",
+                    Modifier.padding(horizontal = 14.dp).padding(bottom = 8.dp),
+                    style = MaterialTheme.typography.labelMedium, color = Aqua)
+            }
         }
         if (waiting) CircularProgressIndicator(Modifier.align(Alignment.Center))
         else if (help != null) {

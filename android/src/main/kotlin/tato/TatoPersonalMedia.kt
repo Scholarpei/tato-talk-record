@@ -20,7 +20,9 @@ class TatoPersonalMedia(context: Context) {
 
     fun poster(video: Video): String? {
         if (video.account != "tato" || video.thumbId.isBlank()) return null
-        val name = digest("thumbnail-v1", video.mediaId, video.version.toString()) + ".jpg"
+        // v2 invalidates the old 320px-first cache after selecting the sharper
+        // Tato document thumbnail sizes.
+        val name = digest("thumbnail-v2", video.mediaId, video.version.toString()) + ".jpg"
         val output = File(thumbnailDir, name)
         if (output.length() == 0L) synchronized(posterLocks.computeIfAbsent(name) { Any() }) {
             if (output.length() == 0L) {
@@ -44,10 +46,11 @@ class TatoPersonalMedia(context: Context) {
         return output.takeIf { it.length() > 0L }?.path
     }
 
-    fun stillAccessible(video: Video): Boolean {
+    fun confirmedMissing(video: Video): Boolean {
         if (video.account != "tato" || video.mediaId.isBlank()) return false
         return runCatching {
-            native.probe(configDir, video.mediaId).ok
+            val result = native.probe(configDir, video.mediaId)
+            !result.ok && result.code in setOf("FILE_DELETED", "DOCUMENT_DELETED")
         }.getOrDefault(false)
     }
 

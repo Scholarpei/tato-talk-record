@@ -11,9 +11,9 @@ class DesktopStore(val folder: File) : AutoCloseable {
     init { check(folder.isDirectory || folder.mkdirs()) }
     val library = Library(File(folder,"library.sqlite").path)
     val cache = RangeCache(File(folder, "media"), 2L * 1024 * 1024 * 1024)
-    val media = MediaAccess(library, cache) { account ->
+    val media = MediaAccess(library, cache, bot = { account ->
         if (account == library.setting("bot")) read("bot")?.let { TatoBot(it) } else null
-    }
+    })
     val bridge = Bridge(cache).apply { parallelism = library.setting("lanes")?.toIntOrNull() ?: 1 }
     val thumbs = File(folder,"posters").also { it.mkdirs() }
 

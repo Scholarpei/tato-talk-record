@@ -142,17 +142,24 @@ class Library(private val path: String) : AutoCloseable {
         val raw = format.encodeToString(v)
         val current = db.string("SELECT video FROM clips WHERE origin=? AND active=1", v.origin)
         if (current == raw) return false
+        var active = true
         if (current != null) {
             val old = format.decodeFromString<Video>(current)
-            if (old.edited > v.edited || old.edited == v.edited && old.version > v.version) return false
+            active = old.edited < v.edited || old.edited == v.edited && old.version <= v.version
             // A same-version stale page cannot resurrect a tombstone. Tie-break same-second edits.
             if (old.edited == v.edited && old.version == v.version) {
                 if (old.unavailable && !v.unavailable) return false
-                if (old.unavailable == v.unavailable && raw <= current) return false
+                if (old.unavailable == v.unavailable && raw <= current) active = false
             }
-            db.exec("UPDATE clips SET active=0 WHERE origin=? AND active=1", v.origin)
+            if (active) {
+                db.exec("UPDATE clips SET active=0 WHERE origin=? AND active=1", v.origin)
+            } else {
+                // An older attachment can arrive after its replacement on an overlapping page.
+                if (v.account != "tato" || v.unavailable || old.fileId == v.fileId ||
+                    db.number("SELECT 1 FROM clips WHERE id=?", v.rowId) != 0L) return false
+            }
         }
-        db.exec(
+        if (active) db.exec(
             """INSERT INTO dialogs VALUES(?,?,?) ON CONFLICT(id) DO UPDATE
                SET title=excluded.title, updated=excluded.updated WHERE excluded.updated>=updated""",
             v.dialogId, v.chatName, v.edited
@@ -160,9 +167,9 @@ class Library(private val path: String) : AutoCloseable {
         db.exec("INSERT OR IGNORE INTO files VALUES(?,?)", v.fileId, v.fileId)
         val text = listOf(v.caption, v.fileName, v.chatName, v.sender).joinToString(" ").lowercase()
         db.exec(
-            "INSERT OR REPLACE INTO clips VALUES(?,?,?,?,?,?,?,?,?,?,1,?,?)",
+            "INSERT OR REPLACE INTO clips VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
             v.rowId, v.origin, v.fileId, v.dialogId, v.sent, v.edited, v.version,
-            v.duration, v.size, v.unavailable, text, raw
+            v.duration, v.size, v.unavailable, active, text, raw
         )
         return true
     }

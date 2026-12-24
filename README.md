@@ -23,6 +23,24 @@
 
 视频地址及封面地址只存在导入设备。跨端同步目录后，在新设备连接对应来源或重新导入同一份有地址的目录即可关联本地播放地址。
 
+## 本地回归测试
+
+在 Windows PowerShell 运行 [测试脚本](tools/test.ps1)。日常改动直接跑第一行，调试某个页面可按方法名筛选。
+
+~~~powershell
+./tools/test.ps1
+./tools/test.ps1 -Suite UI
+./tools/test.ps1 -Suite UI -Test '*playbackSettings*'
+./tools/test.ps1 -Suite Core
+./tools/test.ps1 -Suite All
+~~~
+
+默认运行核心库和 Android UI。UI 测试用 Robolectric 在 JVM 内启动 MainActivity，使用独立 SQLite 库和合成消息，覆盖搜索、筛选、跨群去重、收藏、长按与撤销、分享确认、预览、播放设置和缺源切换。需要 JDK 21、Android SDK Platform 35 和 Build-Tools 35.0.1，首次运行联网下载依赖。无需手机、模拟器、账号或 APK 安装。仅跑 Core 可省去 Android SDK。
+
+All 还会用 Rust 工具链构建本地同步服务，启用双客户端联调，并运行服务端、来源模块和桌面端测试。脚本强制重跑所选测试，复用编译缓存。失败时返回非零退出码。Gradle 报告分别位于 `android/build/reports/tests/testDebugUnitTest/index.html`、`core/build/reports/tests/test/index.html` 和 `desktop/build/reports/tests/test/index.html`。
+
+播放器用例检查缺少播放来源时的提示、切换下一条和观看状态。硬件解码、实际网络吞吐与发热仍需真机验收。
+
 ## 构建
 
 使用 JDK 21，目标字节码 17。Android 需要 SDK Platform 35、Build-Tools 35.0.1 和 NDK `27.0.12077973`，设置 ANDROID_HOME 或在未提交的 local.properties 指定 sdk.dir。Android 个人来源模块还会在 Gradle 构建时调用 `cargo ndk`，因此需要 Rust 的 `aarch64-linux-android` 目标和安装好的 `cargo-ndk`。桌面构建不需要 NDK。

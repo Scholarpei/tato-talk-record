@@ -10,6 +10,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.staggeredgrid.rememberLazyStaggeredGridState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
@@ -21,6 +22,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.ViewModelProvider
 
 val Base = Color(0xFF10151F)
 val Layer = Color(0xFF1C2636)
@@ -36,7 +38,9 @@ val Night = darkColorScheme(
 )
 
 class MainActivity : ComponentActivity() {
-    private val model by viewModels<LibraryViewModel>()
+    private val model by viewModels<LibraryViewModel> {
+        ViewModelProvider.AndroidViewModelFactory(application)
+    }
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge(
@@ -83,6 +87,14 @@ fun RecordRoot(vm: LibraryViewModel) {
     val snack = remember { SnackbarHostState() }
     var previous by remember { mutableStateOf(Browse()) }
     val play = vm.playback
+    // Keep every column's scroll offset while another tab replaces the wall.
+    // Only a new query or an explicit position reset creates a new grid.
+    val grid = key(vm.refreshId) {
+        val initialIndex = remember {
+            vm.anchor?.let { marker -> vm.cards.indexOfFirst { it.video.rowId == marker.id } } ?: 0
+        }
+        rememberLazyStaggeredGridState(initialFirstVisibleItemIndex = initialIndex.coerceAtLeast(0))
+    }
     LaunchedEffect(Unit) {
         vm.messages.collect { message ->
             snack.currentSnackbarData?.dismiss()
@@ -98,7 +110,7 @@ fun RecordRoot(vm: LibraryViewModel) {
     }
 
     BackHandler(section != Section.WALL && play == null) {
-        if (section == Section.SAVED) vm.reload(previous, true)
+        if (section == Section.SAVED) vm.reload(previous, true, restore = true)
         section = Section.WALL
     }
     Box(Modifier.fillMaxSize().background(Base)) {
@@ -112,13 +124,13 @@ fun RecordRoot(vm: LibraryViewModel) {
                             icon = { Icon(item.icon, null) }, label = { Text(item.label) },
                             colors = NavigationBarItemDefaults.colors(selectedTextColor = Aqua, indicatorColor = Layer),
                             onClick = {
-                                if (item == Section.SAVED && section != Section.SAVED) {
+                                if (item == section) return@NavigationBarItem
+                                if (item == Section.SAVED) {
+                                    if (section == Section.WALL) vm.rememberPosition(grid.firstVisibleItemIndex)
                                     previous = vm.query
                                     vm.reload(Browse(Filter.FAVORITE), true)
-                                } else if (item != Section.SAVED && section == Section.SAVED) {
-                                    vm.reload(previous, true)
-                                } else if (item == Section.WALL && section == Section.WALL) {
-                                    vm.reload(vm.query, true)
+                                } else if (section == Section.SAVED) {
+                                    vm.reload(previous, true, restore = true)
                                 }
                                 section = item
                             }
@@ -129,7 +141,7 @@ fun RecordRoot(vm: LibraryViewModel) {
         ) { insets ->
             Box(Modifier.fillMaxSize().padding(insets)) {
                 when (section) {
-                    Section.WALL, Section.SAVED -> Wall(vm, section == Section.SAVED,
+                    Section.WALL, Section.SAVED -> Wall(vm, grid, section == Section.SAVED,
                         covered = play != null || sheet.isNotEmpty() || vm.preview != null,
                         open = { sheet = it })
                     Section.CHATS -> DialogsScreen(vm, ::goWall) { sheet = "source" }
