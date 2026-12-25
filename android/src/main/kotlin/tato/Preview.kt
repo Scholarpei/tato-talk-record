@@ -21,7 +21,10 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 
-private const val FRAMES = 14
+// Six samples still cover the whole clip while keeping a long video from occupying one of the
+// two wall decoders for tens of seconds before the first visible animation can be shown.
+private const val FRAMES = 6
+private const val PREVIEW_VERSION = "v4"
 private const val INTERVAL_MS = 150
 private const val COVER_HASH_LIMIT = 8L * 1024 * 1024
 internal const val WALL_DECODERS = 2
@@ -47,28 +50,41 @@ fun LoopPreview(vm: LibraryViewModel, video: Video, animate: Boolean) {
             strip = withContext(Dispatchers.IO) {
                 fun coverHashReady() = video.size > 0 && video.size <= COVER_HASH_LIMIT &&
                     app.media.cache.covers(video)
-                val target = File(app.previewDir, "v3-" + video.fileId + "-" + video.width + "x" + video.height + ".jpg")
+                val target = File(app.previewDir, PREVIEW_VERSION + "-" + video.fileId + "-" + video.width + "x" + video.height + ".jpg")
                 if (target.isFile) {
                     target.setLastModified(System.currentTimeMillis())
                     BitmapFactory.decodeFile(target.path)?.let { return@withContext it }
                     target.delete()
                 }
-                if (!online && app.library.item(video.rowId)?.url?.startsWith("content:") != true) return@withContext null
+                // A watched video can be fully present in the range cache even when the
+                // current network is metered or unavailable.  Do not reject that local
+                // source before locate() gets a chance to serve it through the bridge.
+                val local = app.media.cache.covers(video)
+                val contentUri = app.library.item(video.rowId)?.url?.startsWith("content:") == true
+                if (!online && !local && !contentUri) {
+                    TatoDiagnostics.info("preview", "skip ${video.fileId.take(8)}: offline and no local source")
+                    return@withContext null
+                }
                 previewDecoders.withPermit {
                     ensureActive()
                     if (!synchronized(generating) { generating.add(video.fileId) }) return@withPermit null
+                    val started = android.os.SystemClock.elapsedRealtime()
+                    TatoDiagnostics.info("preview", "filmstrip start file=${video.fileId.take(8)}")
                     try {
                         val ticket = app.media.previewTicket(online)
                         try {
                             makeStrip(app, video, target, ticket).also { sheet ->
                                 coverHash = sheet != null && coverHashReady()
+                                TatoDiagnostics.info("preview", "filmstrip ${if (sheet == null) "failed" else "ready"} " +
+                                    "file=${video.fileId.take(8)} elapsed=${android.os.SystemClock.elapsedRealtime() - started}ms")
                             }
                         } finally {
                             app.media.finishPreview(ticket)
                         }
                     } catch (e: CancellationException) {
                         throw e
-                    } catch (_: Exception) {
+                    } catch (failure: Exception) {
+                        TatoDiagnostics.error("preview", "filmstrip failed file=${video.fileId.take(8)}", failure)
                         null
                     } finally {
                         synchronized(generating) { generating.remove(video.fileId) }
@@ -115,7 +131,11 @@ private suspend fun makeStrip(app: RecordApp, video: Video, file: File, ticket: 
         for (index in 0 until FRAMES) {
             currentCoroutineContext().ensureActive()
             ticket.checkActive()
-            val bitmap = retriever.frame(index * step * 1000, MediaMetadataRetriever.OPTION_CLOSEST,
+            val timestamp = index * step * 1000
+            // Keyframes make the wall responsive on long clips. Exact-frame decoding at every
+            // sample forces the retriever to decode from the previous keyframe repeatedly.
+            val bitmap = retriever.frame(timestamp, MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                width, height) ?: retriever.frame(timestamp, MediaMetadataRetriever.OPTION_CLOSEST,
                 width, height) ?: return null
             canvas.drawBitmap(bitmap, null, Rect(0, index * height, width, (index + 1) * height), null)
             if (index in listOf(2, 6, 10, 13)) {
@@ -154,7 +174,9 @@ internal fun MediaMetadataRetriever.frame(us: Long, option: Int, width: Int, hei
 }
 
 private fun trimPreviews(dir: File) {
-    val files = dir.listFiles { file -> file.name.startsWith("v3-") && file.extension == "jpg" }.orEmpty()
+    val files = dir.listFiles { file ->
+        (file.name.startsWith("v3-") || file.name.startsWith(PREVIEW_VERSION + "-")) && file.extension == "jpg"
+    }.orEmpty()
     var total = files.sumOf { it.length() }
     if (total < 256L * 1024 * 1024) return
     for (file in files.sortedBy { it.lastModified() }) {
