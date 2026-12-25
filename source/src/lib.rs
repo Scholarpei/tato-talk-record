@@ -137,6 +137,7 @@ impl Default for ClientProfile {
 struct CachedDialog {
     title: String,
     access_hash: u64,
+    username: String,
     avatar: Option<PhotoPart>,
 }
 
@@ -208,6 +209,7 @@ struct DialogView {
     peer_id: u32,
     account: String,
     title: String,
+    username: String,
     top_message: u32,
     unread: u32,
     avatar_key: String,
@@ -225,6 +227,7 @@ struct HistoryVideo {
     account: String,
     chat: String,
     chat_name: String,
+    post: String,
     message: String,
     sent: i64,
     slot: i32,
@@ -489,12 +492,14 @@ fn list_dialogs_inner(config_dir: &Path, endpoint: &str) -> Result<Vec<DialogVie
             .or_else(|| entity.map(|entry| entry.access_hash))
             .unwrap_or(0);
         let avatar = scanned.and_then(|entry| entry.avatar.clone());
+        let username = scanned.map(|entry| entry.username.clone()).unwrap_or_default();
         let avatar_key = avatar.as_ref().map(photo_key).unwrap_or_default();
         cache.insert(
             format!("{account}:{}:{}", item.ptype, item.peer_id),
             CachedDialog {
                 title: title.clone(),
                 access_hash,
+                username: username.clone(),
                 avatar,
             },
         );
@@ -503,6 +508,7 @@ fn list_dialogs_inner(config_dir: &Path, endpoint: &str) -> Result<Vec<DialogVie
             peer_id: item.peer_id,
             account: account.clone(),
             title,
+            username,
             top_message: item.top_message,
             unread: item.unread,
             avatar_key,
@@ -732,6 +738,7 @@ fn fetch_history_inner(
             account: account.clone(),
             chat: peer.clone(),
             chat_name: dialog.title.clone(),
+            post: message_link(&dialog.username, message.real_id),
             message: message.real_id.to_string(),
             sent,
             slot: 0,
@@ -875,6 +882,7 @@ struct ScannedDialog {
     peer_id: u32,
     access_hash: u64,
     title: String,
+    username: String,
     avatar: Option<PhotoPart>,
 }
 
@@ -914,9 +922,11 @@ fn parse_dialog_chat(raw: &[u8], position: usize, channel: bool) -> Option<Scann
     if title.trim().is_empty() || title.chars().any(char::is_control) {
         return None;
     }
-    if channel && flags & 0x40 != 0 {
-        reader.string().ok()?;
-    }
+    let username = if channel && flags & 0x40 != 0 {
+        reader.string().ok()?.to_string()
+    } else {
+        String::new()
+    };
     let photo_ctor = reader.peek_uint()?;
     let avatar = match photo_ctor {
         0x6153_276A => {
@@ -935,8 +945,18 @@ fn parse_dialog_chat(raw: &[u8], position: usize, channel: bool) -> Option<Scann
         peer_id: id,
         access_hash,
         title: title.trim().to_string(),
+        username,
         avatar,
     })
+}
+
+fn message_link(username: &str, message: u32) -> String {
+    if message == 0 || username.is_empty()
+        || !username.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    {
+        return String::new();
+    }
+    format!("pt://resolve?domain={username}&post={message}")
 }
 
 fn parse_photo_part(reader: &mut TLReader) -> Option<PhotoPart> {
@@ -2074,6 +2094,13 @@ mod tests {
     }
 
     #[test]
+    fn message_links_require_a_public_username() {
+        assert_eq!(message_link("example_channel", 42), "pt://resolve?domain=example_channel&post=42");
+        assert_eq!(message_link("", 42), "");
+        assert_eq!(message_link("bad?domain=x", 42), "");
+    }
+
+    #[test]
     fn media_versions_survive_overlapping_history_and_legacy_entries() {
         let id = "tato-doc-42";
         let entry = |document_date, size| StoredMedia {
@@ -2191,10 +2218,11 @@ mod tests {
     fn reads_channel_avatar_and_document_thumbnail_locations() {
         let mut channel = TLWriter::new();
         channel.ctor(0x450B_7115);
-        channel.uint(0x2000);
+        channel.uint(0x2040);
         channel.uint(77);
         channel.ulong(123_456);
         channel.string("Demo Group");
+        channel.string("demo_channel");
         channel.ctor(0x6153_276A);
         channel.ctor(0x53D6_9076);
         channel.int(2);
@@ -2208,6 +2236,7 @@ mod tests {
         channel.long(100);
         let parsed = parse_dialog_chat(&channel.build(), 0, true).unwrap();
         assert_eq!(parsed.title, "Demo Group");
+        assert_eq!(parsed.username, "demo_channel");
         assert_eq!(parsed.avatar.as_ref().unwrap().volume_id, 42);
 
         let mut document = TLWriter::new();

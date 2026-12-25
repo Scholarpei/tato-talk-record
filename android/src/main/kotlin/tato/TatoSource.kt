@@ -53,7 +53,8 @@ data class TatoDialog(
     val topMessage: Long,
     val unread: Int,
     val avatarKey: String,
-    val account: String = "tato"
+    val account: String = "tato",
+    val username: String = ""
 ) {
     val key: String get() = if (account == "tato") "$peerType:$peerId" else "$account:$peerType:$peerId"
     val dialogId: String by lazy { digest(account, "${peerType}_$peerId") }
@@ -521,6 +522,7 @@ class TatoSourceViewModel(application: Application) : AndroidViewModel(applicati
                     peerType = row.getString("peer_type"),
                     peerId = row.getLong("peer_id"),
                     title = row.optString("title"),
+                    username = row.optString("username"),
                     topMessage = row.optLong("top_message"),
                     unread = row.optInt("unread"),
                     avatarKey = row.optString("avatar_key"),
@@ -541,6 +543,7 @@ class TatoSourceViewModel(application: Application) : AndroidViewModel(applicati
                     account = row.getString("account"),
                     chat = row.getString("chat"),
                     chatName = row.optString("chat_name"),
+                    post = safePost(row.optString("post")),
                     message = row.getString("message"),
                     sent = row.optLong("sent"),
                     slot = row.optInt("slot"),
