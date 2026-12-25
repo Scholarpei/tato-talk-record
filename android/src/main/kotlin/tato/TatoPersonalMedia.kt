@@ -16,6 +16,28 @@ import kotlinx.coroutines.withContext
 
 data class PosterFrame(val path: String, val width: Int, val height: Int, val duration: Long)
 
+internal class PreviewFailureCache(
+    private val ttlMillis: Long,
+    private val now: () -> Long = { System.nanoTime() / 1_000_000L }
+) {
+    private val unavailable = ConcurrentHashMap<String, Long>()
+
+    fun isUnavailable(key: String): Boolean {
+        val expires = unavailable[key] ?: return false
+        if (now() < expires) return true
+        unavailable.remove(key, expires)
+        return false
+    }
+
+    fun markUnavailable(key: String) {
+        unavailable[key] = now() + ttlMillis
+    }
+
+    fun clear() {
+        unavailable.clear()
+    }
+}
+
 class TatoPersonalMedia(context: Context) {
     private val application = context.applicationContext as RecordApp
     private val native = NativeTatoSource()
@@ -25,6 +47,7 @@ class TatoPersonalMedia(context: Context) {
     private val posterLocks = ConcurrentHashMap<String, Any>()
     private val posterDecoders = Semaphore(1)
     private val priorityPosterDecoders = Semaphore(1)
+    private val previewFailures = PreviewFailureCache(60_000L)
 
     @Volatile private var active: String? = null
 
@@ -53,8 +76,21 @@ class TatoPersonalMedia(context: Context) {
     @Synchronized
     fun disconnect() {
         active = null
+        previewFailures.clear()
         application.library.set("tatoSource", "0")
     }
+
+    private fun previewKey(video: Video): String = digest(
+        "preview-source-v1",
+        video.account,
+        video.rowId,
+        video.fileId,
+        video.mediaId,
+        video.version.toString(),
+        video.size.toString()
+    )
+
+    fun previewUnavailable(video: Video): Boolean = previewFailures.isUnavailable(previewKey(video))
 
     fun source(video: Video): String? {
         if (!video.account.isTatoAccount || video.mediaId.isBlank() || video.unavailable) return null
@@ -140,6 +176,10 @@ class TatoPersonalMedia(context: Context) {
             TatoDiagnostics.info("preview", "high-quality poster skip file=${video.fileId.take(8)} network=$network")
             return@withContext null
         }
+        if (!local && previewUnavailable(video)) {
+            TatoDiagnostics.info("preview", "high-quality poster skip file=${video.fileId.take(8)} source=missing")
+            return@withContext null
+        }
         val located = application.media.locate(video)
         if (located == null) {
             TatoDiagnostics.info("preview", "high-quality poster skip file=${video.fileId.take(8)} no source")
@@ -152,9 +192,11 @@ class TatoPersonalMedia(context: Context) {
                 "preview",
                 "high-quality poster start file=${video.fileId.take(8)} online=$online local=$local"
             )
+            val started = android.os.SystemClock.elapsedRealtime()
             val ticket = application.media.previewTicket(online)
             val retriever = MediaMetadataRetriever()
             var lease: Bridge.Lease? = null
+            var rangeSource: RangeDataSource? = null
             val temporary = File(posterFrameDir, output.name + ".part-" + System.nanoTime())
             try {
                 val (source, url) = located
@@ -162,7 +204,8 @@ class TatoPersonalMedia(context: Context) {
                     retriever.setDataSource(application, android.net.Uri.parse(url))
                 } else {
                     lease = application.bridge.lease(source, url, ticket, sequential = false)
-                    retriever.setDataSource(lease.url, emptyMap())
+                    rangeSource = RangeDataSource(lease.url, source.size).also { it.ensureLength() }
+                    retriever.setDataSource(rangeSource)
                 }
                 val rawWidth = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)
                     ?.toIntOrNull()?.takeIf { it > 0 } ?: video.width
@@ -192,7 +235,8 @@ class TatoPersonalMedia(context: Context) {
                     TatoDiagnostics.info(
                         "preview",
                         "high-quality poster ready file=${video.fileId.take(8)} " +
-                            "size=${sourceWidth}x$sourceHeight duration=${sourceDuration}ms"
+                            "size=${sourceWidth}x$sourceHeight duration=${sourceDuration}ms " +
+                            "elapsed=${android.os.SystemClock.elapsedRealtime() - started}ms"
                     )
                     PosterFrame(output.path, sourceWidth, sourceHeight, sourceDuration)
                 } finally {
@@ -201,9 +245,15 @@ class TatoPersonalMedia(context: Context) {
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
-                TatoDiagnostics.error("preview", "high-quality poster failed file=${video.fileId.take(8)}", failure)
+                TatoDiagnostics.error(
+                    "preview",
+                    "high-quality poster failed file=${video.fileId.take(8)} " +
+                        "elapsed=${android.os.SystemClock.elapsedRealtime() - started}ms",
+                    failure
+                )
                 null
             } finally {
+                rangeSource?.close()
                 lease?.close()
                 retriever.release()
                 temporary.delete()
@@ -247,7 +297,17 @@ class TatoPersonalMedia(context: Context) {
             val missing = minOf(amount - filled, PERSONAL_BLOCK)
             val bytes = runCatching {
                 native.range(configDir, video, next, missing)
-            }.getOrNull() ?: throw IOException("Tato 视频范围读取失败")
+            }.getOrNull() ?: run {
+                val probe = runCatching { native.probe(configDir, video) }
+                    .getOrNull()
+                if (probe?.code == "NOT_FOUND") previewFailures.markUnavailable(previewKey(video))
+                TatoDiagnostics.error(
+                    "preview",
+                    "Tato range failed file=${video.fileId.take(8)} offset=$next length=$missing " +
+                        "probe=${probe?.code ?: "UNKNOWN"}"
+                )
+                throw IOException("Tato 视频范围读取失败")
+            }
             if (bytes.isEmpty() || bytes.size > missing) throw IOException("Tato 返回了无效的视频范围")
             bytes.copyInto(output, filled)
             filled += bytes.size

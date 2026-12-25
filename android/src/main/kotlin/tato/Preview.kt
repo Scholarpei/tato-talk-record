@@ -83,6 +83,10 @@ fun LoopPreview(vm: LibraryViewModel, video: Video, animate: Boolean) {
                     TatoDiagnostics.info("preview", "skip ${video.fileId.take(8)}: offline and no local source")
                     return@withContext null
                 }
+                if (!local && !contentUri && app.tatoMedia.previewUnavailable(video)) {
+                    TatoDiagnostics.info("preview", "skip ${video.fileId.take(8)}: source unavailable")
+                    return@withContext null
+                }
                 previewDecoders.withPermit {
                     ensureActive()
                     if (!synchronized(generating) { generating.add(video.fileId) }) return@withPermit null
