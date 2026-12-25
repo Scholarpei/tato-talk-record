@@ -12,7 +12,13 @@ import java.io.Closeable
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.max
 import kotlin.math.min
 
@@ -32,16 +38,41 @@ enum class PreviewSize(val label: String, val key: String, val heightDp: Int) {
  * refuses localhost URLs on some devices; range requests through the bridge keep lane limits and the
  * shared playback cache in the path.
  */
-internal class RangeDataSource(address: String, size: Long) : MediaDataSource() {
+internal data class RangeSourceStats(
+    val blocksFetched: Int,
+    val loopbackBytes: Long,
+    val peakInflight: Int,
+    val lastFetchMs: Long,
+    val maxFetchMs: Long
+)
+
+internal class RangeDataSource(
+    address: String,
+    size: Long,
+    private val prefetchBlocks: Int = PREFETCH_BLOCKS
+) : MediaDataSource() {
     private val url = URL(address)
     @Volatile private var length = size
     // `this.size` is required: the constructor parameter `size` shadows the map's size inside this
     // object, and the bare name made every insert evict at once, so no block was ever reused.
+    private val cacheLock = Any()
     private val blocks = object : LinkedHashMap<Long, ByteArray>(CACHED_BLOCKS, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Long, ByteArray>) =
-            this.size > CACHED_BLOCKS
+            this@RangeDataSource.sizeOfCache() > CACHED_BLOCKS
     }
+    private val inflight = HashMap<Long, CompletableFuture<ByteArray>>()
+    private val connections = ConcurrentHashMap.newKeySet<HttpURLConnection>()
+    private val fetchPool = Executors.newFixedThreadPool(prefetchBlocks.coerceIn(1, 6)) { task ->
+        Thread(task, "tato-range-source").apply { isDaemon = true }
+    }
+    private val blocksFetched = AtomicInteger()
+    private val loopbackBytes = AtomicLong()
+    private val peakInflight = AtomicInteger()
+    private val lastFetchMs = AtomicLong()
+    private val maxFetchMs = AtomicLong()
     @Volatile private var closed = false
+
+    private fun sizeOfCache(): Int = synchronized(cacheLock) { blocks.size }
 
     /**
      * An unknown size is learned from the first range response. Without it the retriever cannot use
@@ -69,42 +100,134 @@ internal class RangeDataSource(address: String, size: Long) : MediaDataSource() 
     }
 
     override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int {
-        if (closed || position >= length) return -1
+        if (closed || position < 0 || position >= length) return -1
         if (size <= 0) return 0
         var copied = 0
         var cursor = position
         while (copied < size && cursor < length) {
             val start = cursor / BLOCK * BLOCK
-            val cached = synchronized(blocks) { blocks[start] }
-            // Network I/O must not run while holding the cache lock: close()
-            // and a second reader would otherwise wait for the full 15 s timeout.
-            val block = cached ?: fetch(start).also { bytes ->
-                synchronized(blocks) { if (!closed) blocks[start] = bytes }
-            }
+            val block = blockAt(start)
             val inner = (cursor - start).toInt()
             val count = min(min(size - copied, block.size - inner), (length - cursor).toInt())
             if (count <= 0) break
             System.arraycopy(block, inner, buffer, offset + copied, count)
             copied += count
             cursor += count
+            if (copied == size) scheduleAhead(start)
         }
         return if (copied == 0) -1 else copied
     }
+
+    fun stats(): RangeSourceStats = RangeSourceStats(
+        blocksFetched.get(), loopbackBytes.get(), peakInflight.get(),
+        lastFetchMs.get(), maxFetchMs.get()
+    )
 
     override fun getSize() = length
 
     override fun close() {
         closed = true
-        synchronized(blocks) { blocks.clear() }
+        connections.forEach { runCatching { it.disconnect() } }
+        connections.clear()
+        synchronized(cacheLock) {
+            inflight.values.forEach { it.cancel(true) }
+            inflight.clear()
+            blocks.clear()
+        }
+        fetchPool.shutdownNow()
+    }
+
+    private fun cached(start: Long): ByteArray? = synchronized(cacheLock) {
+        if (closed) null else blocks[start]
+    }
+
+    /** Reuses an in-flight block fetch and triggers a small sequential prefetch window. */
+    private fun blockAt(start: Long): ByteArray {
+        cached(start)?.let { return it }
+        val future = futureFor(start)
+        scheduleAhead(start)
+        try {
+            while (true) {
+                if (closed || Thread.currentThread().isInterrupted) throw IOException("range source closed")
+                try {
+                    return future.get(200, TimeUnit.MILLISECONDS)
+                } catch (_: TimeoutException) {
+                    continue
+                }
+            }
+        } catch (interrupted: InterruptedException) {
+            Thread.currentThread().interrupt()
+            throw IOException("range read interrupted", interrupted)
+        } catch (failure: Exception) {
+            val cause = failure.cause ?: failure
+            if (closed || Thread.currentThread().isInterrupted) throw IOException("range read cancelled")
+            throw IOException("block $start failed: ${cause.javaClass.simpleName}", cause)
+        }
+    }
+
+    private var lastDemandStart = -1L
+    private var forwardHits = 0
+
+    private fun scheduleAhead(firstStart: Long) {
+        if (closed) return
+        val previous = lastDemandStart
+        lastDemandStart = firstStart
+        if (previous < 0) return
+        // Only prefetch contiguously when the consumer is reading forward; on a large seek MP4
+        // parsers jump to index/moov or another keyframe and ahead blocks would just waste budget.
+        val delta = firstStart - previous
+        if (delta <= 0 || delta > 4L * BLOCK) return
+        forwardHits++
+        val count = (if (forwardHits >= 2) prefetchBlocks else 2).coerceIn(1, 6)
+        for (index in 0 until count) {
+            val start = firstStart + (index + 1).toLong() * BLOCK
+            if (start >= length) break
+            if (cached(start) != null) continue
+            runCatching { futureFor(start) }
+        }
+    }
+
+    private fun futureFor(start: Long): CompletableFuture<ByteArray> {
+        synchronized(cacheLock) {
+            if (closed) throw IOException("range source closed")
+            blocks[start]?.let { return CompletableFuture.completedFuture(it) }
+            inflight[start]?.let { return it }
+            val created = CompletableFuture<ByteArray>()
+            inflight[start] = created
+            val activeNow = inflight.size
+            peakInflight.updateAndGet { maxOf(it, activeNow) }
+            try {
+                fetchPool.execute {
+                    try {
+                        if (closed || Thread.currentThread().isInterrupted) throw IOException("cancelled")
+                        val bytes = fetch(start)
+                        synchronized(cacheLock) {
+                            if (!closed) blocks[start] = bytes
+                        }
+                        created.complete(bytes)
+                    } catch (error: Throwable) {
+                        created.completeExceptionally(error)
+                    } finally {
+                        synchronized(cacheLock) { inflight.remove(start) }
+                    }
+                }
+            } catch (rejected: Throwable) {
+                inflight.remove(start)
+                throw rejected
+            }
+            return created
+        }
     }
 
     private fun fetch(start: Long): ByteArray {
         val end = min(start + BLOCK, length) - 1
         val began = SystemClock.elapsedRealtime()
         val connection = url.openConnection() as HttpURLConnection
+        connections.add(connection)
         try {
+            if (closed) throw IOException("range source closed")
             connection.connectTimeout = TIMEOUT
-            connection.readTimeout = TIMEOUT
+            connection.readTimeout = READ_TIMEOUT
             connection.setRequestProperty("Range", "bytes=$start-$end")
             connection.setRequestProperty("Accept-Encoding", "identity")
             val code = connection.responseCode
@@ -127,21 +250,29 @@ internal class RangeDataSource(address: String, size: Long) : MediaDataSource() 
             if (bytes.size.toLong() != end - start + 1) {
                 throw IOException("block $start-$end unavailable: ${bytes.size} of ${end - start + 1} bytes")
             }
+            val elapsed = SystemClock.elapsedRealtime() - began
+            blocksFetched.incrementAndGet()
+            loopbackBytes.addAndGet(bytes.size.toLong())
+            lastFetchMs.set(elapsed)
+            maxFetchMs.updateAndGet { maxOf(it, elapsed) }
             return bytes
         } catch (error: Exception) {
-            // The retriever turns a failed read into a null frame without a Java exception, so
-            // this line is the only trace of a popup that never shows a picture.
-            TatoDiagnostics.error("preview",
-                "block $start unavailable after ${SystemClock.elapsedRealtime() - began}ms: " +
-                    "${error.javaClass.simpleName}: ${error.message}")
+            if (!closed) {
+                TatoDiagnostics.error("preview",
+                    "block $start unavailable after ${SystemClock.elapsedRealtime() - began}ms: " +
+                        "${error.javaClass.simpleName}: ${error.message}")
+            }
             throw error
         } finally {
+            connections.remove(connection)
             connection.disconnect()
         }
     }
 
     private companion object {
+        const val PREFETCH_BLOCKS = 4
         const val TIMEOUT = 15_000
+        const val READ_TIMEOUT = 12_000
         const val CACHED_BLOCKS = 32
         val CONTENT_RANGE = Regex("""bytes \d+-\d+/(\d+)""")
     }

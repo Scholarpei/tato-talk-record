@@ -75,6 +75,7 @@ class RecordApp : Application() {
     val library by lazy { Library(File(noBackupFilesDir, "library.sqlite").path) }
     val secrets by lazy { DeviceSecrets(this) }
     val tatoMedia by lazy { TatoPersonalMedia(this) }
+    internal val previewQueue by lazy { PreviewWorkQueue() }
     val media by lazy {
         MediaAccess(
             library,
@@ -87,7 +88,9 @@ class RecordApp : Application() {
             { video -> tatoMedia.source(video) },
             tatoMedia::readBlock,
             tatoMedia::retainedSource
-        )
+        ).apply {
+            onPrioritizePlayback = { previewQueue.cancelAll() }
+        }
     }
     val bridge by lazy {
         Bridge(media.cache) { video, _, offset, amount, ticket ->

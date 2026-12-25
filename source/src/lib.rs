@@ -69,6 +69,18 @@ struct MediaPool {
 
 static MEDIA_POOL: Lazy<Mutex<MediaPool>> = Lazy::new(Mutex::default);
 
+// Photo downloads are tiny (a few KiB), so opening a fresh MTProto session per thumbnail spends
+// more time on the handshake than on the photo itself. Keep a dedicated warm pool separate from
+// the video MEDIA_POOL so thumbnails reuse established connections without touching video lanes.
+#[derive(Default)]
+struct PhotoPool {
+    idle: Vec<(Instant, PotatoConnection)>,
+    session: Option<(PathBuf, String, SystemTime, String)>,
+}
+
+static PHOTO_POOL: Lazy<Mutex<PhotoPool>> = Lazy::new(Mutex::default);
+const PHOTO_POOL_MAX_IDLE: usize = 16;
+
 const PHOTO_LIMIT: usize = 6;
 static PHOTO_SLOTS: Lazy<(Mutex<usize>, Condvar)> =
     Lazy::new(|| (Mutex::new(PHOTO_LIMIT), Condvar::new()));
@@ -1113,15 +1125,39 @@ fn fetch_photo(
     output_path: &Path,
 ) -> Result<(), String> {
     let _slot = PhotoSlot::acquire()?;
-    let mut connection = connect(config_dir, endpoint)?;
-    let client = current_client();
     let expected = photo.size as usize;
     if expected == 0 || expected > 5_000_000 {
         return Err("THUMBNAIL_TOO_LARGE".into());
     }
+    let session = (
+        config_dir.to_owned(),
+        endpoint.to_owned(),
+        fs::metadata(config_dir.join("authkey.bin"))
+            .and_then(|m| m.modified())
+            .map_err(|_| "SESSION_MISSING".to_string())?,
+        config_dir.to_string_lossy().to_string(),
+    );
+    let idle = {
+        let mut pool = PHOTO_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.session.as_ref() != Some(&session) {
+            *pool = PhotoPool::default();
+            pool.session = Some(session.clone());
+        }
+        pool.idle
+            .retain(|(time, _)| time.elapsed() < Duration::from_secs(25));
+        pool.idle.pop()
+    };
+    let mut reused = idle.is_some();
+    let mut connection = match idle {
+        Some((_, connection)) => connection,
+        None => connect(config_dir, endpoint)?,
+    };
+    let client = current_client();
     let mut offset = 0usize;
     let mut bytes = Vec::with_capacity(expected.max(262_144));
+    let mut attempts = 0usize;
     loop {
+        attempts += 1;
         let mut query = TLWriter::new();
         query.ctor(schema::find_ctor("upload.getFile").ok_or("UPLOAD_UNAVAILABLE")?);
         query.ctor(0x1463_7196);
@@ -1130,7 +1166,21 @@ fn fetch_photo(
         query.long(photo.secret);
         query.int(offset as i32);
         query.int(262_144);
-        let response = invoke_tato(&mut connection, query.build(), &client)?;
+        let response = match invoke_tato(&mut connection, query.build(), &client) {
+            Ok(response) => response,
+            Err(error) if reused && offset == 0 && error == "NETWORK_OR_PROTOCOL" => {
+                reused = false;
+                connection = connect(config_dir, endpoint)?;
+                continue;
+            }
+            Err(_error) if attempts < 4 => {
+                reused = false;
+                connection = connect(config_dir, endpoint)?;
+                attempts = 0;
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         let part = upload_bytes(&response)?;
         if part.is_empty() {
             return Err("PHOTO_EMPTY".into());
@@ -1145,6 +1195,13 @@ fn fetch_photo(
             break;
         }
         offset = bytes.len();
+    }
+    connection.drain_updates();
+    {
+        let mut pool = PHOTO_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.session.as_ref() == Some(&session) && pool.idle.len() < PHOTO_POOL_MAX_IDLE {
+            pool.idle.push((Instant::now(), connection));
+        }
     }
     if let Some(parent) = output_path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("PHOTO_IO:{e}"))?;

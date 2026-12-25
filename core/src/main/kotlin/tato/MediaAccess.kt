@@ -20,6 +20,8 @@ class MediaAccess(
     private val tasks = mutableMapOf<String, Pair<ReadTicket, Future<*>>>()
     private val activePreviews = ConcurrentHashMap.newKeySet<ReadTicket>()
 
+    @Volatile var onPrioritizePlayback: (() -> Unit)? = null
+
     fun address(video: Video, poster: Boolean = false): String? {
         val item = library.item(video.rowId) ?: return null
         if (video.unavailable || item.video.unavailable) {
@@ -163,6 +165,7 @@ class MediaAccess(
 
     @Synchronized
     fun prioritizePlayback() {
+        onPrioritizePlayback?.invoke()
         activePreviews.forEach { finishPreview(it) }
         preload(emptyList(), emptyList())
     }

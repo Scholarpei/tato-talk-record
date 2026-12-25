@@ -8,13 +8,29 @@ import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 
 data class PosterFrame(val path: String, val width: Int, val height: Int, val duration: Long)
+
+/** Rolling wall-decoder metrics so real-device runs can read p50/p95 directly from diagnostics. */
+internal class PreviewLatencyMetrics(private val window: Int = 30) {
+    private val lock = Any()
+    private val samples = ArrayList<Long>()
+    private var completed = 0
+
+    fun record(latencyMs: Long): String? = synchronized(lock) {
+        samples.add(latencyMs)
+        if (samples.size > window) samples.removeAt(0)
+        completed++
+        if (completed % 10 != 0) return null
+        val sorted = samples.sorted()
+        fun pct(p: Double) = sorted[(kotlin.math.ceil(sorted.size * p).toInt() - 1).coerceIn(0, sorted.lastIndex)]
+        "n=${sorted.size} total=$completed p50=${pct(0.5)}ms p95=${pct(0.95)}ms"
+    }
+}
 
 internal class PreviewFailureCache(
     private val ttlMillis: Long,
@@ -45,9 +61,8 @@ class TatoPersonalMedia(context: Context) {
     private val thumbnailDir = File(application.noBackupFilesDir, "media/thumbnails").also { it.mkdirs() }
     private val posterFrameDir = File(application.cacheDir, "tato-posters").also { it.mkdirs() }
     private val posterLocks = ConcurrentHashMap<String, Any>()
-    private val posterDecoders = Semaphore(1)
-    private val priorityPosterDecoders = Semaphore(1)
     private val previewFailures = PreviewFailureCache(60_000L)
+    private val posterLatencies = PreviewLatencyMetrics()
 
     @Volatile private var active: String? = null
 
@@ -165,101 +180,154 @@ class TatoPersonalMedia(context: Context) {
             .onFailure { TatoDiagnostics.error("preview", "poster metadata save failed file=${output.name.take(8)}", it) }
     }
 
-    suspend fun highQualityPoster(video: Video, priority: Boolean = false): PosterFrame? = withContext(Dispatchers.IO) {
-        if (!video.account.isTatoAccount || video.unavailable) return@withContext null
+    fun cachedHighQualityPoster(video: Video): PosterFrame? {
         val output = File(posterFrameDir, digest("poster-frame-v1", video.account, video.rowId, video.fileId) + ".jpg")
-        cachedPosterFrame(output, video)?.let { return@withContext it }
+        return cachedPosterFrame(output, video)
+    }
+
+    suspend fun highQualityPoster(video: Video, priority: Boolean = false): PosterFrame? {
+        if (!video.account.isTatoAccount || video.unavailable) return null
+        cachedHighQualityPoster(video)?.let { return it }
+        val requestedAt = android.os.SystemClock.elapsedRealtime()
+        return application.previewQueue.submit(
+            key = "hq:" + video.rowId,
+            rowId = video.rowId,
+            priority = if (priority) 0 else POSTER_PRIORITY
+        ) { token ->
+            withContext(Dispatchers.IO) { extractHighQualityPoster(video, token, requestedAt) }
+        }
+    }
+
+    private suspend fun extractHighQualityPoster(
+        video: Video,
+        token: PreviewCancelToken,
+        requestedAt: Long
+    ): PosterFrame? {
+        token.throwIfCancelled()
+        cachedHighQualityPoster(video)?.let { return it }
         val network = application.library.setting("network") ?: "wifi"
         val online = network == "all" || (network == "wifi" && !application.metered)
         val local = application.media.cache.covers(video)
         if (!online && !local) {
             TatoDiagnostics.info("preview", "high-quality poster skip file=${video.fileId.take(8)} network=$network")
-            return@withContext null
+            return null
         }
         if (!local && previewUnavailable(video)) {
             TatoDiagnostics.info("preview", "high-quality poster skip file=${video.fileId.take(8)} source=missing")
-            return@withContext null
+            return null
         }
         val located = application.media.locate(video)
         if (located == null) {
             TatoDiagnostics.info("preview", "high-quality poster skip file=${video.fileId.take(8)} no source")
-            return@withContext null
+            return null
         }
-        val decoder = if (priority) priorityPosterDecoders else posterDecoders
-        decoder.withPermit {
-            cachedPosterFrame(output, video)?.let { return@withPermit it }
-            TatoDiagnostics.info(
-                "preview",
-                "high-quality poster start file=${video.fileId.take(8)} online=$online local=$local"
-            )
-            val started = android.os.SystemClock.elapsedRealtime()
-            val ticket = application.media.previewTicket(online)
-            val retriever = MediaMetadataRetriever()
-            var lease: Bridge.Lease? = null
-            var rangeSource: RangeDataSource? = null
-            val temporary = File(posterFrameDir, output.name + ".part-" + System.nanoTime())
+        val output = File(posterFrameDir, digest("poster-frame-v1", video.account, video.rowId, video.fileId) + ".jpg")
+        cachedHighQualityPoster(video)?.let { return it }
+        val started = android.os.SystemClock.elapsedRealtime()
+        val ticket = application.media.previewTicket(online, POSTER_NETWORK_BUDGET)
+        val retriever = MediaMetadataRetriever()
+        val leaseRef = AtomicReference<Bridge.Lease?>(null)
+        val rangeRef = AtomicReference<RangeDataSource?>(null)
+        token.onCancel {
+            ticket.cancel()
+            rangeRef.get()?.close()
+            leaseRef.get()?.close()
+        }
+        val temporary = File(posterFrameDir, output.name + ".part-" + System.nanoTime())
+        try {
+            posterFrameDir.mkdirs()
+            token.throwIfCancelled()
+            ticket.checkActive()
+            val (source, url) = located
+            if (url.startsWith("content:")) {
+                retriever.setDataSource(application, android.net.Uri.parse(url))
+            } else {
+                val lease = application.bridge.lease(source, url, ticket, sequential = false)
+                leaseRef.set(lease)
+                val sourceData = RangeDataSource(lease.url, source.size)
+                rangeRef.set(sourceData)
+                token.throwIfCancelled()
+                sourceData.ensureLength()
+                token.throwIfCancelled()
+                retriever.setDataSource(sourceData)
+            }
+            token.throwIfCancelled()
+            val rawWidth = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)
+                ?.toIntOrNull()?.takeIf { it > 0 } ?: video.width
+            val rawHeight = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)
+                ?.toIntOrNull()?.takeIf { it > 0 } ?: video.height
+            val rotation = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)
+                ?.toIntOrNull() ?: 0
+            val dimensions = orientedDimensions(rawWidth, rawHeight, rotation)
+            val sourceWidth = dimensions.first
+            val sourceHeight = dimensions.second
+            val sourceDuration = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                ?.toLongOrNull()?.coerceAtLeast(0) ?: video.duration
+            if (sourceWidth <= 0 || sourceHeight <= 0) return null
+            val scale = minOf(1280f / sourceWidth, 1280f / sourceHeight, 1f)
+            val width = (sourceWidth * scale).toInt().coerceAtLeast(1)
+            val height = (sourceHeight * scale).toInt().coerceAtLeast(1)
+            token.throwIfCancelled()
+            val bitmap = retriever.frame(1_000_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, width, height)
+                ?: retriever.frame(1_000_000L, MediaMetadataRetriever.OPTION_CLOSEST, width, height)
+                ?: return null
             try {
-                val (source, url) = located
-                if (url.startsWith("content:")) {
-                    retriever.setDataSource(application, android.net.Uri.parse(url))
-                } else {
-                    lease = application.bridge.lease(source, url, ticket, sequential = false)
-                    rangeSource = RangeDataSource(lease.url, source.size).also { it.ensureLength() }
-                    retriever.setDataSource(rangeSource)
+                token.throwIfCancelled()
+                temporary.outputStream().buffered().use {
+                    check(bitmap.compress(android.graphics.Bitmap.CompressFormat.JPEG, 90, it))
                 }
-                val rawWidth = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)
-                    ?.toIntOrNull()?.takeIf { it > 0 } ?: video.width
-                val rawHeight = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)
-                    ?.toIntOrNull()?.takeIf { it > 0 } ?: video.height
-                val rotation = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)
-                    ?.toIntOrNull() ?: 0
-                val dimensions = orientedDimensions(rawWidth, rawHeight, rotation)
-                val sourceWidth = dimensions.first
-                val sourceHeight = dimensions.second
-                val sourceDuration = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
-                    ?.toLongOrNull()?.coerceAtLeast(0) ?: video.duration
-                if (sourceWidth <= 0 || sourceHeight <= 0) return@withPermit null
-                val scale = minOf(1280f / sourceWidth, 1280f / sourceHeight, 1f)
-                val width = (sourceWidth * scale).toInt().coerceAtLeast(1)
-                val height = (sourceHeight * scale).toInt().coerceAtLeast(1)
-                val bitmap = retriever.frame(1_000_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, width, height)
-                    ?: retriever.frame(1_000_000L, MediaMetadataRetriever.OPTION_CLOSEST, width, height)
-                    ?: return@withPermit null
-                try {
-                    temporary.outputStream().buffered().use {
-                        check(bitmap.compress(android.graphics.Bitmap.CompressFormat.JPEG, 90, it))
-                    }
-                    Files.move(temporary.toPath(), output.toPath(), StandardCopyOption.REPLACE_EXISTING,
-                        StandardCopyOption.ATOMIC_MOVE)
-                    savePosterFacts(output, sourceWidth, sourceHeight, sourceDuration)
-                    TatoDiagnostics.info(
-                        "preview",
-                        "high-quality poster ready file=${video.fileId.take(8)} " +
-                            "size=${sourceWidth}x$sourceHeight duration=${sourceDuration}ms " +
-                            "elapsed=${android.os.SystemClock.elapsedRealtime() - started}ms"
-                    )
-                    PosterFrame(output.path, sourceWidth, sourceHeight, sourceDuration)
-                } finally {
-                    bitmap.recycle()
-                }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (failure: Exception) {
+                Files.move(temporary.toPath(), output.toPath(), StandardCopyOption.REPLACE_EXISTING,
+                    StandardCopyOption.ATOMIC_MOVE)
+                savePosterFacts(output, sourceWidth, sourceHeight, sourceDuration)
+                val stats = rangeRef.get()?.stats()
+                val summary = posterLatencies.record(android.os.SystemClock.elapsedRealtime() - requestedAt)
+                TatoDiagnostics.info(
+                    "preview",
+                    "high-quality poster ready file=${video.fileId.take(8)} " +
+                        "size=${sourceWidth}x$sourceHeight duration=${sourceDuration}ms " +
+                        "elapsed=${android.os.SystemClock.elapsedRealtime() - started}ms " +
+                        "visibleMs=${android.os.SystemClock.elapsedRealtime() - requestedAt}ms " +
+                        "blocks=${stats?.blocksFetched ?: 0} " +
+                        "netBytes=${ticket.networkBytes} " +
+                        "peakFetch=${stats?.peakInflight ?: 0} " +
+                        "fetchMs=${stats?.lastFetchMs ?: 0}/${stats?.maxFetchMs ?: 0}" +
+                        (summary?.let { " | window $it" } ?: "")
+                )
+                return PosterFrame(output.path, sourceWidth, sourceHeight, sourceDuration)
+            } finally {
+                bitmap.recycle()
+            }
+        } catch (cancelled: CancellationException) {
+            if (token.cancelled || ticket.cancelled) return null
+            throw cancelled
+        } catch (failure: Exception) {
+            if (token.cancelled || ticket.cancelled) {
+                TatoDiagnostics.info(
+                    "preview",
+                    "high-quality poster cancelled file=${video.fileId.take(8)} " +
+                        "elapsed=${android.os.SystemClock.elapsedRealtime() - started}ms " +
+                        "blocks=${rangeRef.get()?.stats()?.blocksFetched ?: 0}"
+                )
+            } else {
                 TatoDiagnostics.error(
                     "preview",
                     "high-quality poster failed file=${video.fileId.take(8)} " +
                         "elapsed=${android.os.SystemClock.elapsedRealtime() - started}ms",
                     failure
                 )
-                null
-            } finally {
-                rangeSource?.close()
-                lease?.close()
-                retriever.release()
-                temporary.delete()
-                application.media.finishPreview(ticket)
             }
+            return null
+        } finally {
+            rangeRef.get()?.close()
+            leaseRef.get()?.close()
+            retriever.release()
+            temporary.delete()
+            application.media.finishPreview(ticket)
         }
+    }
+
+    private companion object {
+        const val POSTER_NETWORK_BUDGET = 2L * 1024 * 1024
     }
 
     fun retainedSource(video: Video): String? {

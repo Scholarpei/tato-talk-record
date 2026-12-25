@@ -106,10 +106,11 @@ internal class AdaptiveWindow(limit: Int, initial: Int = 1) {
 /** Each URL grants access to one video for the lifetime of its lease. */
 class Bridge(
     private val cache: RangeCache,
+    clientThreads: Int = DEFAULT_CLIENT_THREADS,
     private val personalReader: ((Video, String, Long, Int, ReadTicket) -> ByteArray)? = null
 ) : Closeable {
     private val server = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
-    private val clients = Executors.newFixedThreadPool(6)
+    private val clients = Executors.newFixedThreadPool(clientThreads.coerceIn(4, 32))
     private val segments = Executors.newFixedThreadPool(MAX_DOWNLOAD_LANES)
     @Volatile var parallelism: Int = 1
         set(value) {
@@ -300,5 +301,11 @@ class Bridge(
         open.values.toList().forEach { it.close() }
         clients.shutdownNow()
         segments.shutdownNow()
+    }
+
+    private companion object {
+        // RangeDataSource prefetch opens a few concurrent loopback connections per decoder. Six
+        // threads could be pinned by two previews alone and starve the player lease.
+        const val DEFAULT_CLIENT_THREADS = 16
     }
 }

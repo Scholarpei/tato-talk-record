@@ -203,6 +203,7 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
                 if (prefetchedPosters[video.rowId] == true) continue
                 prefetchedPosters[video.rowId] = true
                 posterPrefetchSlots.withPermit {
+                    if (playback != null || !isActive) return@withPermit
                     val address = try {
                         withContext(Dispatchers.IO) {
                             if (online) app.media.address(video, true)

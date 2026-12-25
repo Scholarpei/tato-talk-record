@@ -258,6 +258,32 @@ class RangeTest {
         }
     }
 
+    @Test fun bridgeAbortClosesPendingPersonalSocketsAndUnblocksConsumers() {
+        val entered = java.util.concurrent.CountDownLatch(8)
+        val blockers = java.util.concurrent.CountDownLatch(1)
+        val source = video.copy(account = "tato", mediaId = "tato-doc-abort", size = BLOCK * 16L)
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(8)
+        Bridge(cache) { _, _, offset, amount, _ ->
+            entered.countDown()
+            blockers.await(2, java.util.concurrent.TimeUnit.SECONDS)
+            ByteArray(amount) { ((offset + it) % 251).toByte() }
+        }.use { bridge ->
+            val lease = bridge.lease(source, "tato:tato-doc-abort", sequential = false)
+            val futures = (0 until 8).map { index ->
+                pool.submit<ByteArray> {
+                    val request = Request.Builder().url(lease.url).header("Range", "bytes=${index * BLOCK}-").build()
+                    runCatching { network.newCall(request).execute().use { it.body!!.bytes() } }.getOrElse { byteArrayOf() }
+                }
+            }
+            assertTrue(entered.await(2, java.util.concurrent.TimeUnit.SECONDS), "16-client bridge pool must serve >6 concurrent preview requests")
+            lease.close()
+            blockers.countDown()
+            futures.forEach { it.get(2, java.util.concurrent.TimeUnit.SECONDS) }
+            assertTrue(lease.ticket.cancelled)
+            pool.shutdownNow()
+        }
+    }
+
     @Test fun bridgeReadsPersonalSourceRangesWithoutDownloadingWholeVideo() {
         val bytes = ByteArray(200_000) { (it % 251).toByte() }
         val source = video.copy(account = "tato", mediaId = "tato-doc-1", size = bytes.size.toLong())
