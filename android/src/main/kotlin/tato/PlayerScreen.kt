@@ -350,6 +350,19 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
         cachedSpans = emptyList()
         seek = null
         duration = video.duration
+        var reportedWidth = 0
+        var reportedHeight = 0
+        var reportedDuration = 0L
+        fun reportObservedMedia() {
+            if (videoWidth <= 0 || videoHeight <= 0) return
+            val observedDuration = if (duration > 0) duration else video.duration
+            if (videoWidth == reportedWidth && videoHeight == reportedHeight &&
+                observedDuration == reportedDuration) return
+            reportedWidth = videoWidth
+            reportedHeight = videoHeight
+            reportedDuration = observedDuration
+            vm.observeMedia(video, videoWidth, videoHeight, observedDuration)
+        }
         if (queue.review == null && index + 12 >= cards.size) vm.more()
         val excluded = failedSources.toSet()
         val retained = explicitPlay
@@ -391,8 +404,12 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
             }
             override fun onVideoSizeChanged(videoSize: VideoSize) {
                 if (watch !== current) return
-                videoWidth = videoSize.width
-                videoHeight = videoSize.height
+                val dimensions = orientedDimensions(
+                    videoSize.width, videoSize.height, videoSize.unappliedRotationDegrees
+                )
+                videoWidth = dimensions.first
+                videoHeight = dimensions.second
+                reportObservedMedia()
             }
             override fun onRenderedFirstFrame() {
                 if (watch === current) preview.playbackSettled()
@@ -458,6 +475,7 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
                 time = player.currentPosition
                 bufferedUntil = player.bufferedPosition
                 if (player.duration > 0) duration = player.duration
+                reportObservedMedia()
                 preview.durationMs = duration
                 countdown = if (!cancelAdvance && order.advances && player.isPlaying && seek == null && duration > 0)
                     ((duration - time + 999) / 1000).toInt().takeIf { it in 1..5 } else null

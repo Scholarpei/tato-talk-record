@@ -205,4 +205,54 @@ class LibraryTest {
         assertEquals("https://example.com/a.mp4", item.url)
         assertEquals("https://example.com/p.jpg", item.poster)
     }
+
+    @Test fun observedDimensionsSurviveRestartAndStaleCatalogPages() {
+        val path = Files.createTempFile("tato-observed", ".sqlite")
+        val old = Video(
+            "tato:scope", "channel_1", "群", "42", 1_000,
+            width = 0, height = 0, duration = 0, size = 66_270_622,
+            mediaId = "tato-doc-42", thumbId = "tato-doc-42"
+        )
+        try {
+            val fileId = old.fileId
+            Library(path.toString()).use { lib ->
+                lib.ingest(listOf(Item(old)))
+                val baseline = lib.pending().size
+                val observed = lib.observeMedia(old, 1920, 1080, 510_676)!!
+                assertEquals(1920, observed.width)
+                assertEquals(1080, observed.height)
+                assertEquals(0L, observed.duration)
+                assertEquals(fileId, observed.fileId)
+                assertEquals(baseline, lib.pending().size)
+                assertEquals(0, lib.ingest(listOf(Item(old))))
+                assertEquals(1920, lib.item(old.rowId)!!.video.width)
+            }
+            Library(path.toString()).use { lib ->
+                val restored = lib.item(old.rowId)!!.video
+                assertEquals(1920, restored.width)
+                assertEquals(1080, restored.height)
+                assertEquals(fileId, restored.fileId)
+            }
+        } finally {
+            Files.deleteIfExists(path)
+        }
+    }
+
+    @Test fun observedDurationIsRetainedOnlyWhenFileIdentityIsStable() {
+        val local = Video("share", "device", "本机", "abc", 1_000, size = 9_000, duration = 0)
+        Library(":memory:").use { lib ->
+            lib.ingest(listOf(Item(local)))
+            val observed = lib.observeMedia(local, 1280, 720, 12_345)!!
+            assertEquals(12_345, observed.duration)
+            assertEquals(local.fileId, observed.fileId)
+            assertEquals(12_345, lib.item(local.rowId)!!.video.duration)
+        }
+    }
+
+    @Test fun decoderOrientationSwapsQuarterTurns() {
+        assertEquals(1920 to 1080, orientedDimensions(1080, 1920, 90))
+        assertEquals(1920 to 1080, orientedDimensions(1080, 1920, 270))
+        assertEquals(1080 to 1920, orientedDimensions(1080, 1920, 180))
+        assertEquals(0 to 0, orientedDimensions(0, 1920, 90))
+    }
 }

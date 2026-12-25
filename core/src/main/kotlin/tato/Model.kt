@@ -23,6 +23,12 @@ fun digest(vararg parts: String): String {
     return hash.digest().hex()
 }
 
+fun orientedDimensions(width: Int, height: Int, rotation: Int): Pair<Int, Int> {
+    if (width <= 0 || height <= 0) return 0 to 0
+    val normalized = ((rotation % 360) + 360) % 360
+    return if (normalized == 90 || normalized == 270) height to width else width to height
+}
+
 internal fun ByteArray.hex(): String = buildString(size * 2) {
     val digits = "0123456789abcdef"
     for (byte in this@hex) {
@@ -198,7 +204,7 @@ data class Dialog(
 data class PageKey(val sortValue: Long, val id: String, val snapshot: Long? = null)
 data class CardPage(val items: List<Card>, val next: PageKey?)
 
-enum class ViewMode { SMART, MOTION }
+enum class ViewMode { SMART, MOTION, OFF }
 enum class Action {
     WATCH, RESET, DISLIKE, UNDO_DISLIKE, FAVORITE, LATER, TAGS, PROGRESS, MERGE, SEPARATE
 }

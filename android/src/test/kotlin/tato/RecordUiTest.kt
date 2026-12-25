@@ -706,6 +706,12 @@ class RecordUiTest {
         ui.onNodeWithText("智能预览").assertDoesNotExist()
         visible("动态封面墙")
         visible("森林")
+        visible("动态封面墙").performClick()
+        visible("关闭预览").performClick()
+        ui.waitUntil(5_000) { app.library.setting("preview") == "OFF" }
+        ui.onNodeWithText("动态封面墙").assertDoesNotExist()
+        visible("关闭预览")
+        visible("森林")
     }
 
     @Test

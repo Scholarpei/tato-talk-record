@@ -100,6 +100,7 @@ object PlaybackBudget {
         if (rolling || !active) return emptyList()
         val distinct = cardsByDistance.distinct()
         return when {
+            mode == ViewMode.OFF -> emptyList()
             constrained -> distinct.take(1)
             mode == ViewMode.SMART -> distinct.take(3)
             else -> distinct

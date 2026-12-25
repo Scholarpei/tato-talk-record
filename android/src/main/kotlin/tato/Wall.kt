@@ -128,8 +128,11 @@ fun Wall(vm: LibraryViewModel, grid: LazyStaggeredGridState, saved: Boolean, cov
         val info = grid.layoutInfo
         val center = (info.viewportStartOffset + info.viewportEndOffset) / 2
         val visible = info.visibleItemsInfo.sortedBy { abs(it.offset.y + it.size.height / 2 - center) }
-        active = if (vm.mode == ViewMode.SMART) visible.take(vm.dynamicPreviewCount).map { it.index }.toSet()
-                 else visible.map { it.index }.toSet()
+        active = when (vm.mode) {
+            ViewMode.SMART -> visible.take(vm.dynamicPreviewCount).map { it.index }.toSet()
+            ViewMode.MOTION -> visible.map { it.index }.toSet()
+            ViewMode.OFF -> emptySet()
+        }
         info.visibleItemsInfo.maxOfOrNull { it.index }?.let { vm.prefetchPosters(it + 1) }
     }
     // Finish the current comparison across scroll events. Keep only the newest
@@ -236,12 +239,17 @@ fun Wall(vm: LibraryViewModel, grid: LazyStaggeredGridState, saved: Boolean, cov
                 color = Hint, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Box {
                 TextButton(onClick = { menuMode = true }) {
-                    Text(if (vm.mode == ViewMode.SMART) "智能预览" else "动态封面墙", fontSize = 13.sp)
+                    Text(when (vm.mode) {
+                        ViewMode.SMART -> "智能预览"
+                        ViewMode.MOTION -> "动态封面墙"
+                        ViewMode.OFF -> "关闭预览"
+                    }, fontSize = 13.sp)
                     Icon(Icons.Outlined.ExpandMore, null, Modifier.size(16.dp))
                 }
                 DropdownMenu(menuMode, { menuMode = false }) {
                     DropdownMenuItem(text = { Text("智能预览") }, onClick = { vm.switchMode(ViewMode.SMART); menuMode = false })
                     DropdownMenuItem(text = { Text("动态封面墙") }, onClick = { vm.switchMode(ViewMode.MOTION); menuMode = false })
+                    DropdownMenuItem(text = { Text("关闭预览") }, onClick = { vm.switchMode(ViewMode.OFF); menuMode = false })
                 }
             }
             Tool(Icons.Outlined.PlayCircleOutline, "连续播放") {
@@ -360,13 +368,19 @@ private fun VideoCard(vm: LibraryViewModel, card: Card, animate: Boolean, previe
         }
     }
     var highQualityPoster by remember(video.rowId, video.fileId) { mutableStateOf<java.io.File?>(null) }
-    LaunchedEffect(video.rowId, poster, vm.refreshId, vm.app.metered) {
-        val cached = poster as? java.io.File ?: return@LaunchedEffect
+    LaunchedEffect(video.rowId, vm.refreshId, vm.app.metered) {
         if (!video.account.isTatoAccount) return@LaunchedEffect
+        val cached = poster as? java.io.File
         val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        android.graphics.BitmapFactory.decodeFile(cached.path, bounds)
-        if (bounds.outWidth >= 512) return@LaunchedEffect
-        vm.app.tatoMedia.highQualityPoster(video)?.let { highQualityPoster = java.io.File(it) }
+        cached?.let { android.graphics.BitmapFactory.decodeFile(it.path, bounds) }
+        val lowResolution = cached == null || bounds.outWidth <= 0 || bounds.outHeight <= 0 ||
+            minOf(bounds.outWidth, bounds.outHeight) < 512
+        val missingDimensions = video.width <= 0 || video.height <= 0
+        if (!lowResolution && !missingDimensions) return@LaunchedEffect
+        vm.app.tatoMedia.highQualityPoster(video)?.let { frame ->
+            highQualityPoster = java.io.File(frame.path)
+            vm.observeMedia(video, frame.width, frame.height, frame.duration)
+        }
     }
     val visiblePoster = highQualityPoster ?: poster
     val shape = RoundedCornerShape(4.dp)

@@ -259,7 +259,7 @@ class Library(private val path: String) : AutoCloseable {
         if (old == incoming) return null
         // A source may redact its fields on withdrawal. The last known
         // details also survive when the tombstone arrives before the metadata.
-        val v = if (old != null && old.fileId == incoming.fileId &&
+        val latest = if (old != null && old.fileId == incoming.fileId &&
             (incoming.unavailable || old.unavailable)) {
             val latest = if (old.edited > incoming.edited ||
                 (old.edited == incoming.edited && old.unavailable && !incoming.unavailable)) old else incoming
@@ -274,6 +274,12 @@ class Library(private val path: String) : AutoCloseable {
                 height = latest.height.takeIf { it > 0 } ?: prior.height
             )
         } else incoming
+        // Width and height do not participate in file identity. Keep dimensions
+        // observed by the decoder when an older catalog page arrives with zeros.
+        val v = if (old != null && old.fileId == latest.fileId) latest.copy(
+            width = latest.width.takeIf { it > 0 } ?: old.width,
+            height = latest.height.takeIf { it > 0 } ?: old.height
+        ) else latest
         if (old == v) return null
         val raw = format.encodeToString(v)
         var active = true
@@ -306,6 +312,28 @@ class Library(private val path: String) : AutoCloseable {
             v.duration, v.size, v.unavailable, active, text, raw, db.indexText(v.rowId, text)
         )
         return v
+    }
+
+    @Synchronized
+    fun observeMedia(video: Video, width: Int, height: Int, duration: Long): Video? {
+        if (width !in 1..100_000 || height !in 1..100_000) return null
+        val current = db.string("SELECT video FROM clips WHERE id=? AND active=1", db.canonical(video.rowId))
+            ?.let { format.decodeFromString<Video>(it) } ?: return null
+        // Changing duration normally changes fileId because it is part of the
+        // identity. Only retain a playback duration when the identity stays put.
+        val observedDuration = duration.takeIf {
+            it > 0 && current.copy(duration = it).fileId == current.fileId
+        } ?: current.duration
+        val next = current.copy(width = width, height = height, duration = observedDuration)
+        if (next == current) return null
+        val raw = format.encodeToString(next)
+        db.transaction {
+            db.exec("UPDATE clips SET video=?,duration=? WHERE id=?", raw, next.duration, next.rowId)
+            if (next.duration != current.duration) {
+                db.exec("UPDATE files SET duration=? WHERE id=?", next.duration, next.fileId)
+            }
+        }
+        return next
     }
 
     private fun resumeCatalog(): Boolean {

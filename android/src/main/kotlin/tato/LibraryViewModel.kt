@@ -120,7 +120,11 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
                 slideFullscreen = library.setting("slideFullscreen") != "0"
                 previewSize = PreviewSize.from(library.setting("previewSize"))
                 dynamicPreviewCount = library.setting("dynamicPreviewCount")?.toIntOrNull()?.coerceIn(1, 6) ?: 3
-                if (library.setting("preview") == "MOTION") mode = ViewMode.MOTION
+                mode = when (library.setting("preview")) {
+                    "MOTION" -> ViewMode.MOTION
+                    "OFF" -> ViewMode.OFF
+                    else -> ViewMode.SMART
+                }
                 previewNetwork = library.setting("network") ?: "wifi"
                 botAccount = library.setting("bot").orEmpty()
                 paired = runCatching { app.pairing() != null }.getOrDefault(false)
@@ -240,6 +244,33 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
 
     fun playingWallCard(card: Card) {
         lastPlayedCard = card
+    }
+
+    fun observeMedia(video: Video, width: Int, height: Int, duration: Long) {
+        if (width <= 0 || height <= 0) return
+        viewModelScope.launch {
+            val updated = withContext(Dispatchers.IO) {
+                runCatching { library.observeMedia(video, width, height, duration) }
+                    .onFailure { TatoDiagnostics.error("library.media", "media metadata update failed", it) }
+                    .getOrNull()
+            } ?: return@launch
+            TatoDiagnostics.info(
+                "library.media",
+                "observed file=${video.fileId.take(8)} size=${updated.width}x${updated.height}"
+            )
+            for (index in cards.indices) {
+                val card = cards[index]
+                if (card.video.rowId == updated.rowId && card.video != updated) {
+                    cards[index] = card.copy(video = updated)
+                }
+            }
+            lastPlayedCard?.takeIf { it.video.rowId == updated.rowId }?.let {
+                lastPlayedCard = it.copy(video = updated)
+            }
+            playback?.review?.takeIf { it.video.rowId == updated.rowId }?.let { review ->
+                playback = playback?.copy(review = review.copy(video = updated))
+            }
+        }
     }
 
     // The current wall owns its representative rows. The library still owns
@@ -373,8 +404,22 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun leavePlayer() {
+        val played = lastPlayedCard?.video ?: playback?.review?.video
         playback = null
         reconcileWall()
+        warmPoster(played)
+    }
+
+    private fun warmPoster(video: Video?) {
+        if (video == null || !video.account.isTatoAccount || video.unavailable) return
+        viewModelScope.launch {
+            val frame = withContext(Dispatchers.IO) {
+                runCatching { app.tatoMedia.highQualityPoster(video, priority = true) }
+                    .onFailure { TatoDiagnostics.error("preview", "played poster failed", it) }
+                    .getOrNull()
+            } ?: return@launch
+            observeMedia(video, frame.width, frame.height, frame.duration)
+        }
     }
 
     fun review(video: Video) {

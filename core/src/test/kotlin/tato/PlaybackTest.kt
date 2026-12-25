@@ -40,6 +40,7 @@ class PlaybackTest {
         val cards = (1..9).map { it.toString() }
         assertEquals(3, PlaybackBudget.previews(cards, ViewMode.SMART, false, true).size)
         assertEquals(9, PlaybackBudget.previews(cards, ViewMode.MOTION, false, true).size)
+        assertTrue(PlaybackBudget.previews(cards, ViewMode.OFF, false, true).isEmpty())
         assertTrue(PlaybackBudget.previews(cards, ViewMode.MOTION, true, true).isEmpty())
     }
 }

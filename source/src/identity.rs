@@ -219,6 +219,7 @@ pub(super) struct Details {
     pub version: Option<i32>,
     pub caption: Option<String>,
     pub edited: Option<u32>,
+    pub video: Option<(i32, i32, i32)>,
 }
 
 fn document_version(reader: &mut TLReader<'_>) -> Option<(u32, i32)> {
@@ -289,8 +290,12 @@ fn document_tail(
     for _ in 0..count {
         match reader.ctor().ok()? {
             0x0EF0_2CE6 => {
-                for _ in 0..4 {
-                    reader.int().ok()?;
+                reader.uint().ok()?;
+                let duration = reader.int().ok()?.max(0);
+                let width = reader.int().ok()?.max(0);
+                let height = reader.int().ok()?.max(0);
+                if width > 0 && height > 0 {
+                    details.video = Some((duration, width, height));
                 }
             }
             0x6C37_C15C => {
@@ -571,6 +576,7 @@ mod tests {
             );
             let details = document_details(row.media, row.flags);
             assert_eq!(details.version, Some(42));
+            assert_eq!(details.video, Some((31, 640, 480)));
             assert_eq!(details.edited, Some(500));
             assert_eq!(details.caption.as_deref(), Some("edited caption"));
             let truncated = document_details(&row.media[..row.media.len() - 4], row.flags);

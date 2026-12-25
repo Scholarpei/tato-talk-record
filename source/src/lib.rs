@@ -680,7 +680,9 @@ fn fetch_history_inner(
             animation_messages.insert(message.real_id);
             continue;
         }
-        let video = video_attribute(media);
+        let flags = header.map_or(0, |row| row.flags);
+        let details = identity::document_details(media, flags);
+        let video = details.video.or_else(|| video_attribute(media));
         if !mime.starts_with("video/") && video.is_none() {
             continue;
         }
@@ -692,8 +694,6 @@ fn fetch_history_inner(
         let Some((document_id, access_hash, document_date)) = document_identity(media) else {
             continue;
         };
-        let flags = header.map_or(0, |row| row.flags);
-        let details = identity::document_details(media, flags);
         let edited = details
             .edited
             .map(|date| i64::from(date) * 1000)
@@ -852,13 +852,16 @@ fn video_attribute(media: &[u8]) -> Option<(i32, i32, i32)> {
     let mut position = 0usize;
     while position + 20 <= media.len() {
         if media[position..position + 4] == marker {
-            let mut reader = TLReader::new(&media[position + 4..]);
-            reader.uint().ok()?;
-            let duration = reader.int().ok()?.max(0);
-            let width = reader.int().ok()?.max(0);
-            let height = reader.int().ok()?.max(0);
-            if width > 0 && height > 0 {
-                return Some((duration, width, height));
+            let parsed = (|| {
+                let mut reader = TLReader::new(&media[position + 4..]);
+                reader.uint().ok()?;
+                let duration = reader.int().ok()?.max(0);
+                let width = reader.int().ok()?.max(0);
+                let height = reader.int().ok()?.max(0);
+                (width > 0 && height > 0).then_some((duration, width, height))
+            })();
+            if parsed.is_some() {
+                return parsed;
             }
         }
         position += 4;
@@ -2056,6 +2059,18 @@ mod tests {
         assert!(!has_animated_attribute(&bytes[..bytes.len() - 4]));
         assert!(!has_animated_attribute(&bytes[8..]));
         assert!(video_attribute(&bytes).is_some());
+    }
+
+    #[test]
+    fn malformed_video_attribute_candidates_do_not_hide_later_attributes() {
+        let mut bytes = 0x0EF0_2CE6u32.to_le_bytes().to_vec();
+        bytes.extend_from_slice(&[0, 0, 0, 0]);
+        bytes.extend_from_slice(&0x0EF0_2CE6u32.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&91i32.to_le_bytes());
+        bytes.extend_from_slice(&1080i32.to_le_bytes());
+        bytes.extend_from_slice(&1920i32.to_le_bytes());
+        assert_eq!(video_attribute(&bytes), Some((91, 1080, 1920)));
     }
 
     #[test]

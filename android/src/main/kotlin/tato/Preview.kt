@@ -24,13 +24,21 @@ import kotlinx.coroutines.sync.withPermit
 // Six samples still cover the whole clip while keeping a long video from occupying one of the
 // two wall decoders for tens of seconds before the first visible animation can be shown.
 private const val FRAMES = 6
-private const val PREVIEW_VERSION = "v4"
+private const val PREVIEW_VERSION = "v5"
 private const val INTERVAL_MS = 150
+private const val PREVIEW_LONG_EDGE = 480
 private const val COVER_HASH_LIMIT = 8L * 1024 * 1024
 private const val SMART_PREVIEW_BUDGET = 8L * 1024 * 1024
 internal const val WALL_DECODERS = 2
 internal val previewDecoders = Semaphore(WALL_DECODERS)
 private val generating = mutableSetOf<String>()
+
+private data class Filmstrip(
+    val bitmap: Bitmap,
+    val width: Int,
+    val height: Int,
+    val duration: Long
+)
 
 /** A short filmstrip lets the visible wall animate without one live player per tile. */
 @Composable
@@ -50,13 +58,20 @@ fun LoopPreview(vm: LibraryViewModel, video: Video, animate: Boolean) {
                 (vm.mode == ViewMode.SMART || vm.previewNetwork == "all" ||
                     (vm.previewNetwork == "wifi" && !app.metered))
             var coverHash = false
-            strip = withContext(Dispatchers.IO) {
+            val made = withContext(Dispatchers.IO) {
                 fun coverHashReady() = video.size > 0 && video.size <= COVER_HASH_LIMIT &&
                     app.media.cache.covers(video)
                 val target = File(app.previewDir, PREVIEW_VERSION + "-" + video.fileId + "-" + video.width + "x" + video.height + ".jpg")
                 if (target.isFile) {
                     target.setLastModified(System.currentTimeMillis())
-                    BitmapFactory.decodeFile(target.path)?.let { return@withContext it }
+                    BitmapFactory.decodeFile(target.path)?.let { bitmap ->
+                        return@withContext Filmstrip(
+                            bitmap,
+                            video.width.takeIf { it > 0 } ?: bitmap.width,
+                            video.height.takeIf { it > 0 } ?: bitmap.height,
+                            video.duration
+                        )
+                    }
                     target.delete()
                 }
                 // A watched video can be fully present in the range cache even when the
@@ -77,10 +92,11 @@ fun LoopPreview(vm: LibraryViewModel, video: Video, animate: Boolean) {
                         val budget = if (vm.mode == ViewMode.SMART) SMART_PREVIEW_BUDGET else 2L * 1024 * 1024
                         val ticket = app.media.previewTicket(online, budget)
                         try {
-                            makeStrip(app, video, target, ticket).also { sheet ->
-                                coverHash = sheet != null && coverHashReady()
-                                TatoDiagnostics.info("preview", "filmstrip ${if (sheet == null) "failed" else "ready"} " +
-                                    "file=${video.fileId.take(8)} elapsed=${android.os.SystemClock.elapsedRealtime() - started}ms")
+                            makeStrip(app, video, target, ticket).also { film ->
+                                coverHash = film != null && coverHashReady()
+                                val size = film?.let { " size=${it.bitmap.width}x${it.bitmap.height / FRAMES}" }.orEmpty()
+                                TatoDiagnostics.info("preview", "filmstrip ${if (film == null) "failed" else "ready"} " +
+                                    "file=${video.fileId.take(8)} elapsed=${android.os.SystemClock.elapsedRealtime() - started}ms$size")
                             }
                         } finally {
                             app.media.finishPreview(ticket)
@@ -95,7 +111,9 @@ fun LoopPreview(vm: LibraryViewModel, video: Video, animate: Boolean) {
                     }
                 }
             }
+            strip = made?.bitmap
             if (coverHash) vm.fingerprint(video)
+            made?.let { vm.observeMedia(video, it.width, it.height, it.duration) }
             if (strip != null) while (isActive) {
                 delay(INTERVAL_MS.toLong())
                 frame = (frame + 1) % FRAMES
@@ -111,7 +129,7 @@ fun LoopPreview(vm: LibraryViewModel, video: Video, animate: Boolean) {
     }
 }
 
-private suspend fun makeStrip(app: RecordApp, video: Video, file: File, ticket: ReadTicket): Bitmap? {
+private suspend fun makeStrip(app: RecordApp, video: Video, file: File, ticket: ReadTicket): Filmstrip? {
     val (source, url) = app.media.locate(video) ?: return null
     val retriever = MediaMetadataRetriever()
     var lease: Bridge.Lease? = null
@@ -124,11 +142,20 @@ private suspend fun makeStrip(app: RecordApp, video: Video, file: File, ticket: 
         }
         val duration = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()
             ?: video.duration
+        val rawWidth = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)
+            ?.toIntOrNull()?.takeIf { it > 0 } ?: video.width
+        val rawHeight = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)
+            ?.toIntOrNull()?.takeIf { it > 0 } ?: video.height
+        val rotation = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)
+            ?.toIntOrNull() ?: 0
+        val displaySize = orientedDimensions(rawWidth, rawHeight, rotation)
+        val ratio = if (displaySize.first > 0 && displaySize.second > 0) {
+            displaySize.first.toFloat() / displaySize.second
+        } else video.ratio
         // Sample the whole clip. Fixed early timestamps only described the intro
         // and could not distinguish videos that later diverged.
         val step = if (duration > 0) (duration / FRAMES).coerceAtLeast(1) else INTERVAL_MS.toLong()
-        val width = 240
-        val height = (width / video.ratio).toInt().coerceIn(90, 300)
+        val (width, height) = previewDimensions(ratio)
         val sheet = Bitmap.createBitmap(width, height * FRAMES, Bitmap.Config.RGB_565)
         val canvas = Canvas(sheet)
         val hashes = mutableListOf<String>()
@@ -157,14 +184,21 @@ private suspend fun makeStrip(app: RecordApp, video: Video, file: File, ticket: 
         if (video.size > 0 && video.size <= COVER_HASH_LIMIT) TatoDiagnostics.info("identity",
             "cover file=${video.fileId.take(8)} cache=" +
                 app.media.cache.cachedSpans(video).joinToString("|") { "${it.start}+${it.end - it.start}" })
-        temp.outputStream().buffered().use { sheet.compress(Bitmap.CompressFormat.JPEG, 80, it) }
+        temp.outputStream().buffered().use { sheet.compress(Bitmap.CompressFormat.JPEG, 85, it) }
         if (temp.renameTo(file)) trimPreviews(app.previewDir)
-        return sheet
+        return Filmstrip(sheet, displaySize.first, displaySize.second, duration)
     } finally {
         lease?.close()
         retriever.release()
         temp.delete()
     }
+}
+
+internal fun previewDimensions(ratio: Float, longEdge: Int = PREVIEW_LONG_EDGE): Pair<Int, Int> {
+    val safeEdge = longEdge.coerceAtLeast(1)
+    val safeRatio = ratio.takeIf { it.isFinite() && it > 0f } ?: 1f
+    return if (safeRatio >= 1f) safeEdge to (safeEdge / safeRatio).toInt().coerceAtLeast(1)
+    else (safeEdge * safeRatio).toInt().coerceAtLeast(1) to safeEdge
 }
 
 internal fun MediaMetadataRetriever.frame(us: Long, option: Int, width: Int, height: Int): Bitmap? {
@@ -179,11 +213,14 @@ internal fun MediaMetadataRetriever.frame(us: Long, option: Int, width: Int, hei
 
 private fun trimPreviews(dir: File) {
     val files = dir.listFiles { file ->
-        (file.name.startsWith("v3-") || file.name.startsWith(PREVIEW_VERSION + "-")) && file.extension == "jpg"
+        file.name.startsWith("v") && file.extension == "jpg"
     }.orEmpty()
-    var total = files.sumOf { it.length() }
+    val currentPrefix = PREVIEW_VERSION + "-"
+    files.filterNot { it.name.startsWith(currentPrefix) }.forEach { it.delete() }
+    val current = files.filter { it.name.startsWith(currentPrefix) && it.exists() }
+    var total = current.sumOf { it.length() }
     if (total < 256L * 1024 * 1024) return
-    for (file in files.sortedBy { it.lastModified() }) {
+    for (file in current.sortedBy { it.lastModified() }) {
         val size = file.length()
         if (file.delete()) total -= size
         if (total < 230L * 1024 * 1024) break
