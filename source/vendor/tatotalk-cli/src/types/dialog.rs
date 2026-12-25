@@ -146,38 +146,43 @@ pub fn parse_dialogs_full(raw: &[u8]) -> Result<(Vec<DialogItem>, Vec<EntityName
 
     // After the messages region, find a vector whose count == expect_chat_count and whose next ctor is a valid chat
     let vpat = C_VECTOR.to_le_bytes();
-    let mut found = None;
+    let mut located = None;
+    let mut fallback = None;
     let mut p = msg_region_start;
     while p + 12 <= raw.len() {
         if raw[p..p + 4] == vpat {
             let cnt = u32::from_le_bytes([raw[p + 4], raw[p + 5], raw[p + 6], raw[p + 7]]) as usize;
-            if cnt == expect_chat_count {
-                // Check: the next ctor (or nothing, when count=0) must be a valid chat ctor
-                if cnt == 0 {
-                    found = Some(p);
-                    break;
-                }
-                let q = p + 8;
-                if q + 4 <= raw.len() {
-                    let c = u32::from_le_bytes([raw[q], raw[q + 1], raw[q + 2], raw[q + 3]]);
-                    if matches!(
-                        c,
-                        C_CHANNEL | C_CHANNEL_FORBIDDEN | C_CHAT | C_CHAT_FORBIDDEN | C_CHAT_EMPTY
-                    ) {
-                        found = Some(p);
-                        break;
-                    }
+            // The next ctor (or nothing, when count=0) must be a valid chat ctor
+            let chat_head = if cnt == 0 {
+                true
+            } else if p + 12 <= raw.len() {
+                let c = u32::from_le_bytes([raw[p + 8], raw[p + 9], raw[p + 10], raw[p + 11]]);
+                is_chat_ctor(c)
+            } else {
+                false
+            };
+            if chat_head && fallback.is_none() {
+                // A dialog may reference a chat the server omits, so the count
+                // is a hint. The first chat-headed vector after the messages
+                // region is still the chats vector; entity ctors do not occur
+                // inside message bodies.
+                fallback = Some(p);
+            }
+            if chat_head && cnt == expect_chat_count {
+                located = Some(p);
+                break;
                 }
             }
-        }
         p += 4;
     }
+    let found = located.or(fallback);
     match found {
         Some(pos) => r.pos = pos,
         None => {
             return Err(format!(
-                "failed to locate chats vector (expected {} chat/channel)",
-                expect_chat_count
+                "failed to locate chats vector (expected {} chat/channel, response {} bytes)",
+                expect_chat_count,
+                raw.len()
             ))
         }
     }

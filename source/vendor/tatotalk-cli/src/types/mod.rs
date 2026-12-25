@@ -44,6 +44,8 @@ pub const C_MESSAGES_AFFECTED_HISTORY: u32 = 0xB45C69D1;
 
 // ---- chat / user structs (names inside dialogs) ----
 pub const C_CHANNEL: u32 = 0x450B7115;
+/// Newer channel layout; the leading flags/id/access_hash/title fields match C_CHANNEL
+pub const C_CHANNEL_V2: u32 = 0xD31A961E;
 pub const C_CHANNEL_FORBIDDEN: u32 = 0x289DA732;
 pub const C_CHAT: u32 = 0xB7E37196;
 pub const C_CHAT_FORBIDDEN: u32 = 0x07328BDB;
@@ -53,6 +55,15 @@ pub const C_USER_POTATO: u32 = 0xBCB626C1;
 /// Standard MTProto user constructor (server switched to this after the 2026-11-28 upgrade)
 pub const C_USER: u32 = 0x2E13F4C3;
 pub const C_USER_EMPTY: u32 = 0x200250BA;
+
+/// Chat and channel constructors may share one chats vector, so every
+/// location check must accept the full set.
+pub const fn is_chat_ctor(c: u32) -> bool {
+    matches!(
+        c,
+        C_CHANNEL | C_CHANNEL_V2 | C_CHANNEL_FORBIDDEN | C_CHAT | C_CHAT_FORBIDDEN | C_CHAT_EMPTY
+    )
+}
 
 // ---- media types ----
 pub const C_MEDIA_PHOTO: u32 = 0xB5223B0F;

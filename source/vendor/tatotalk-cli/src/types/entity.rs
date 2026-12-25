@@ -135,7 +135,7 @@ pub(super) fn read_user_entity_strict(r: &mut TLReader) -> Option<EntityName> {
 /// Strict read_chat_entity.
 pub(super) fn read_chat_entity_strict(r: &mut TLReader) -> Option<EntityName> {
     let c = r.ctor().ok()?;
-    let ptype = if c == C_CHANNEL { "channel" } else if c == C_CHAT { "chat" } else { return None; };
+    let ptype = if c == C_CHANNEL || c == C_CHANNEL_V2 { "channel" } else if c == C_CHAT { "chat" } else { return None; };
     let _flags = r.int().ok()?;
     let id = r.uint().ok()?;
     let access_hash = r.ulong().ok()?;
@@ -244,10 +244,7 @@ pub(super) fn scan_entity_starts(raw: &[u8], from: usize, want: usize, chats: bo
     while pos + 4 <= raw.len() && out.len() < want {
         let c = u32::from_le_bytes([raw[pos], raw[pos + 1], raw[pos + 2], raw[pos + 3]]);
         let ok = if chats {
-            matches!(
-                c,
-                C_CHANNEL | C_CHANNEL_FORBIDDEN | C_CHAT | C_CHAT_FORBIDDEN | C_CHAT_EMPTY
-            )
+            is_chat_ctor(c)
         } else {
             matches!(c, C_USER | C_USER_POTATO | C_USER_EMPTY)
         };
@@ -274,7 +271,7 @@ pub(super) fn read_chat_entity(r: &mut TLReader) -> Option<EntityName> {
     let pos0 = r.pos;
     let c = r.ctor().ok()?;
     let ptype = match c {
-        C_CHANNEL | C_CHANNEL_FORBIDDEN => "channel",
+        C_CHANNEL | C_CHANNEL_V2 | C_CHANNEL_FORBIDDEN => "channel",
         C_CHAT | C_CHAT_FORBIDDEN => "chat",
         C_CHAT_EMPTY => {
             let id = r.uint().ok()?;

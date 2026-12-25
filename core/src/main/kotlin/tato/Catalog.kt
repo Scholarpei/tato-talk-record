@@ -34,8 +34,8 @@ fun Browse.inZone(zone: ZoneId): Browse {
     return copy(since = span.start, until = span.end, dateZone = zone.id)
 }
 
-enum class ScanState { WAITING, RUNNING, PAUSED, STOPPED, OFFLINE, AUTH, FAILED, COMPLETE }
-enum class ScanError { NETWORK, LOGIN, PERMISSION, RATE_LIMIT, STALLED, REVERSED, LOOP, INVALID_PAGE, STORAGE, SOURCE }
+enum class ScanState { WAITING, RUNNING, PAUSED, STOPPED, OFFLINE, AUTH, GONE, FAILED, COMPLETE }
+enum class ScanError { NETWORK, LOGIN, PERMISSION, GONE, RATE_LIMIT, STALLED, REVERSED, LOOP, INVALID_PAGE, STORAGE, SOURCE }
 
 data class CatalogTask(
     val dialog: String,
@@ -78,7 +78,11 @@ private const val DAY_MS = 86_400_000L
 
 data class CatalogPage(
     val videos: List<Item>, val nextOffset: Long, val oldestId: Long, val newestId: Long,
-    val scanned: Int, val oldestSent: Long = 0, val ended: Boolean = scanned == 0
+    val scanned: Int, val oldestSent: Long = 0, val ended: Boolean = scanned == 0,
+    // The source pre-filtered this page to attachments, so an unfiltered
+    // control page must confirm it before its coverage is trusted.
+    val filtered: Boolean = false,
+    val connectMs: Long = 0, val requestMs: Long = 0, val mediaMs: Long = 0, val probe: String = ""
 )
 
 data class PageCommit(val task: CatalogTask, val added: Int = 0, val changed: Int = 0, val retired: Int = 0)
