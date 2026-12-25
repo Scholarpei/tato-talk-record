@@ -244,7 +244,8 @@ class TatoPersonalMedia(context: Context) {
             } else {
                 val lease = application.bridge.lease(source, url, ticket, sequential = false)
                 leaseRef.set(lease)
-                val sourceData = RangeDataSource(lease.url, source.size)
+                val sourceData = RangeDataSource(lease.url, source.size, reserveHeadroom = BLOCK.toLong())
+                sourceData.budgetAllowsPrefetch = { ticket.budgetRemaining() >= BLOCK.toLong() + BLOCK }
                 rangeRef.set(sourceData)
                 token.throwIfCancelled()
                 sourceData.ensureLength()
@@ -327,7 +328,8 @@ class TatoPersonalMedia(context: Context) {
     }
 
     private companion object {
-        const val POSTER_NETWORK_BUDGET = 2L * 1024 * 1024
+        // 16 blocks of budget prevents false 502s from lookahead while typical covers read 3-5.
+        const val POSTER_NETWORK_BUDGET = 4L * 1024 * 1024
     }
 
     fun retainedSource(video: Video): String? {

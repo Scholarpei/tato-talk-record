@@ -86,6 +86,7 @@ internal class PreviewWorkQueue(
     private val runningByKey = HashMap<String, Entry>()
     private var sequence = 0L
     private var windowOrder = emptyMap<String, Int>()
+    private var motionKeys = emptySet<String>()
     private var windowActive = false
     private var closed = false
     private var runningCount = 0
@@ -93,25 +94,32 @@ internal class PreviewWorkQueue(
     val activeCount: Int get() = lock.withLock { runningCount }
     val queuedCount: Int get() = lock.withLock { pending.size }
 
+    /** True when a static high-quality cover is waiting for a decoder slot behind motion work. */
+    val hasQueuedPosters: Boolean get() = lock.withLock {
+        pending.any { it.priority <= POSTER_PRIORITY && !it.cancelled && !it.done }
+    }
+
     init {
         repeat(workers) {
             scope.launch(Dispatchers.IO) { workerLoop() }
         }
     }
 
-    fun updateWindow(visibleKeys: List<String>, active: Boolean) {
+    fun updateWindow(visibleKeys: List<String>, active: Boolean, motionVisibleKeys: Collection<String> = visibleKeys) {
         lock.withLock {
             windowOrder = visibleKeys.withIndex().associate { it.value to it.index }
+            motionKeys = motionVisibleKeys.toSet()
             windowActive = active
             val stale = pending.filter {
-                it.priority > 0 && it.rowId !in windowOrder
+                it.priority > 0 && (it.rowId !in windowOrder || (it.priority == FILMSTRIP_PRIORITY && it.rowId !in motionKeys))
             }
             if (stale.isNotEmpty()) {
                 pending.removeAll(stale.toSet())
                 stale.forEach { finishLocked(it, null) }
             }
             runningByKey.values.toList().forEach { entry ->
-                if (entry.priority > 0 && entry.rowId !in windowOrder) cancelLocked(entry)
+                if (entry.priority > 0 && (entry.rowId !in windowOrder ||
+                        (entry.priority == FILMSTRIP_PRIORITY && entry.rowId !in motionKeys))) cancelLocked(entry)
             }
             signal.signalAll()
         }
@@ -204,7 +212,10 @@ internal class PreviewWorkQueue(
     private fun pickNextLocked(): Entry? {
         if (closed) return null
         val ready = pending.filter { entry ->
-            entry.priority == 0 || (windowActive && windowOrder.containsKey(entry.rowId))
+            entry.priority == 0 || (
+                windowActive && windowOrder.containsKey(entry.rowId) &&
+                    (entry.priority != FILMSTRIP_PRIORITY || motionKeys.contains(entry.rowId))
+                )
         }
         val chosen = ready.minWithOrNull(
             compareBy<Entry> { it.priority }

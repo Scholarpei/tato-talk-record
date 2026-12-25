@@ -132,6 +132,38 @@ class PreviewWorkQueueTest {
     }
 
     @Test
+    fun smartPreviewOnlyRunsMotionForCenterTargets() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val queue = PreviewWorkQueue(scope = scope)
+        try {
+            val centerRan = AtomicInteger()
+            val edgeRan = AtomicInteger()
+            queue.updateWindow(
+                listOf("edge", "c1", "c2", "c3"),
+                active = true,
+                motionVisibleKeys = listOf("c1", "c2", "c3")
+            )
+            val edgeJob = async(Dispatchers.IO) {
+                queue.submit("s-edge", priority = FILMSTRIP_PRIORITY, rowId = "edge") {
+                    edgeRan.incrementAndGet(); 1
+                }
+            }
+            val c1Job = async(Dispatchers.IO) {
+                queue.submit("s-c1", priority = FILMSTRIP_PRIORITY, rowId = "c1") {
+                    centerRan.incrementAndGet(); 1
+                }
+            }
+            assertEquals(1, c1Job.await())
+            delay(150)
+            assertEquals(0, edgeRan.get(), "non-center card must not decode filmstrip in smart preview")
+            edgeJob.cancel()
+        } finally {
+            queue.close()
+            scope.cancel()
+        }
+    }
+
+    @Test
     fun sharpThumbnailGateOnlySkipsAdequateCovers() {
         assertFalse(isThumbnailSharpEnough(140, 250))
         assertFalse(isThumbnailSharpEnough(168, 300))

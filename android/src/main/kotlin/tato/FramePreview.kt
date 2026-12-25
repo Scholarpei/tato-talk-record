@@ -49,7 +49,8 @@ internal data class RangeSourceStats(
 internal class RangeDataSource(
     address: String,
     size: Long,
-    private val prefetchBlocks: Int = PREFETCH_BLOCKS
+    private val prefetchBlocks: Int = DEFAULT_PREFETCH_BLOCKS,
+    private val reserveHeadroom: Long = 0L
 ) : MediaDataSource() {
     private val url = URL(address)
     @Volatile private var length = size
@@ -166,25 +167,40 @@ internal class RangeDataSource(
     }
 
     private var lastDemandStart = -1L
-    private var forwardHits = 0
 
     private fun scheduleAhead(firstStart: Long) {
         if (closed) return
         val previous = lastDemandStart
         lastDemandStart = firstStart
-        if (previous < 0) return
-        // Only prefetch contiguously when the consumer is reading forward; on a large seek MP4
-        // parsers jump to index/moov or another keyframe and ahead blocks would just waste budget.
-        val delta = firstStart - previous
-        if (delta <= 0 || delta > 4L * BLOCK) return
-        forwardHits++
-        val count = (if (forwardHits >= 2) prefetchBlocks else 2).coerceIn(1, 6)
-        for (index in 0 until count) {
-            val start = firstStart + (index + 1).toLong() * BLOCK
+        val contiguous = previous >= 0 && firstStart > previous && firstStart - previous <= 2L * BLOCK
+        // Covers only consume ~3-5 blocks each. Prefetching 12 blocks downloaded 3x more bytes than
+        // needed and slowed every block from ~10ms to ~2700ms. Keep lookahead tight (2-3 blocks)
+        // and only widen when the parser is actually reading sequentially.
+        val lookahead = (if (contiguous) prefetchBlocks else 2).coerceIn(0, 4)
+        for (index in 1..lookahead) {
+            val start = firstStart + index.toLong() * BLOCK
             if (start >= length) break
             if (cached(start) != null) continue
-            runCatching { futureFor(start) }
+            // Leave headroom in the caller's budget for real demand blocks so speculative
+            // prefetches never starve MediaMetadataRetriever into an immediate HTTP 502.
+            if (reserveHeadroom > 0 && !futureInFlightOrCached(start) && !canPrefetchAhead()) break
+            runCatching { prefetchFuture(start) }
         }
+    }
+
+    @Volatile var budgetAllowsPrefetch: () -> Boolean = { true }
+
+    private fun canPrefetchAhead(): Boolean = runCatching { budgetAllowsPrefetch() }.getOrDefault(false)
+    private fun futureInFlightOrCached(start: Long): Boolean = synchronized(cacheLock) {
+        blocks.containsKey(start) || inflight.containsKey(start)
+    }
+
+    private fun prefetchFuture(start: Long): CompletableFuture<ByteArray> {
+        val future = futureFor(start)
+        // Speculative prefetches must not log HTTP 502 budget rejections as errors or fail a
+        // later real read if the budget ran out before the block finished.
+        future.exceptionally { null }
+        return future
     }
 
     private fun futureFor(start: Long): CompletableFuture<ByteArray> {
@@ -270,7 +286,7 @@ internal class RangeDataSource(
     }
 
     private companion object {
-        const val PREFETCH_BLOCKS = 4
+        const val DEFAULT_PREFETCH_BLOCKS = 12
         const val TIMEOUT = 15_000
         const val READ_TIMEOUT = 12_000
         const val CACHED_BLOCKS = 32

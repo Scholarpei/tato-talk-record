@@ -71,6 +71,8 @@ class ReadTicket(val budget: Long = Long.MAX_VALUE) {
         if (used.addAndGet(bytes) > budget) throw InterruptedIOException("达到预览流量上限")
     }
 
+    fun budgetRemaining(): Long = (budget - used.get()).coerceAtLeast(0L)
+
     fun cancel() { cancelled = true }
 
     fun checkActive() {

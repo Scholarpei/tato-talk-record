@@ -143,11 +143,23 @@ fun Wall(vm: LibraryViewModel, grid: LazyStaggeredGridState, saved: Boolean, cov
         vm.previewNetwork, vm.playback) {
         active = emptySet()
         vm.cancelPosterPrefetch()
-        if (!inFront || isScrolling) return@LaunchedEffect
+        if (!inFront || isScrolling) {
+            val visibleKeys = grid.layoutInfo.visibleItemsInfo.mapNotNull { it.key as? String }
+            vm.app.previewQueue.updateWindow(visibleKeys, false, emptyList())
+            return@LaunchedEffect
+        }
         delay(300)
         val info = grid.layoutInfo
         val center = (info.viewportStartOffset + info.viewportEndOffset) / 2
         val visible = info.visibleItemsInfo.sortedBy { abs(it.offset.y + it.size.height / 2 - center) }
+        val allKeys = visible.mapNotNull { it.key as? String }
+        val activeIndices = when (vm.mode) {
+            ViewMode.SMART -> visible.take(vm.dynamicPreviewCount).map { it.index }
+            ViewMode.MOTION -> visible.map { it.index }
+            ViewMode.OFF -> emptyList()
+        }
+        val motionKeys = visible.filter { it.index in activeIndices }.mapNotNull { it.key as? String }
+        vm.app.previewQueue.updateWindow(allKeys, vm.playback == null, motionKeys)
         active = when (vm.mode) {
             ViewMode.SMART -> visible.take(vm.dynamicPreviewCount).map { it.index }.toSet()
             ViewMode.MOTION -> visible.map { it.index }.toSet()
@@ -402,7 +414,7 @@ private fun VideoCard(vm: LibraryViewModel, card: Card, animate: Boolean, previe
         // treating its initial null as "no thumbnail" and launching an unneeded video decode.
         var resolved = poster
         if (resolved == null) {
-            resolved = kotlinx.coroutines.withTimeoutOrNull(3_500L) {
+            resolved = kotlinx.coroutines.withTimeoutOrNull(1_500L) {
                 snapshotFlow { poster }.filterNotNull().first()
             }
         }
@@ -413,7 +425,7 @@ private fun VideoCard(vm: LibraryViewModel, card: Card, animate: Boolean, previe
             if (isThumbnailSharpEnough(bounds.outWidth, bounds.outHeight)) return@LaunchedEffect
         }
         // Let base thumbnails finish loading in priority; HQ frame is only a progressive upgrade.
-        kotlinx.coroutines.delay(400)
+        kotlinx.coroutines.delay(150)
         vm.app.tatoMedia.highQualityPoster(video)?.let { frame ->
             highQualityPoster = java.io.File(frame.path)
             vm.observeMedia(video, frame.width, frame.height, frame.duration)

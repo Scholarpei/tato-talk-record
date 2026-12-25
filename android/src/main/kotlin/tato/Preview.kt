@@ -29,7 +29,7 @@ private const val INTERVAL_MS = 150
 private const val PREVIEW_LONG_EDGE = 480
 private const val COVER_HASH_LIMIT = 8L * 1024 * 1024
 private const val SMART_PREVIEW_BUDGET = 8L * 1024 * 1024
-private const val MOTION_PREVIEW_BUDGET = 4L * 1024 * 1024
+private const val MOTION_PREVIEW_BUDGET = 6L * 1024 * 1024
 internal const val WALL_DECODERS = 2
 internal val previewDecoders = Semaphore(WALL_DECODERS)
 private val generating = mutableSetOf<String>()
@@ -42,15 +42,19 @@ private class Filmstrip(
     var blocks: Int = 0
 )
 
+/** Awaiting static covers take priority over the remaining motion frames. */
+private class PosterPriorityYield : Exception()
+
 /** A short filmstrip lets the visible wall animate without one live player per tile. */
 @Composable
 fun LoopPreview(vm: LibraryViewModel, video: Video, animate: Boolean, visible: Boolean) {
     val app = vm.app
     var strip by remember(video.fileId, video.version) { mutableStateOf<Bitmap?>(null) }
+    var yieldedOnce by remember(video.rowId, video.fileId) { mutableStateOf(false) }
     var frame by remember(video.fileId, video.version) { mutableIntStateOf(0) }
     val owner = LocalLifecycleOwner.current
-    LaunchedEffect(animate, video.fileId, video.version, vm.previewNetwork, owner, visible) {
-        if (!animate) {
+    LaunchedEffect(animate, video.fileId, video.version, vm.previewNetwork, owner, visible, yieldedOnce) {
+        if (!animate || yieldedOnce) {
             strip = null
             frame = 0
             return@LaunchedEffect
@@ -60,6 +64,7 @@ fun LoopPreview(vm: LibraryViewModel, video: Video, animate: Boolean, visible: B
                 (vm.mode == ViewMode.SMART || vm.previewNetwork == "all" ||
                     (vm.previewNetwork == "wifi" && !app.metered))
             var coverHash = false
+            var yieldedFlag = false
             val made = withContext(Dispatchers.IO) {
                 fun coverHashReady() = video.size > 0 && video.size <= COVER_HASH_LIMIT &&
                     app.media.cache.covers(video)
@@ -101,7 +106,7 @@ fun LoopPreview(vm: LibraryViewModel, video: Video, animate: Boolean, visible: B
                         var madeStrip: Filmstrip? = null
                         try {
                             token.throwIfCancelled()
-                            val budget = if (vm.mode == ViewMode.SMART) SMART_PREVIEW_BUDGET else MOTION_PREVIEW_BUDGET
+        val budget = if (vm.mode == ViewMode.SMART) SMART_PREVIEW_BUDGET else MOTION_PREVIEW_BUDGET
                             val ticket = app.media.previewTicket(online, budget)
                             try {
                                 madeStrip = makeStrip(app, video, target, ticket, token)
@@ -118,6 +123,12 @@ fun LoopPreview(vm: LibraryViewModel, video: Video, animate: Boolean, visible: B
                             madeStrip?.also { coverHash = coverHashReady() }
                         } catch (cancelled: CancellationException) {
                             throw cancelled
+                        } catch (_: PosterPriorityYield) {
+                            TatoDiagnostics.info("preview",
+                                "filmstrip yielded to cover file=${video.fileId.take(8)} " +
+                                    "elapsed=${android.os.SystemClock.elapsedRealtime() - started}ms")
+                            yieldedFlag = true
+                            null
                         } catch (failure: Exception) {
                             if (token.cancelled) {
                                 TatoDiagnostics.info("preview",
@@ -133,6 +144,7 @@ fun LoopPreview(vm: LibraryViewModel, video: Video, animate: Boolean, visible: B
                 }
             }
             strip = made?.bitmap
+            if (yieldedFlag) yieldedOnce = true
             if (coverHash) vm.fingerprint(video)
             made?.let { vm.observeMedia(video, it.width, it.height, it.duration) }
             if (strip != null) while (isActive) {
@@ -175,7 +187,8 @@ private suspend fun makeStrip(
         else {
             val createdLease = app.bridge.lease(source, url, ticket, sequential = false)
             lease = createdLease
-            val createdSource = RangeDataSource(createdLease.url, source.size, prefetchBlocks = 3)
+            val createdSource = RangeDataSource(createdLease.url, source.size, prefetchBlocks = 4)
+            createdSource.budgetAllowsPrefetch = { ticket.budgetRemaining() >= BLOCK.toLong() + BLOCK }
             rangeSource = createdSource
             token.throwIfCancelled()
             createdSource.ensureLength()
@@ -194,9 +207,9 @@ private suspend fun makeStrip(
         val ratio = if (displaySize.first > 0 && displaySize.second > 0) {
             displaySize.first.toFloat() / displaySize.second
         } else video.ratio
-        // Keep all samples in the leading window so sequential prefetch actually helps and a
-        // 4 MiB preview budget is never blown by six far-apart seeks across the whole file.
-        val span = if (duration > 0) minOf(duration / 3, 60_000L).coerceAtLeast(INTERVAL_MS.toLong() * FRAMES)
+        // Keep all samples within the first ~12s (or third of short clips) so the six keyframes
+        // sit near the file head where sequential prefetch works and 6 MiB budget never aborts.
+        val span = if (duration > 0) minOf(duration / 3, 12_000L).coerceAtLeast(INTERVAL_MS.toLong() * FRAMES)
             else INTERVAL_MS.toLong() * FRAMES
         val step = (span / FRAMES).coerceAtLeast(1)
         val (width, height) = previewDimensions(ratio)
@@ -206,6 +219,7 @@ private suspend fun makeStrip(
         for (index in 0 until FRAMES) {
             token.throwIfCancelled()
             currentCoroutineContext().ensureActive()
+            if (index == 2 && app.previewQueue.hasQueuedPosters) throw PosterPriorityYield()
             ticket.checkActive()
             val timestamp = index * step * 1000
             val bitmap = retriever.frame(timestamp, MediaMetadataRetriever.OPTION_CLOSEST_SYNC,

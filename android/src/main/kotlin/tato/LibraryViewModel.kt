@@ -751,6 +751,13 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
                     for (target in library.sampleTargets(visible)) {
                         ensureActive()
                         if (playback != null) break
+                        // Background dedup sampling reads five scattered video blocks per file and
+                        // competes with thumbnails and visible covers. Yield while wall covers are
+                        // actively queued so scrolling and cover loading stay responsive.
+                        while (playback == null && app.previewQueue.queuedCount > 0 && currentCoroutineContext().isActive) {
+                            kotlinx.coroutines.delay(400)
+                        }
+                        if (playback != null) break
                         if (!checked.add(target.fileId)) continue
                         val fetch = onlinePreview()
                         val id = target.fileId.take(8)
