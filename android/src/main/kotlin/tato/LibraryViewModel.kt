@@ -87,6 +87,9 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     // immediately while the durable preference write finishes in the background.
     private var rememberedQuery: Browse? = null
     private var rememberedAnchor: PageKey? = null
+    private var visibleRows = emptyList<String>()
+    private var lastPlayedCard: Card? = null
+    private val retainedRows = mutableSetOf<String>()
     private var posterPrefetch: Job? = null
     private var posterPrefetchFrom = -1
     private val posterPrefetchSlots = Semaphore(2)
@@ -173,12 +176,19 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         if (posterPrefetchFrom >= 0) prefetchPosters(posterPrefetchFrom)
     }
 
+    private fun onlinePreview() = previewNetwork == "all" || (previewNetwork == "wifi" && !app.metered)
+
+    fun posterWindow(from: Int): List<Card> {
+        if (from !in cards.indices) return emptyList()
+        return cards.subList(from, minOf(cards.size, from + maxOf(12, columns * 6))).toList()
+    }
+
     fun prefetchPosters(from: Int) {
         posterPrefetchFrom = from
         posterPrefetch?.cancel()
         if (playback != null || from < 0) return
-        val online = previewNetwork == "all" || (previewNetwork == "wifi" && !app.metered)
-        val window = cards.drop(from).take((columns * 6).coerceAtLeast(12))
+        val online = onlinePreview()
+        val window = posterWindow(from)
         if (window.isEmpty()) return
         posterPrefetch = viewModelScope.launch {
             for (card in window) {
@@ -222,7 +232,48 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch(Dispatchers.IO) { library.rememberView(view, marker) }
     }
 
-    fun reload(next: Browse = query, resetPosition: Boolean = false, restore: Boolean = false) {
+    fun visibleWallRows(rows: List<String>) {
+        visibleRows = rows
+    }
+
+    fun playingWallCard(card: Card) {
+        lastPlayedCard = card
+    }
+
+    // The current wall owns its representative rows. The library still owns
+    // membership, source counts and shared state, including after a split.
+    private fun mergePreferences(): List<Card> {
+        val rows = cards.associateBy { it.video.rowId }
+        // A progress event can remove the played row from Fresh just before
+        // the player's fingerprint arrives. Keep that original row available.
+        val played = lastPlayedCard?.let { old ->
+            val id = old.video.rowId
+            when {
+                id in visibleRows -> rows[id] ?: old
+                id !in rows -> old
+                else -> null
+            }
+        }
+        return (listOfNotNull(played) + visibleRows.mapNotNull(rows::get) +
+            retainedRows.mapNotNull(rows::get)).distinctBy { it.video.rowId }
+    }
+
+    fun reload(request: Browse = query, resetPosition: Boolean = false, restore: Boolean = false,
+               regroup: Boolean = false) {
+        val next = when (request.filter) {
+            Filter.ALL, Filter.SEEN, Filter.FRESH -> request.copy(byDialog = true)
+            else -> request
+        }
+        val windowStart = anchor
+        val windowSize = if (regroup) maxOf(80, cards.size) else 80
+        val preferred = if (regroup && next.filter in setOf(Filter.ALL, Filter.SEEN, Filter.FRESH)) {
+            mergePreferences()
+        } else emptyList()
+        val previous = retainedRows.toSet()
+        if (!regroup) {
+            retainedRows.clear()
+            lastPlayedCard = null
+        }
         newVideos = false
         task?.cancel()
         refreshDetails?.cancel()
@@ -232,17 +283,37 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         loading = true
         task = viewModelScope.launch {
             try {
-                val (page, marker) = withContext(Dispatchers.IO) {
-                    val marker = if (restore && rememberedQuery == next) {
+                val (page, marker, retained) = withContext(Dispatchers.IO) {
+                    val marker = if (regroup) windowStart else if (restore && rememberedQuery == next) {
                         rememberedAnchor
                     } else if (restore) {
                         library.savedAnchor(next)
                     } else null
                     // Include the anchor itself and resume in the existing ordering.
                     val before = marker?.inclusiveBoundary(next.oldest)
-                    val partial = library.page(next, before)
-                    if (marker != null && partial.items.isEmpty()) library.page(next) to null
-                    else partial to marker
+                    var partial = library.page(next, before, windowSize)
+                    while (partial.next != null && partial.items.size < windowSize) {
+                        val more = library.page(next, partial.next, windowSize - partial.items.size)
+                        partial = CardPage(partial.items + more.items, more.next)
+                    }
+                    val keep = preferred.mapNotNull { old ->
+                        val current = library.card(old.video.rowId) ?: return@mapNotNull null
+                        current.takeIf { it.sources > old.sources ||
+                            (old.video.rowId in previous && it.sources == old.sources) }
+                    }.distinctBy(next::cardKey)
+                    if (keep.isNotEmpty()) {
+                        val keys = keep.mapTo(hashSetOf(), next::cardKey)
+                        val rows = partial.items.filterNot { next.cardKey(it) in keys } + keep
+                        val order = compareBy<Card>({ it.video.sent }, { it.video.rowId })
+                        partial = partial.copy(items = rows.sortedWith(if (next.oldest) order else order.reversed()))
+                    }
+                    if (marker != null && partial.items.isEmpty()) Triple(library.page(next), null, keep)
+                    else Triple(partial, marker, keep)
+                }
+                retainedRows.clear()
+                retained.mapTo(retainedRows) { it.video.rowId }
+                if (next.watchFilter == Filter.FRESH && retained.any { it.watched && it.video.rowId !in previous }) {
+                    notice("已合并到当前位置，刷新后可在「已看」中找到")
                 }
                 anchor = marker
                 cards.clear()
@@ -321,7 +392,8 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
 
     private fun reconcileWall() {
         if (playback != null || !wallReady) return
-        val removed = cards.filterNot(query::matchesState).toSet()
+        val removed = cards.filterNot { query.matchesState(it) ||
+            (query.watchFilter == Filter.FRESH && it.video.rowId in retainedRows && !it.disliked) }.toSet()
         if (removed.isNotEmpty()) {
             cards.removeAll(removed)
             if (cards.size < 24) more()
@@ -524,7 +596,11 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
             playback?.review?.takeIf { it.groupId in ids }?.let {
                 playback = playback?.copy(review = transform(it))
             }
-            if (action == Action.WATCH || action == Action.RESET || action == Action.DISLIKE) refreshDialogs()
+            if (action == Action.WATCH || action == Action.RESET || action == Action.DISLIKE) {
+                if (lastPlayedCard?.groupId in ids) lastPlayedCard = null
+                for (card in cards) if (card.groupId in ids) retainedRows.remove(card.video.rowId)
+                refreshDialogs()
+            }
             reconcileWall()
             onDone()
             if (action == Action.DISLIKE) notice("已标记看过并跳过") {
@@ -616,6 +692,54 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    suspend fun comparePosterSamples(videos: List<Video>) {
+        if (playback != null || videos.isEmpty()) return
+        try {
+            withContext(Dispatchers.IO) {
+                val checked = mutableSetOf<String>()
+                for (visible in videos.distinctBy { it.fileId }) {
+                    ensureActive()
+                    if (playback != null) break
+                    for (target in library.sampleTargets(visible)) {
+                        ensureActive()
+                        if (playback != null) break
+                        if (!checked.add(target.fileId)) continue
+                        val fetch = onlinePreview()
+                        val id = target.fileId.take(8)
+                        TatoDiagnostics.info("identity", "poster start file=$id size=${target.size} online=$fetch")
+                        val proofs = try {
+                            app.media.sample(target, fetch) {
+                                isActive && playback == null && (!fetch || onlinePreview())
+                            }
+                        } catch (failure: IOException) {
+                            TatoDiagnostics.info("identity", "poster interrupted file=$id error=${failure.javaClass.simpleName}")
+                            continue
+                        }
+                        if (proofs.isEmpty()) {
+                            TatoDiagnostics.info("identity", "poster incomplete file=$id active=$isActive playing=${playback != null}")
+                            continue
+                        }
+                        // A completed proof survives scrolling or a playback interrupt on its peer.
+                        val changed = library.storeFingerprints(proofs)
+                        TatoDiagnostics.info("identity", "poster proof file=$id ${proofs.first().type}@${proofs.first().coverage} " +
+                            "regrouped=$changed watched=${library.watched(target.fileId)}")
+                        app.enqueueSync()
+                        if (changed) {
+                            viewModelScope.launch {
+                                while (playback != null) delay(500)
+                                reload(regroup = true)
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            TatoDiagnostics.error("identity", "poster sampling failed", failure)
+        }
+    }
+
     private val pendingProofs = linkedMapOf<String, Video>()
     private val hashedFiles = mutableSetOf<String>()
     private var fingerprintJob: Job? = null
@@ -651,19 +775,17 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
                 pendingProofs.remove(file)
                 if (proofs.isNotEmpty()) {
                     withContext(Dispatchers.IO) {
-                        val previous = library.encodingOf(file)
-                        library.storeFingerprints(proofs)
-                        val current = library.encodingOf(file)
+                        val regrouped = library.storeFingerprints(proofs)
                         TatoDiagnostics.info("identity",
                             "proof file=${file.take(8)} ${proofs.joinToString { it.type + "@" + it.coverage }} " +
-                                "encoding=${current.take(8)} merged=${previous != current}")
-                        if (previous != current || proofs.any { it.type == "sha256" }) merged = true
+                                "regrouped=$regrouped")
+                        if (regrouped) merged = true
                         app.enqueueSync()
                     }
                     if (proofs.any { it.type == "sha256" }) hashedFiles.add(file)
                 }
             }
-                if (merged && playback == null) reload(restore = true)
+                if (merged && playback == null) reload(regroup = true)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {

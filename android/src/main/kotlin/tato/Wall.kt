@@ -26,10 +26,12 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import coil.compose.AsyncImage
 import java.time.*
 import java.time.format.DateTimeFormatter
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlin.math.abs
 
@@ -102,6 +104,14 @@ fun Wall(vm: LibraryViewModel, grid: LazyStaggeredGridState, saved: Boolean, cov
     }
     LaunchedEffect(grid) {
         snapshotFlow {
+            val layout = grid.layoutInfo
+            val center = (layout.viewportStartOffset + layout.viewportEndOffset) / 2
+            layout.visibleItemsInfo.sortedBy { abs(it.offset.y + it.size.height / 2 - center) }
+                .mapNotNull { it.key as? String }
+        }.collect(vm::visibleWallRows)
+    }
+    LaunchedEffect(grid) {
+        snapshotFlow {
             val index = grid.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
             index to cards.size
         }.distinctUntilChanged().collect { (index, size) ->
@@ -120,6 +130,19 @@ fun Wall(vm: LibraryViewModel, grid: LazyStaggeredGridState, saved: Boolean, cov
         active = if (vm.mode == ViewMode.SMART) visible.take(3).map { it.index }.toSet()
                  else visible.map { it.index }.toSet()
         info.visibleItemsInfo.maxOfOrNull { it.index }?.let { vm.prefetchPosters(it + 1) }
+    }
+    // Finish the current comparison across scroll events. Keep only the newest
+    // visible and prefetched poster window while a transfer is in progress.
+    LaunchedEffect(grid, owner, inFront, query, vm.previewNetwork, vm.catalogVersion, vm.columns) {
+        if (!inFront) return@LaunchedEffect
+        owner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            snapshotFlow {
+                val visible = grid.layoutInfo.visibleItemsInfo.map { it.index }
+                val next = (visible.maxOrNull() ?: -1) + 1
+                if (!vm.wallReady || next == 0) emptyList()
+                else visible.mapNotNull { cards.getOrNull(it)?.video } + vm.posterWindow(next).map { it.video }
+            }.conflate().collect { vm.comparePosterSamples(it) }
+        }
     }
     BackHandler(chosen.isNotEmpty() || searching) {
         if (chosen.isNotEmpty()) chosen.clear() else {
@@ -150,7 +173,7 @@ fun Wall(vm: LibraryViewModel, grid: LazyStaggeredGridState, saved: Boolean, cov
                     val label = when {
                         saved -> "我的收藏"
                         query.dialogs.isEmpty() -> "全部对话"
-                        query.byDialog -> vm.dialogs.find { it.id in query.dialogs }?.title ?: "当前对话"
+                        query.byDialog && query.dialogs.size == 1 -> vm.dialogs.find { it.id in query.dialogs }?.title ?: "当前对话"
                         else -> vm.groups.find { it.dialogs == query.dialogs }?.title ?: "分组"
                     }
                     Row(Modifier.weight(1f).clickable { if (saved) vm.manageLists = true else sourceMenu = true }, verticalAlignment = Alignment.CenterVertically) {

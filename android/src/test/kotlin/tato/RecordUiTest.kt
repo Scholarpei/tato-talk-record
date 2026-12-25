@@ -127,7 +127,8 @@ class RecordUiTest {
     @Test
     fun chatGroupsWithinDialogAndPreservesCrossDialogEntriesAndSources() {
         loadCatalog()
-        visible("3 来源")
+        visible("海岸转载")
+        ui.onAllNodesWithText("3 来源").assertCountEquals(2)
         ui.onNodeWithText("海岸转发").assertDoesNotExist()
         visible("对话").performClick()
         visible("甲群").performClick()
@@ -186,7 +187,7 @@ class RecordUiTest {
         loadCatalog()
         visible("海岸").performTouchInput { longClick() }
         choose("标为已看")
-        ui.waitUntil(5_000) { ui.onNodeWithContentDescription("已看").isDisplayed() }
+        ui.waitUntil(5_000) { ui.onAllNodesWithContentDescription("已看").fetchSemanticsNodes().size == 2 }
         visible("未看").performClick()
         ui.waitUntil(5_000) { !ui.onNodeWithText("海岸").isDisplayed() }
         visible("森林")
@@ -205,6 +206,114 @@ class RecordUiTest {
         ui.onNodeWithText("海岸").assertDoesNotExist()
         visible("视频库").performClick()
         visible("没有匹配的视频")
+    }
+
+    @Test
+    fun wallMergesFiveCachedBlocksBeforePlayback() {
+        val first = coast.copy(size = 12_289L * BLOCK, version = 100)
+        val second = first.copy(chat = "B", message = "102", version = 101, caption = "转发")
+        app.library.ingest(listOf(Item(first), Item(second)))
+        for (file in listOf(first, second)) {
+            for (index in 0L..4L) {
+                app.media.cache.readDirect(file, "tato:X", index * 3072 * BLOCK) { offset, amount, _ ->
+                    ByteArray(amount) { (offset / BLOCK + it).toByte() }
+                }
+            }
+        }
+        ui.runOnUiThread { model.previewNetwork = "cache" }
+        ui.onNodeWithContentDescription("刷新").performClick()
+        ui.waitUntil(5_000) { ui.onAllNodesWithText("2 来源").fetchSemanticsNodes().size == 2 }
+        assertEquals(2, model.cards.size)
+        assertEquals(1, app.library.page().items.size)
+        assertEquals("sample-v3", app.library.relationEvidence().single().algorithm)
+        assertTrue(model.playback == null && !app.library.hasSha(first.fileId))
+    }
+
+    @Test
+    fun shortReuploadStaysOnFreshWallUntilRefreshWhenItInheritsSeenStatus() {
+        val latest = coast.copy(size = 5_747_880, duration = 19_000, version = 2)
+        val repeat = latest.copy(message = "100", sent = 200, caption = "旧版")
+        val seen = latest.copy(chat = "B", message = "103", mediaId = "Z", sent = 100)
+        app.library.ingest(listOf(latest, repeat, seen, forest.copy(chat = "A", message = "105", sent = 300)).map(::Item))
+        app.library.act(listOf(seen.fileId), Action.WATCH)
+        for (video in listOf(latest, seen)) {
+            for (index in listOf(0, 5, 10, 15, 21)) {
+                app.media.cache.readDirect(video, "tato:" + video.mediaId, index.toLong() * BLOCK) { _, size, _ ->
+                    ByteArray(size) { index.toByte() }
+                }
+            }
+        }
+        ui.runOnUiThread {
+            model.previewNetwork = "cache"
+            model.reload(Browse.dialog(latest.dialogId).copy(filter = Filter.FRESH))
+        }
+        visible("已合并到当前位置，刷新后可在「已看」中找到")
+        visible("森林")
+        visible("海岸")
+        assertTrue(model.cards.first().watched)
+        ui.runOnIdle { model.reload(regroup = true) }
+        ui.waitUntil(5_000) { model.wallReady }
+        visible("海岸")
+        ui.onNodeWithContentDescription("刷新").performClick()
+        ui.waitUntil(5_000) { model.wallReady && model.cards.size == 1 }
+        ui.onNodeWithText("海岸").assertDoesNotExist()
+        visible("已看").performClick()
+        visible("海岸")
+        assertEquals(latest.rowId, model.cards.single().video.rowId)
+        visible("全部").performClick()
+        visible("森林")
+        assertEquals(listOf("海岸", "森林"), model.cards.map { it.video.caption })
+        assertEquals("sample-v3", app.library.relationEvidence().single().algorithm)
+        assertTrue(!app.library.hasSha(latest.fileId) && model.playback == null)
+    }
+
+    @Test
+    fun mergingKeepsTheVisibleRepostWhenTheNewestIsAboveTheRestoredWindow() {
+        val older = coast.copy(message = "103", mediaId = "Z", caption = "浏览位置", sent = 150)
+        val view = Browse.dialog(older.dialogId)
+        app.library.ingest(listOf(coast, older, forest.copy(chat = "A", message = "104")).map(::Item))
+        app.library.rememberView(view, PageKey(older.sent, older.rowId))
+        ui.runOnIdle { model.reload(view, restore = true) }
+        visible("浏览位置")
+        ui.onNodeWithText("海岸").assertDoesNotExist()
+        val grid = model.refreshId
+        app.library.relate(coast.fileId, older.fileId, true)
+        ui.runOnIdle { model.reload(regroup = true) }
+        visible("2 来源")
+        visible("浏览位置")
+        assertEquals(grid, model.refreshId)
+        assertEquals(older.rowId, model.cards.first().video.rowId)
+        assertEquals(older.rowId, model.anchor?.id)
+        ui.onNodeWithContentDescription("刷新").performClick()
+        visible("海岸")
+        ui.onNodeWithText("浏览位置").assertDoesNotExist()
+    }
+
+    @Test
+    fun mergingUsesThePlayedRowInsteadOfJumpingToANewerRepost() {
+        val older = coast.copy(message = "103", mediaId = "Z", caption = "正在看", sent = 150)
+        val between = forest.copy(chat = "A", message = "105", sent = 300)
+        val otherChat = coast.copy(chat = "B", message = "201", caption = "其他对话", sent = 100)
+        app.library.ingest(listOf(coast, between, older, otherChat).map(::Item))
+        ui.onNodeWithContentDescription("刷新").performClick()
+        visible("正在看").performTouchInput { click() }
+        ui.mainClock.advanceTimeBy(400)
+        visible("此设备缺少该视频的播放来源")
+        ui.onNodeWithContentDescription("返回").performClick()
+        visible("正在看")
+        app.library.relate(coast.fileId, older.fileId, true)
+        ui.runOnIdle { model.reload(regroup = true) }
+        ui.waitUntil(5_000) { model.wallReady && model.cards.size == 3 }
+        assertEquals(listOf("森林", "正在看", "其他对话"), model.cards.map { it.video.caption })
+        assertEquals(3, model.cards[1].sources)
+        assertEquals(older.rowId, model.cards[1].video.rowId)
+        ui.runOnIdle { model.reload(regroup = true) }
+        ui.waitUntil(5_000) { model.wallReady }
+        visible("正在看")
+        app.library.relate(coast.fileId, older.fileId, false)
+        ui.runOnIdle { model.reload(regroup = true) }
+        ui.waitUntil(5_000) { model.wallReady && model.cards.size == 4 }
+        assertEquals(listOf("海岸", "森林", "正在看", "其他对话"), model.cards.map { it.video.caption })
     }
 
     @Test
@@ -253,10 +362,12 @@ class RecordUiTest {
         visible("海岸").performTouchInput { click() }
         ui.mainClock.advanceTimeBy(400)
         visible("此设备缺少该视频的播放来源")
-        visible("1 / 2")
+        visible("1 / 3")
         visible("下一条").performClick()
-        visible("2 / 2")
+        visible("2 / 3")
         visible("乙群")
+        visible("下一条").performClick()
+        visible("3 / 3")
         ui.onNodeWithContentDescription("返回").performClick()
         visible("海岸")
         visible("森林")
@@ -360,7 +471,7 @@ class RecordUiTest {
             swipe(Offset(width * 0.2f, height * 0.7f), Offset(width * 0.2f, height * 0.3f), 400)
         }
         ui.mainClock.advanceTimeBy(400)
-        visible("2 / 2")
+        visible("2 / 3")
         val seekBar = SemanticsMatcher("seek bar range") {
             it.config.contains(SemanticsProperties.ProgressBarRangeInfo) &&
                 it.config[SemanticsProperties.ProgressBarRangeInfo].range.endInclusive > 0
@@ -427,7 +538,7 @@ class RecordUiTest {
         ui.onRoot().performTouchInput { up() }
         ui.mainClock.advanceTimeBy(200)
         ui.onNodeWithText("−60s", substring = true).assertDoesNotExist()
-        visible("2 / 2")
+        visible("2 / 3")
     }
 
     @Test
@@ -521,7 +632,7 @@ class RecordUiTest {
         ui.onNode(hasText("音量 ", substring = true)).assertIsDisplayed()
         ui.mainClock.advanceTimeBy(1200)
         ui.onNode(hasText("音量 ", substring = true)).assertDoesNotExist()
-        visible("1 / 2")
+        visible("1 / 3")
         // Left third, swipe up: brightness, scoped to this window.
         ui.onRoot().performTouchInput {
             swipe(Offset(width * 0.15f, height * 0.75f), Offset(width * 0.15f, height * 0.25f), 400)
@@ -530,7 +641,7 @@ class RecordUiTest {
         ui.onNode(hasText("亮度 ", substring = true)).assertIsDisplayed()
         ui.activityRule.scenario.onActivity { assertTrue(it.window.attributes.screenBrightness > 0f) }
         ui.mainClock.advanceTimeBy(1200)
-        visible("1 / 2")
+        visible("1 / 3")
         // Middle, swipe down: fullscreen; swipe up: back out.
         ui.onRoot().performTouchInput {
             swipe(Offset(width * 0.5f, height * 0.3f), Offset(width * 0.5f, height * 0.7f), 400)
@@ -542,7 +653,7 @@ class RecordUiTest {
         }
         ui.mainClock.advanceTimeBy(400)
         ui.onNodeWithContentDescription("全屏").assertIsDisplayed()
-        visible("1 / 2")
+        visible("1 / 3")
     }
 
     @Test

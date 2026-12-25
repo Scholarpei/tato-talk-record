@@ -39,6 +39,10 @@ class LargeCatalogTest {
                     assertEquals(100, candidates.size)
                     assertTrue(candidates.all { !it.combined && it.algorithm == "metadata-v1" })
                 }
+                val visible = db.page().items.take(20)
+                timed("Poster candidates") {
+                    for (card in visible) assertEquals(4, db.sampleTargets(card.video).size)
+                }
                 timed("Calendar") {
                     val days = db.calendar(Browse(), YearMonth.of(2023, 12), ZoneOffset.UTC)
                     assertEquals(31, days.size)

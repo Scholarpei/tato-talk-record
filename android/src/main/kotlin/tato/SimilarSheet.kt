@@ -102,7 +102,7 @@ fun SimilarSheet(vm: LibraryViewModel, close: () -> Unit) {
                         vm.app.enqueueSync()
                     }
                     revision++
-                    vm.reload(restore = true)
+                    vm.reload(regroup = true)
                 }
             }) { Text("确认") } },
             dismissButton = { TextButton(onClick = { ask = null }) { Text("取消") } })

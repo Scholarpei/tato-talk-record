@@ -94,6 +94,90 @@ class RangeTest {
         }
     }
 
+    @Test fun sparseSamplesMergeLargeVersionsEvenWhenCacheHoldsOnlyThreeBlocks() {
+        val a = video.copy(account = "tato:scope", mediaId = "doc", version = 100, duration = 90000)
+        val b = a.copy(chat = "b", version = 101)
+        val different = b.copy(message = "3", mediaId = "other")
+        val requests = mutableListOf<Pair<String, Long>>()
+        Library(":memory:").use { db ->
+            db.ingest(listOf(a, b, different, b.copy(account = "tato:other"), b.copy(size = length - 1)).map(::Item))
+            db.act(listOf(a.fileId), Action.FAVORITE)
+            val media = MediaAccess(db, cache, { null }, personalSource = { "tato:" + it.mediaId },
+                personalReader = { v, offset, amount, _ ->
+                    requests.add(v.fileId to offset)
+                    ByteArray(amount) { i -> ((offset + i) % 251).toByte() }.also {
+                        if (v == different && offset == length / 2 / BLOCK * BLOCK) it[0]++
+                    }
+                })
+            assertEquals(listOf(a, b, different), db.sampleTargets(a))
+            assertTrue(media.sample(a, online = false).isEmpty())
+            assertTrue(requests.isEmpty())
+            val proofs = db.sampleTargets(a).map { media.sample(it, online = true).single() }
+            assertTrue(proofs.all { it.type == SAMPLE && it.coverage.split('|').size == 5 })
+            assertEquals(listOf(5, 5, 5), requests.groupBy { it.first }.values.map { it.size })
+            assertTrue(requests.any { it.second > Int.MAX_VALUE })
+            assertTrue(cache.received.get() <= 15L * BLOCK)
+            assertFalse(cache.covers(a))
+            db.storeFingerprints(proofs)
+            assertEquals(db.contentOf(a.fileId), db.contentOf(b.fileId))
+            assertNotEquals(db.encodingOf(a.fileId), db.encodingOf(b.fileId))
+            assertNotEquals(db.contentOf(a.fileId), db.contentOf(different.fileId))
+            assertTrue(db.card(b.rowId)!!.favorite)
+            assertEquals(SAMPLE, db.relationEvidence().single().algorithm)
+            assertTrue(db.sampleTargets(a).isEmpty())
+            db.relate(a.fileId, b.fileId, false)
+            db.storeFingerprints(proofs)
+            assertFalse(db.card(b.rowId)!!.favorite)
+            assertNotEquals(db.contentOf(a.fileId), db.contentOf(b.fileId))
+        }
+    }
+
+    @Test fun posterSamplesUseByteOffsetsForNineteenSecondsAndCoalesceTinyFiles() {
+        val clip = video.copy(account = "tato:test", mediaId = "doc", duration = 19_000, size = 5_747_880)
+        val tiny = clip.copy(message = "2", size = 19_000)
+        Library(":memory:").use { db ->
+            db.ingest(listOf(Item(clip), Item(tiny)))
+            val offsets = mutableListOf<Long>()
+            val media = MediaAccess(db, cache, { null }, personalSource = { "tato:doc" },
+                personalReader = { _, start, amount, _ ->
+                    offsets.add(start / BLOCK)
+                    ByteArray(amount) { (start + it).toByte() }
+                })
+            assertEquals(SAMPLE, media.sample(clip, online = true).single().type)
+            assertEquals(listOf(0L, 5L, 10L, 15L, 21L), offsets)
+            assertEquals(1_291_432L, cache.received.get())
+            offsets.clear()
+            val full = media.sample(tiny, online = true)
+            assertEquals(listOf(0L), offsets)
+            assertEquals(listOf(SAMPLE, "sha256"), full.map { it.type })
+            assertEquals(full.first().value, full.last().value)
+        }
+    }
+
+    @Test fun posterSamplesYieldToPlaybackAndResumeFromCache() {
+        val target = video.copy(account = "tato:scope", mediaId = "doc")
+        Library(":memory:").use { db ->
+            db.ingest(listOf(Item(target)))
+            val offsets = mutableListOf<Long>()
+            val media = MediaAccess(db, cache, { null }, personalSource = { "tato:doc" },
+                personalReader = { _, start, amount, _ ->
+                    offsets.add(start)
+                    ByteArray(amount)
+                })
+            var interrupted = false
+            assertTrue(media.sample(target, online = true) {
+                if (!interrupted && offsets.size == 2) {
+                    interrupted = true
+                    media.prioritizePlayback()
+                }
+                !interrupted
+            }.isEmpty())
+            assertEquals(2, offsets.size)
+            assertEquals(SAMPLE, media.sample(target, online = true).single().type)
+            assertEquals((0L..4L).map { it * (length - 1) / BLOCK / 4 * BLOCK }, offsets)
+        }
+    }
+
     @Test fun equalSamplesWithDifferentInteriorStayCandidatesAndSmallSpansAreCoalesced() {
         val bytes = ByteArray(14 * BLOCK) { 17 }
         val a = video.copy(account = "tato:scope", size = bytes.size.toLong(), mediaId = "tato-doc-a")
@@ -111,9 +195,12 @@ class RangeTest {
             assertEquals(2, proofs.filter { it.type == "sha256" }.map { it.value }.distinct().size)
             Library(":memory:").use { db ->
                 db.ingest(listOf(Item(a), Item(b)))
-                db.storeFingerprints(proofs)
+                db.storeFingerprints(proofs.filter { it.type == LEGACY_SAMPLE })
+                assertEquals(1, db.page().items.size)
+                db.storeFingerprints(proofs.filter { it.type == "sha256" })
                 assertEquals(2, db.page().items.size)
                 assertFalse(db.candidates().single().combined)
+                assertContains(db.candidates().single().conflict, "哈希冲突")
             }
             assertEquals(before, ranges.received.get())
             val small = a.copy(size = 190001)

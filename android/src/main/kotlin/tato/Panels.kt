@@ -177,7 +177,7 @@ fun DialogsScreen(vm: LibraryViewModel, open: (Browse) -> Unit, add: () -> Unit)
         OutlinedTextField(search, { search = it }, singleLine = true, modifier = Modifier.fillMaxWidth(),
             placeholder = { Text("搜索对话或分组") }, leadingIcon = { Icon(Icons.Outlined.Search, null, tint = Hint) })
         LazyColumn {
-            item { Option(Icons.Outlined.Dashboard, "全部对话", "合并相同视频") { open(Browse()) } }
+            item { Option(Icons.Outlined.Dashboard, "全部对话", "同一对话内合并重复视频") { open(Browse()) } }
             items(vm.groups.filter { it.title.contains(search, true) }, key = { "folder" + it.id }) { folder ->
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Box(Modifier.weight(1f)) {
@@ -444,6 +444,7 @@ fun PlaybackSettings(vm: LibraryViewModel, close: () -> Unit) {
             for (n in 2..4) FilterChip(vm.columns == n, { vm.changeColumns(n) }, label = { Text(n.toString() + " 列") })
         }
         Text("预览网络")
+        Description("瀑布流加载封面时会比对同大小的视频。每个文件最多补读 5 块（1.25 MiB），采样一致时自动合并。")
         listOf("wifi" to "非计量网络自动预览", "all" to "所有网络自动预览", "cache" to "仅用本机资源").forEach { (key, label) ->
             Option(Icons.Outlined.NetworkCheck, label, selected = vm.previewNetwork == key) {
                 vm.previewNetwork = key; vm.save("network", key)

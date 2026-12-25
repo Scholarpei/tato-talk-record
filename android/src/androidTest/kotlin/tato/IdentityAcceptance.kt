@@ -89,7 +89,7 @@ internal fun verifyUpgrade(app: RecordApp, results: Bundle, inspectOnly: Boolean
     driver.open(directory.path).use { db ->
         db.prepare("PRAGMA user_version").use { check(it.step()); results.putInt("after", it.getInt(0)) }
     }
-    check(results.getInt("after") == 7)
+    check(results.getInt("after") == 8)
 }
 
 // Exercise normal Media3 requests, never fill holes for a hash. This explicit
@@ -113,7 +113,10 @@ internal fun Instrumentation.verifyIdentityPlayback(
                 val playbackBytes = media.cache.received.get()
                 val full = proofs.filter { it.type == "sha256" }
                 db.storeFingerprints(proofs.filterNot { it.type == "sha256" })
-                check(db.page().items.size == 4)
+                results.putInt("sampleOnly", db.page().items.size)
+                check(results.getInt("sampleOnly") == 2)
+                check(db.page().items.all { it.sources == 4 })
+                check(files.map { db.encodingOf(it.fileId) }.distinct().size == 4)
                 db.storeFingerprints(full)
                 val after = db.page().items
                 results.putInt("after", after.size)

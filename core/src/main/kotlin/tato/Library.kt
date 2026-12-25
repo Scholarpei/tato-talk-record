@@ -608,6 +608,37 @@ class Library(private val path: String) : AutoCloseable {
     @Synchronized
     fun candidates(limit: Int = 100, rejected: Boolean = false) = db.candidates(limit, rejected)
 
+    /** Find same-size peers across dialogs, including versions that differ only in document date. */
+    @Synchronized
+    fun sampleTargets(video: Video): List<Video> {
+        if (video.size <= 0) return emptyList()
+        // Walk each index in file order. Sorting by a computed priority would scan
+        // every equal-sized file before applying the limit on a busy wall.
+        fun peers(sameReference: Boolean, limit: Int): List<String> {
+            val index = if (sameReference) "file_reference" else "file_size"
+            val reference = if (sameReference) "b.media_id<>'' AND b.media_id=a.media_id"
+                else "(a.media_id='' OR b.media_id<>a.media_id)"
+            return db.rows("""SELECT b.id FROM visible_files a JOIN files b INDEXED BY $index
+                ON b.account=a.account AND b.bytes=a.bytes AND b.bytes>0 AND b.cluster<>a.cluster
+                WHERE a.id=? AND $reference AND NOT EXISTS(SELECT 1 FROM relations r
+                    WHERE r.first=min(a.id,b.id) AND r.second=max(a.id,b.id))
+                AND EXISTS(SELECT 1 FROM clips c WHERE c.file=b.id AND c.active=1 AND c.unavailable=0)
+                AND NOT EXISTS(SELECT 1 FROM fingerprints p JOIN fingerprints q ON q.type=p.type
+                    WHERE p.file=a.id AND q.file=b.id AND p.type IN ('sha256',?))
+                ORDER BY b.id LIMIT ?""", video.fileId, SAMPLE, limit) { getText(0) }
+        }
+        val versions = if (video.mediaId.isEmpty()) emptyList() else peers(true, 3)
+        val files = versions + peers(false, 3 - versions.size)
+        if (files.isEmpty()) return emptyList()
+        fun available(file: String) = db.string("""SELECT video FROM clips
+            WHERE file=? AND active=1 AND unavailable=0 ORDER BY sent DESC,id DESC LIMIT 1""", file)
+            ?.let { format.decodeFromString<Video>(it) }
+        val source = available(video.fileId) ?: return emptyList()
+        return (listOf(source) + files.mapNotNull(::available)).filter { target ->
+            db.number("SELECT 1 FROM fingerprints WHERE file=? AND type=?", target.fileId, SAMPLE) == 0L
+        }
+    }
+
     @Synchronized
     fun storeFingerprints(fingerprints: List<Fingerprint>) = db.transaction {
         val changed = linkedSetOf<String>()
@@ -615,7 +646,7 @@ class Library(private val path: String) : AutoCloseable {
             val file = db.canonical(proof.file)
             require(db.number("SELECT EXISTS(SELECT 1 FROM files WHERE id=?)", file) == 1L)
             val previous = db.string("SELECT value FROM fingerprints WHERE file=? AND type=?", file, proof.type)
-            if (previous == proof.value || (proof.type == "sha256" && previous == "")) continue
+            if (previous == proof.value || (previous == "" && (proof.type == "sha256" || proof.type in sampleTypes))) continue
             val fp = proof.copy(file = file, origin = db.canonical(proof.origin),
                 observed = proof.observed.takeIf { it > 0 } ?: System.currentTimeMillis())
             add("fingerprint", format.encodeToString(fp), file)
@@ -624,6 +655,7 @@ class Library(private val path: String) : AutoCloseable {
         var regroup = false
         for (file in changed) if (db.replayFingerprints(file)) regroup = true
         if (regroup) db.refreshRelations()
+        regroup
     }
 
     /** A receipt never advances the pull cursor. Only contiguous server records may do so. */

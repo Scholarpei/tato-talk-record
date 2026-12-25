@@ -152,7 +152,8 @@ internal fun Sql.selectCards(query: Browse, cursor: PageKey?, count: Int, row: S
         // Scan the ordered date index only until the requested page is full.
         // Pin the inner loop to this cluster's file IDs. Without statistics
         // SQLite may instead rescan every newer clip for each candidate.
-        val better = if (query.oldest) "<" else ">"
+        // Sorting a dialog oldest-first must not change which upload represents it.
+        val better = if (query.oldest && !query.byDialog) "<" else ">"
         val sameDialog = if (query.byDialog) "AND other.dialog=c.dialog" else ""
         predicates.add("""NOT EXISTS (
             SELECT 1 FROM files alt CROSS JOIN clips other INDEXED BY file_order ON other.file=alt.id

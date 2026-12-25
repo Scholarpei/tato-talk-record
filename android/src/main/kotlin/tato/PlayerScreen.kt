@@ -324,6 +324,7 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
     }
 
     LaunchedEffect(video.rowId, attempt) {
+        if (queue.review == null) vm.playingWallCard(card)
         changing = false
         cancelAdvance = false
         countdown = null

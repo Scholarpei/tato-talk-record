@@ -28,19 +28,18 @@ data class Candidate(
 
 private data class Evidence(val reason: String, val score: Int, val algorithm: String)
 
-/** No range fetches. Require one validator and one length for the entire pass. */
-fun RangeCache.fingerprints(video: Video, canContinue: () -> Boolean = { true }): List<Fingerprint> {
-    val length = video.size
-    if (length <= 0 || !canContinue()) return emptyList()
-    val result = mutableListOf<Fingerprint>()
-    var validator: String? = null
-    fun block(offset: Long): Chunk? {
-        if (!canContinue()) return null
-        val chunk = cached(video, offset) ?: return null
-        if (chunk.total != length || chunk.bytes.isEmpty()) return null
-        if (validator != null && validator != chunk.validator) return null
-        validator = chunk.validator
-        return chunk
+internal const val SAMPLE = "sample-v3"
+internal const val LEGACY_SAMPLE = "sample-v2"
+internal val sampleTypes = setOf(SAMPLE, LEGACY_SAMPLE)
+
+private fun sampleSpans(length: Long, type: String): List<CachedSpan> {
+    if (type == SAMPLE) {
+        // Select block indices first so no window crosses a 256 KiB transfer boundary.
+        val last = (length - 1) / BLOCK
+        return (0..4).map { last * it / 4 }.distinct().map { index ->
+            val start = index * BLOCK
+            CachedSpan(start, start + minOf(BLOCK.toLong(), length - start))
+        }
     }
     val sample = minOf(128 * 1024L, length)
     val spans = mutableListOf<CachedSpan>()
@@ -50,11 +49,37 @@ fun RangeCache.fingerprints(video: Video, canContinue: () -> Boolean = { true })
         if (previous == null || previous.end < start) spans.add(CachedSpan(start, start + sample))
         else spans[spans.lastIndex] = CachedSpan(previous.start, start + sample)
     }
+    return spans
+}
+
+private fun List<CachedSpan>.coverage() = joinToString("|") { "${it.start}+${it.end - it.start}" }
+
+/** Cache-only entry point for playback and preview completion. */
+fun RangeCache.fingerprints(video: Video, canContinue: () -> Boolean = { true }): List<Fingerprint> =
+    collectFingerprints(video, LEGACY_SAMPLE, canContinue, null)
+
+internal fun RangeCache.collectFingerprints(
+    video: Video, type: String, canContinue: () -> Boolean, missingSample: ((Long) -> Chunk?)?
+): List<Fingerprint> {
+    val length = video.size
+    if (length <= 0 || !canContinue()) return emptyList()
+    val result = mutableListOf<Fingerprint>()
+    var validator: String? = null
+    fun block(offset: Long, fetch: ((Long) -> Chunk?)? = null): Chunk? {
+        if (!canContinue()) return null
+        val chunk = cached(video, offset) ?: fetch?.invoke(offset) ?: return null
+        if (chunk.total != length || chunk.bytes.isEmpty()) return null
+        if (length > BLOCK && chunk.validator.isBlank()) return null
+        if (validator != null && validator != chunk.validator) return null
+        validator = chunk.validator
+        return chunk
+    }
+    val spans = sampleSpans(length, type)
     val partial = MessageDigest.getInstance("SHA-256")
     val covered = spans.all { span ->
         var cursor = span.start
         while (cursor < span.end) {
-            val chunk = block(cursor) ?: return@all false
+            val chunk = block(cursor, missingSample) ?: return@all false
             val start = (cursor - chunk.start).toInt()
             if (start !in chunk.bytes.indices) return@all false
             val count = minOf(span.end - cursor, (chunk.bytes.size - start).toLong()).toInt()
@@ -64,10 +89,16 @@ fun RangeCache.fingerprints(video: Video, canContinue: () -> Boolean = { true })
         true
     }
     if (!covered || !canContinue()) return emptyList()
-    val coverage = spans.joinToString("|") { "${it.start}+${it.end - it.start}" }
-    result += Fingerprint(video.fileId, "sample-v2", partial.digest().hex(), video.rowId, length, coverage)
-    // Blocks without any version validator cannot prove a multi-response file.
-    if (validator.isNullOrBlank() && length > BLOCK) return result
+    result += Fingerprint(video.fileId, type, partial.digest().hex(), video.rowId, length, spans.coverage())
+    if (type == SAMPLE) {
+        // Keep poster work bounded even when playback has cached a long file.
+        if (length <= 5L * BLOCK) {
+            result += Fingerprint(video.fileId, "sha256", result.single().value, video.rowId, length, "0+$length")
+        }
+        return result
+    }
+    // Never walk a long cached prefix looking for the first hole, or fetch for SHA.
+    if (!covers(video)) return result
     val hash = MessageDigest.getInstance("SHA-256")
     var offset = 0L
     while (offset < length) {
@@ -99,21 +130,25 @@ internal fun Sql.replayFingerprints(file: String): Boolean {
     for ((type, changes) in saved.groupBy { it.second.type }) {
         val (operation, fp) = changes.last()
         var value = fp.value
-        if (type == "sha256") {
+        if (type == "sha256" || type in sampleTypes) {
+            val sampleCoverage = if (type in sampleTypes) sampleSpans(bytes, type).coverage() else ""
             val verified = changes.all { (_, proof) ->
                 val source = if (proof.origin.isEmpty()) file
                     else string("SELECT file FROM clips WHERE id=?", canonical(proof.origin))
                 if (source == null) awaitCatalog(file)
-                bytes > 0 && sha256Pattern.matches(proof.value) && proof.value == value &&
+                val validRange = if (type in sampleTypes) {
+                    proof.origin.isNotBlank() && proof.length == bytes && proof.coverage == sampleCoverage
+                } else {
                     (proof.length == 0L || proof.length == bytes) &&
-                    (proof.coverage.isEmpty() || proof.coverage == "0+$bytes") &&
-                    source == file
+                        (proof.coverage.isEmpty() || proof.coverage == "0+$bytes")
+                }
+                bytes > 0 && validRange && source == file && sha256Pattern.matches(proof.value) && proof.value == value
             }
             if (!verified) value = ""
-            regroup = !verified || number(
+            regroup = regroup || !verified || number(
                 """SELECT EXISTS(SELECT 1 FROM fingerprints
-                   WHERE type='sha256' AND value=? AND file<>?)""", value, file
-            ) != 0L || encodingOf(file) != file
+                   WHERE type=? AND value=? AND file<>?)""", type, value, file
+            ) != 0L || clusterOf(file) != file
         }
         exec("""INSERT OR REPLACE INTO fingerprints(file,type,value,operation,observed,origin)
             VALUES(?,?,?,?,?,?)""", file, type, value, operation, fp.observed, canonical(fp.origin))
@@ -179,7 +214,8 @@ internal fun Sql.candidates(limit: Int, rejected: Boolean): List<Candidate> {
         }
         adjacent("""SELECT id a,lead(id) OVER(PARTITION BY account,media_id ORDER BY id) b
             FROM visible_files WHERE media_id<>''""", "同一来源媒体 ID，引用版本或元数据有差异", 90, "reference-v1")
-        for ((type, reason) in listOf("sample-v2" to "局部采样内容一致", "sample-v1" to "旧版采样内容一致",
+        for ((type, reason) in listOf(SAMPLE to "五处字节采样一致", LEGACY_SAMPLE to "局部采样内容一致",
+            "sample-v1" to "旧版采样内容一致",
             "frames-v1" to "旧版预览帧序列相同")) {
             adjacent("""SELECT p.file a,lead(p.file) OVER(PARTITION BY f.account,p.value,f.bytes ORDER BY p.file) b
                 FROM fingerprints p JOIN visible_files f ON f.id=p.file

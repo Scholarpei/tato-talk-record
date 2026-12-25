@@ -97,7 +97,7 @@ internal class Sql(path: String) : AutoCloseable {
         exec("PRAGMA journal_mode=WAL")
         exec("PRAGMA foreign_keys=ON")
         val version = number("PRAGMA user_version").toInt()
-        require(version in 0..7) { "请更新客户端后再打开此版本的目录" }
+        require(version in 0..8) { "请更新客户端后再打开此版本的目录" }
         if (version < 2) transaction {
             if (version == 0) for (statement in schema) exec(statement)
             exec("CREATE TABLE lists(id TEXT PRIMARY KEY,title TEXT NOT NULL,deleted INTEGER NOT NULL)")
@@ -139,6 +139,17 @@ internal class Sql(path: String) : AutoCloseable {
             }
             createCatalogTables()
             exec("PRAGMA user_version=7")
+        }
+        if (version < 8) transaction {
+            exec("CREATE INDEX IF NOT EXISTS file_size ON files(account,bytes,id) WHERE bytes>0")
+            // Revalidate historical samples against their logged origin and exact coverage.
+            val sampled = rows("SELECT file FROM fingerprints WHERE type=?", LEGACY_SAMPLE) { getText(0) }
+            if (sampled.isNotEmpty()) {
+                exec("DELETE FROM fingerprints WHERE type=?", LEGACY_SAMPLE)
+                sampled.forEach(::replayFingerprints)
+                refreshRelations()
+            }
+            exec("PRAGMA user_version=8")
         }
         exec("""CREATE TABLE IF NOT EXISTS quarantine(
             seq INTEGER PRIMARY KEY,id TEXT NOT NULL,kind TEXT NOT NULL,

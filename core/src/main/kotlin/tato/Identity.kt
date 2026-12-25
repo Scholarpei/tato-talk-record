@@ -92,29 +92,64 @@ private fun Sql.manualLinks(): MutableMap<FilePair, Link> {
 private data class Proof(val file: String, val account: String, val bytes: Long, val value: String,
                          val operation: String, val time: Long)
 
-private fun Sql.addMatchingFiles(links: MutableMap<FilePair, Link>) {
-    val proofs = rows(
+private fun Sql.addMatchingFiles(links: MutableMap<FilePair, Link>, type: String) {
+    // One star per proof group. A run of n reuploads requires n-1 edges.
+    var anchor: Proof? = null
+    scan(
         """SELECT p.file,f.account,f.bytes,p.value,p.operation,p.observed
            FROM fingerprints p JOIN files f ON f.id=p.file
-           WHERE p.type='sha256' AND f.bytes>0 AND length(p.value)=64
+           WHERE p.type=? AND f.bytes>0 AND length(p.value)=64
              AND p.value NOT GLOB '*[^0-9a-f]*'
              AND EXISTS(SELECT 1 FROM fingerprints peer
                         WHERE peer.type=p.type AND peer.value=p.value AND peer.file<>p.file)
-           ORDER BY f.account,f.bytes,p.value,p.file"""
-    ) { Proof(getText(0), getText(1), getLong(2), getText(3), getText(4), getLong(5)) }
-    // One star per exact byte group. A run of n reuploads requires n-1 edges.
-    var anchor: Proof? = null
-    for (proof in proofs) {
+           ORDER BY f.account,f.bytes,p.value,p.file""", type
+    ) {
+        val proof = Proof(getText(0), getText(1), getLong(2), getText(3), getText(4), getLong(5))
         val first = anchor
         if (first == null || first.account != proof.account || first.bytes != proof.bytes || first.value != proof.value) {
             anchor = proof
-            continue
+        } else {
+            val pair = FilePair(first.file, proof.file)
+            val time = maxOf(first.time, proof.time)
+            if (type in sampleTypes) {
+                links.putIfAbsent(pair, Link(RelationKind.CONTENT, true, "文件长度和五处字节采样一致",
+                    proof.operation, time, type))
+            } else if (links[pair]?.linked != false) {
+                links[pair] = Link(RelationKind.FILE, true, "完整文件长度和 SHA-256 一致",
+                    proof.operation, time, type)
+            }
         }
-        val pair = FilePair(first.file, proof.file)
-        if (links[pair]?.linked == false) continue
-        links[pair] = Link(RelationKind.FILE, true, "完整文件长度和 SHA-256 一致",
-            proof.operation, maxOf(first.time, proof.time), "sha256")
+        true
     }
+}
+
+// Check whole sample components: an unhashed copy can otherwise bridge two
+// different full hashes, including via a mixture of v2 and v3 matches.
+private fun Sql.removeConflictingSamples(links: MutableMap<FilePair, Link>) {
+    val pairs = links.filterValues { it.algorithm in sampleTypes }.keys
+    if (pairs.isEmpty()) return
+    val nodes = pairs.flatMapTo(mutableSetOf()) { listOf(it.first, it.second) }
+    val groups = Components(nodes, emptyMap())
+    pairs.forEach(groups::join)
+    val blocked = mutableSetOf<String>()
+    val known = mutableMapOf<Pair<String, String>, Pair<String, String>>()
+    for (file in nodes.sorted()) {
+        val group = groups.key(file)
+        if (group in blocked) continue
+        scan("""SELECT type,value,operation FROM fingerprints
+            WHERE file=? AND type IN ('sha256',?,?) ORDER BY type DESC""", file, SAMPLE, LEGACY_SAMPLE) {
+            val type = getText(0)
+            val value = getText(1)
+            val other = known.putIfAbsent(group to type, file to value)
+            if (value.isEmpty() || (other != null && value != other.second)) {
+                val reason = if (type == "sha256") "完整哈希冲突" else "不同采样结果冲突"
+                conflict(FilePair.of(other?.first ?: file, file), "$reason，已暂停这组自动归并。", getText(2))
+                blocked.add(group)
+            }
+            group !in blocked
+        }
+    }
+    for (pair in pairs) if (groups.key(pair.first) in blocked) links.remove(pair)
 }
 
 /** Union by size. Check only exclusions incident to the smaller component. */
@@ -157,7 +192,10 @@ internal fun Sql.refreshRelations() {
     exec("DELETE FROM relations")
     exec("DELETE FROM identity_conflicts")
     val links = manualLinks()
-    addMatchingFiles(links)
+    addMatchingFiles(links, "sha256")
+    addMatchingFiles(links, SAMPLE)
+    addMatchingFiles(links, LEGACY_SAMPLE)
+    removeConflictingSamples(links)
     for (pair in links.keys) {
         nodes.add(pair.first)
         nodes.add(pair.second)
@@ -165,7 +203,7 @@ internal fun Sql.refreshRelations() {
     // Resolve byte identities first, then content. Both passes respect the same
     // exclusions and use stable keys independent of import and page order.
     val groups = Components(nodes, links)
-    val sorted = links.entries.sortedWith(compareBy({ it.key.first }, { it.key.second }))
+    val sorted = links.entries.sortedWith(compareBy({ it.value.algorithm in sampleTypes }, { it.key.first }, { it.key.second }))
     fun apply(kind: RelationKind) {
         for ((pair, link) in sorted) {
             if (link.kind != kind) continue

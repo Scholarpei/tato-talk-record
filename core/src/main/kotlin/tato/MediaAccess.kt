@@ -82,6 +82,31 @@ class MediaAccess(
         activePreviews.remove(ticket)
     }
 
+    /** Each sample is one cache block. Only those five blocks may trigger transfers. */
+    fun sample(video: Video, online: Boolean, canContinue: () -> Boolean = { true }): List<Fingerprint> {
+        if (!online || video.unavailable) return cache.collectFingerprints(video, SAMPLE, canContinue, null)
+        val ticket = ReadTicket(5L * BLOCK)
+        activePreviews.add(ticket)
+        try {
+            val url by lazy { address(video) }
+            return cache.collectFingerprints(video, SAMPLE, { !ticket.cancelled && canContinue() }) { offset ->
+                val source = url ?: return@collectFingerprints null
+                when {
+                    source.startsWith("tato:") -> {
+                        val reader = personalReader ?: return@collectFingerprints null
+                        cache.readDirect(video, source, offset, ticket) { start, amount, task ->
+                            reader(video, start, amount, task)
+                        }
+                    }
+                    source.startsWith("https://") -> cache.read(video, source, offset, ticket)
+                    else -> null
+                }
+            }
+        } finally {
+            finishPreview(ticket)
+        }
+    }
+
     @Synchronized
     fun preload(queue: List<Video>, plan: List<Preload>) {
         val requested = plan.mapNotNull { spec ->

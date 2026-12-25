@@ -32,7 +32,7 @@ class IdentityMigrationTest {
             db.storeFingerprints(listOf(Fingerprint(old.fileId, "sample-v1", "test")))
         }
         exec(path, "DROP VIEW saved", "DROP VIEW visible_files", "DROP TABLE aliases", "DROP TABLE identity_conflicts",
-            "DROP INDEX file_reference", "DROP INDEX file_metadata", "DROP INDEX file_encoding",
+            "DROP INDEX file_reference", "DROP INDEX file_metadata", "DROP INDEX file_encoding", "DROP INDEX file_size",
             "DROP INDEX replaced_clips", "DROP INDEX proof_matches", "DROP INDEX relations_second",
             "ALTER TABLE files DROP COLUMN encoding", "ALTER TABLE files DROP COLUMN playhead",
             "ALTER TABLE files DROP COLUMN account", "ALTER TABLE files DROP COLUMN media_id",
@@ -51,6 +51,30 @@ class IdentityMigrationTest {
             """UPDATE log SET data=json_remove(data,'$.observed','$.origin','$.coverage','$.length')
                 WHERE type='fingerprint'""",
             "PRAGMA user_version=4")
+    }
+
+    @Test fun versionSevenReplaysExistingFivePointSamplesWithoutNewOperations() {
+        val root = Files.createTempDirectory("sample-upgrade").toFile()
+        val path = root.resolve("v7.sqlite").path
+        try {
+            val before = Library(path).use { db ->
+                db.ingest(listOf(Item(old), Item(other)))
+                db.storeFingerprints(listOf(old, other).map {
+                    Fingerprint(it.fileId, LEGACY_SAMPLE, digest("same"), it.rowId, it.size, "0+40")
+                })
+                db.pending()
+            }
+            exec(path, "DELETE FROM relations", "UPDATE files SET cluster=id", "PRAGMA user_version=7")
+            repeat(2) {
+                Library(path).use { db ->
+                    assertEquals(2, db.page().items.single().sources)
+                    assertEquals(LEGACY_SAMPLE, db.relationEvidence().single().algorithm)
+                    assertEquals(before, db.pending())
+                }
+            }
+        } finally {
+            root.deleteRecursively()
+        }
     }
 
     @Test fun failedUpgradeRollsBackDdlAndProjectionThenRetryIsIdempotent() {
@@ -74,7 +98,7 @@ class IdentityMigrationTest {
             val cipher = LibraryCipher(newLibraryKey())
             lateinit var sealed: Envelope
             Library(path).use { db ->
-                assertEquals(7L, db.db.number("PRAGMA user_version"))
+                assertEquals(8L, db.db.number("PRAGMA user_version"))
                 assertEquals(7700L, db.playhead(old.fileId).first)
                 assertEquals("manual-v1", db.relationEvidence().single().algorithm)
                 assertTrue(db.page().items.single().favorite)
