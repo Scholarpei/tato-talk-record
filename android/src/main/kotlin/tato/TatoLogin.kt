@@ -81,8 +81,11 @@ internal class NativeTatoSource {
         peerType: String,
         peerId: Long,
         offsetId: Long,
-        limit: Int
+        limit: Int,
+        fast: Boolean
     ): String
+    private external fun setFastHistory(enabled: Boolean)
+    private external fun flushMediaRegistry(configDir: String): String
     private external fun fetchAvatar(
         configDir: String,
         endpoint: String,
@@ -162,10 +165,21 @@ internal class NativeTatoSource {
         return messageState(configDir.path, ENDPOINT, video.account, video.chat, id)
     }
 
-    fun history(configDir: File, dialog: TatoDialog, offsetId: Long, limit: Int): String {
+    fun history(configDir: File, dialog: TatoDialog, offsetId: Long, limit: Int, fast: Boolean): String {
         loaded
-        return history(configDir.path, ENDPOINT, dialog.account, dialog.peerType, dialog.peerId, offsetId, limit)
+        return history(configDir.path, ENDPOINT, dialog.account, dialog.peerType, dialog.peerId, offsetId, limit, fast)
     }
+
+    fun fastHistory(enabled: Boolean) {
+        loaded
+        setFastHistory(enabled)
+    }
+
+    fun flushMediaRegistry(configDir: File) {
+        loaded
+        parse(flushMediaRegistry(configDir.path))
+    }
+
 
     fun avatar(configDir: File, account: String, peerType: String, peerId: Long, output: File) = call {
         fetchAvatar(configDir.path, ENDPOINT, account, peerType, peerId, output.path)

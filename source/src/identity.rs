@@ -449,8 +449,13 @@ pub(super) fn verify_message(
         _ => return Err("PEER_INVALID".into()),
     }
     request.ctor(types::C_VECTOR).int(1).uint(message);
-    let mut connection = connect(dir, endpoint)?;
-    let raw = invoke_tato(&mut connection, request.build(), &current_client())?;
+    // Point checks run up to eight times after a page; borrow the warm link
+    // the history scan uses instead of shaking hands for every lookup.
+    let body = request.build();
+    let session = super::history_session(dir, endpoint)?;
+    let mut link = super::HistoryLink::open(dir, endpoint, &session)?;
+    let (raw, _) = link.call(dir, endpoint, || Ok(body.clone()), &current_client())?;
+    link.park(&session);
     Ok(message_status(&raw, kind, peer, message).unwrap_or("unknown"))
 }
 

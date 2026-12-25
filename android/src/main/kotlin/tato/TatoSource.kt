@@ -287,11 +287,20 @@ class TatoSourceViewModel(application: Application) : AndroidViewModel(applicati
     var tasks by mutableStateOf<Map<String, CatalogTask>>(emptyMap())
         private set
     private val app get() = getApplication<RecordApp>()
-    private val queue = IndexQueue(app.library, { dialog, offset ->
-        checkedHistory(dialog, offset, PAGE_SIZE) { limit ->
-            parseHistory(native.history(configDir, dialog, offset, limit), dialog.account)
+    private val queue = IndexQueue(app.library, { dialog, offset, raw ->
+        checkedHistory(dialog, offset, PAGE_SIZE, onMismatch = { width, newest, oldest, scanned, videos ->
+            TatoDiagnostics.info("scan", "head mismatch dialog=${dialog.dialogId.take(8)} " +
+                "limit=$width newestId=$newest oldestId=$oldest scanned=$scanned videos=$videos topMessage=${dialog.topMessage}")
+        }) { requestOffset, limit ->
+            val rawJson = native.history(configDir, dialog, requestOffset, limit, !raw)
+            val obj = JSONObject(rawJson)
+            if (!obj.optBoolean("ok")) {
+                TatoDiagnostics.info("scan", "native history failed dialog=${dialog.dialogId.take(8)} " +
+                    "offset=$offset limit=$limit code=${obj.optString("code")}")
+            }
+            parseHistory(rawJson, dialog.account)
         }
-    }, app.tatoMedia::confirmedMissing)
+    }, app.tatoMedia::confirmedMissing, disableFast = { native.fastHistory(false) })
     private var requested: Browse? = null
     private var pendingUpdate: Pair<String, Long>? = null
 
@@ -312,6 +321,7 @@ class TatoSourceViewModel(application: Application) : AndroidViewModel(applicati
                     parseDialogs(native.dialogs(configDir)).also { list -> check(list.all { it.account == account }) }
                 }.sortedByDescending { it.topMessage }
                 rows.forEach { TatoAvatarCache.remember(app, it) }
+                TatoDiagnostics.info("source.dialogs", "loaded dialogs=${rows.size} tasks=${tasks.size}")
                 dialogs = rows
                 selected = rows.filter { dialog ->
                     tasks[dialog.dialogId]?.let { it.state != ScanState.STOPPED } ?: (dialog.key in legacy)
@@ -337,6 +347,7 @@ class TatoSourceViewModel(application: Application) : AndroidViewModel(applicati
                 throw failure
             } catch (failure: SourceFailure) {
                 error = message(failure.code)
+                TatoDiagnostics.error("source.dialogs", "load failed code=${failure.code}")
                 if (pendingUpdate != null) {
                     pendingUpdate = null
                     owner.notice(error)
@@ -354,6 +365,7 @@ class TatoSourceViewModel(application: Application) : AndroidViewModel(applicati
                 }
             } catch (_: Exception) {
                 error = "无法读取 Tato 对话，请检查网络后重试"
+                TatoDiagnostics.error("source.dialogs", "load failed")
                 if (pendingUpdate != null) {
                     pendingUpdate = null
                     owner.notice(error)
@@ -457,8 +469,9 @@ class TatoSourceViewModel(application: Application) : AndroidViewModel(applicati
         scanJob = viewModelScope.launch {
             var added = 0
             var retired = 0
+            val started = System.nanoTime()
             try {
-                queue.run({ owner.query }, { owner.playback != null }) { dialog, commit ->
+                val stats = queue.run({ owner.query }, { owner.playback != null }) { dialog, commit ->
                     val task = commit.task
                     update(task)
                     added += commit.added
@@ -466,13 +479,20 @@ class TatoSourceViewModel(application: Application) : AndroidViewModel(applicati
                     status = "${dialog.title} · ${task.summary()}"
                     if (commit.changed > 0 || commit.retired > 0) owner.catalogChanged()
                 }
+                TatoDiagnostics.info("scan", "run pages=${stats.pages} filtered=${stats.filtered} " +
+                    "fetch=${stats.fetchMs}ms connect=${stats.connectMs}ms request=${stats.requestMs}ms " +
+                    "media=${stats.mediaMs}ms commit=${stats.commitMs}ms control=${stats.controlMs}ms " +
+                    "verify=${stats.verifyMs}ms added=$added retired=$retired " +
+                    "total=${(System.nanoTime() - started) / 1_000_000}ms")
                 status = "本轮新增 $added 条出处，确认失效 $retired 条"
                 app.enqueueSync()
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
                 error = "本地保存中断，请重试"
+                TatoDiagnostics.info("scan", "run interrupted pages=${queue.stats.pages} added=$added")
             } finally {
+                runCatching { withContext(Dispatchers.IO) { native.flushMediaRegistry(configDir) } }
                 val quick = updating
                 busy = false
                 updating = null
@@ -480,6 +500,7 @@ class TatoSourceViewModel(application: Application) : AndroidViewModel(applicati
                     owner.notice(if (error.isNotBlank()) error else when (tasks[quick]?.state) {
                         ScanState.OFFLINE -> "网络不可用，稍后可重试"
                         ScanState.AUTH -> "需要重新登录 Tato"
+                        ScanState.GONE -> "已退出该群或群已被限制，本地记录与已缓存视频已保留"
                         ScanState.FAILED -> "更新未完成，请稍后重试"
                         ScanState.PAUSED, ScanState.STOPPED -> "更新已暂停"
                         else -> if (added > 0) "对话已更新，新增 $added 条出处" else "对话已是最新"
@@ -572,7 +593,12 @@ class TatoSourceViewModel(application: Application) : AndroidViewModel(applicati
             newestId = root.optLong("newest_id"),
             scanned = root.getInt("scanned"),
             oldestSent = root.getLong("oldest_sent"),
-            ended = root.getBoolean("ended")
+            ended = root.getBoolean("ended"),
+            filtered = root.optBoolean("filtered"),
+            connectMs = root.optLong("connect_ms"),
+            requestMs = root.optLong("request_ms"),
+            mediaMs = root.optLong("media_ms"),
+            probe = root.optString("probe")
         )
     }
 
@@ -595,6 +621,7 @@ internal fun CatalogTask.summary(): String {
         ScanState.COMPLETE -> "目标已覆盖"
         ScanState.OFFLINE -> "等待联网"
         ScanState.AUTH -> if (error == ScanError.LOGIN) "需重新登录" else "需对话授权"
+        ScanState.GONE -> "已退出或群不可用（本地记录保留）"
         ScanState.FAILED -> when (error) {
             ScanError.STALLED -> "游标停滞"
             ScanError.REVERSED -> "游标回退"
@@ -689,7 +716,7 @@ fun TatoSourceSheet(owner: LibraryViewModel, close: () -> Unit) {
                     } else {
                         TextButton(enabled = valid, onClick = { source.sync(owner, listOf(dialog), days, custom) }) {
                             Text(when (task?.state) {
-                                ScanState.FAILED, ScanState.OFFLINE, ScanState.AUTH -> "重试"
+                                ScanState.FAILED, ScanState.OFFLINE, ScanState.AUTH, ScanState.GONE -> "重试"
                                 ScanState.PAUSED, ScanState.STOPPED -> "继续"
                                 else -> "同步"
                             })

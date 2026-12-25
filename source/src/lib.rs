@@ -17,7 +17,7 @@ use grammers_mtproto::mtp::{Deserialization, Mtp, Plain};
 use grammers_mtproto::transport::{Abridged, Obfuscated, Transport};
 use grammers_tl_types::{Deserializable, Serializable};
 use jni::objects::{JObject, JString};
-use jni::sys::{jbyteArray, jstring};
+use jni::sys::{jbyteArray, jboolean, jstring, JNI_FALSE};
 use jni::JNIEnv;
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
@@ -65,9 +65,46 @@ struct MediaPool {
     idle: Vec<(Instant, PotatoConnection)>,
     session: Option<(PathBuf, String, SystemTime, String)>,
     registry: Option<HashMap<String, StoredMedia>>,
+    registry_dirty: bool,
+    registry_flushed: Option<Instant>,
 }
 
+const REGISTRY_FLUSH_EVERY: Duration = Duration::from_secs(2);
+
 static MEDIA_POOL: Lazy<Mutex<MediaPool>> = Lazy::new(Mutex::default);
+
+// History pages arrive back to back, so lending one warm MTProto session to
+// the scan avoids paying TCP + ping + salt for every page. A link older than
+// the idle window is dropped instead of risking a silently closed socket.
+type HistorySession = (PathBuf, String, SystemTime);
+type ParkedLink = (HistorySession, Instant, PotatoConnection);
+static HISTORY_LINK: Lazy<Mutex<Option<ParkedLink>>> = Lazy::new(|| Mutex::new(None));
+const HISTORY_IDLE: Duration = Duration::from_secs(20);
+const HISTORY_LIMIT: i32 = 200;
+// The server hands out 200 records per raw page; ask for the same width and
+// let it clamp if the filtered request has a lower ceiling.
+const SEARCH_LIMIT: i32 = 200;
+
+#[derive(Clone, Copy, PartialEq)]
+enum SearchLayout {
+    Unknown,
+    Layout { layout: u8, filter: u32 },
+    Disabled,
+}
+
+static SEARCH_LAYOUT: Lazy<Mutex<SearchLayout>> =
+    Lazy::new(|| Mutex::new(SearchLayout::Unknown));
+
+// Filter constructors in probe order. The reverse-engineered schema lists
+// inputMessagesFilterDocument as 0x9EDDF188, which the real server answers but
+// without returning the requested documents, so the official Telegram value is
+// tried first and every candidate is checked against an unfiltered page.
+const SEARCH_FILTERS: [(char, u32); 3] = [
+    ('v', 0x9FC0_0E65),   // inputMessagesFilterVideo (verified on device)
+    ('d', 0x9BCD_20E),    // inputMessagesFilterDocument (official)
+    ('x', 0x9EDD_F188),   // schema entry named inputMessagesFilterDocument
+];
+const SEARCH_LAYOUTS: [u8; 3] = [b'B', b'C', b'A'];
 
 // Photo downloads are tiny (a few KiB), so opening a fresh MTProto session per thumbnail spends
 // more time on the handshake than on the photo itself. Keep a dedicated warm pool separate from
@@ -273,6 +310,16 @@ struct HistoryResponse {
     animated_videos: u32,
     animation_messages: usize,
     videos: Vec<HistoryVideo>,
+    #[serde(default)]
+    filtered: bool,
+    #[serde(default)]
+    connect_ms: u64,
+    #[serde(default)]
+    request_ms: u64,
+    #[serde(default)]
+    media_ms: u64,
+    #[serde(default)]
+    probe: String,
 }
 
 #[derive(Serialize)]
@@ -537,12 +584,13 @@ fn fetch_history(
     peer_id: u32,
     offset_id: u32,
     limit: i32,
+    fast: bool,
 ) -> String {
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     if let Err(error) = require_scope(config_dir, account) {
         return CommandResult::text(error);
     }
-    match fetch_history_inner(config_dir, endpoint, peer_type, peer_id, offset_id, limit) {
+    match fetch_history_inner(config_dir, endpoint, peer_type, peer_id, offset_id, limit, fast) {
         Ok(result) => serde_json::to_string(&result).expect("serialize history"),
         Err(error) => CommandResult::text(error),
     }
@@ -605,6 +653,7 @@ fn fetch_history_inner(
     peer_id: u32,
     offset_id: u32,
     limit: i32,
+    fast: bool,
 ) -> Result<HistoryResponse, String> {
     if !matches!(peer_type, "user" | "chat" | "channel") || peer_id == 0 {
         return Err("PEER_INVALID".into());
@@ -618,19 +667,40 @@ fn fetch_history_inner(
         .cloned()
         .ok_or_else(|| "DIALOG_NOT_LOADED".to_string())?;
     let peer = format!("{peer_type}_{peer_id}");
-    let mut connection = connect(config_dir, endpoint)?;
-    let mut request = TLWriter::new();
-    request.ctor(schema::find_ctor("messages.getHistory").ok_or("HISTORY_UNAVAILABLE")?);
-    commands::write_input_peer(&mut request, &peer, dialog.access_hash)?;
-    request.int(offset_id as i32);
-    request.int(0);
-    request.int(0);
-    request.int(limit.clamp(1, 200));
-    request.int(0);
-    request.int(0);
-    request.int(0);
+    let session = history_session(config_dir, endpoint)?;
+    let mut link = HistoryLink::open(config_dir, endpoint, &session)?;
     let client = current_client();
-    let response = invoke_tato(&mut connection, request.build(), &client)?;
+    let mut probe = String::new();
+    let mut filtered = false;
+    let (response, request_ms) = if fast && offset_id > 0 {
+        match search_page(&mut link, config_dir, endpoint, &session, &peer, dialog.access_hash,
+            offset_id, &client, &mut probe) {
+            Ok(Some(result)) => {
+                filtered = true;
+                result
+            }
+            Ok(None) => link.call(config_dir, endpoint, || {
+                history_request(&peer, dialog.access_hash, offset_id, limit)
+            }, &client)?,
+            Err(error) => return Err(error),
+        }
+    } else {
+        link.call(config_dir, endpoint, || {
+            history_request(&peer, dialog.access_hash, offset_id, limit)
+        }, &client)?
+    };
+    // A filtered page can legitimately run out of documents below the last
+    // offset while text/service messages continue. Never close coverage on a
+    // filtered empty page alone: replay the unfiltered tail from this offset.
+    let (response, request_ms) = if filtered && history_count(&response)? == 0 {
+        probe.push_str(" | empty->raw");
+        filtered = false;
+        link.call(config_dir, endpoint, || {
+            history_request(&peer, dialog.access_hash, offset_id, limit)
+        }, &client)?
+    } else {
+        (response, request_ms)
+    };
     let messages = types::parse_messages_container(&response)?;
     // The dependency skips records it cannot decode. Only the wire vector
     // count can establish an empty final page.
@@ -643,11 +713,16 @@ fn fetch_history_inner(
         Vec::new()
     };
     if declared != messages.len() + services.len() {
-        return Err("INCOMPLETE_PAGE".into());
+        return Err(format!(
+            "INCOMPLETE_PAGE:declared={declared}:parsed={}:services={}:bytes={}",
+            messages.len(),
+            services.len(),
+            response.len()
+        ));
     }
     let senders = types::parse_users_from_raw(&response);
     let mut oldest_sent = 0;
-    let mut media_registry = load_media_registry(config_dir);
+    let mut media_updates = Vec::new();
     let mut videos = Vec::new();
     let headers = identity::headers(&response);
     let mut next_offset = u32::MAX;
@@ -735,7 +810,7 @@ fn fetch_history_inner(
         // A withdrawn/expired message may carry a redacted document. Keep
         // the last valid reference and thumbnail for this exact origin.
         if !unavailable {
-            media_registry.insert(
+            media_updates.push((
                 reference.key(),
                 StoredMedia {
                     access_hash,
@@ -744,7 +819,7 @@ fn fetch_history_inner(
                     size: size.max(0),
                     thumbnail: thumbnail.clone(),
                 },
-            );
+            ));
         }
         videos.push(HistoryVideo {
             account: account.clone(),
@@ -792,11 +867,11 @@ fn fetch_history_inner(
             oldest_sent = sent;
         }
     }
-    save_media_registry(config_dir, &media_registry)?;
-    MEDIA_POOL
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .registry = None;
+    let flushing = Instant::now();
+    media_registry_changed(config_dir, media_updates)?;
+    let media_ms = flushing.elapsed().as_millis() as u64;
+    let connect_ms = link.connect_ms;
+    link.park(&session);
     Ok(HistoryResponse {
         ok: true,
         status: "history",
@@ -811,7 +886,275 @@ fn fetch_history_inner(
         animated_videos,
         animation_messages: animation_messages.len(),
         videos,
+        filtered,
+        connect_ms,
+        request_ms,
+        media_ms,
+        probe,
     })
+}
+
+fn history_session(config_dir: &Path, endpoint: &str) -> Result<HistorySession, String> {
+    let modified = fs::metadata(config_dir.join("authkey.bin"))
+        .and_then(|metadata| metadata.modified())
+        .map_err(|_| "SESSION_MISSING".to_string())?;
+    Ok((config_dir.to_owned(), endpoint.to_owned(), modified))
+}
+
+fn take_history_link(session: &HistorySession) -> Option<PotatoConnection> {
+    let mut slot = HISTORY_LINK.lock().unwrap_or_else(|e| e.into_inner());
+    match slot.take() {
+        Some((cached, at, connection)) if cached == *session && at.elapsed() < HISTORY_IDLE => {
+            Some(connection)
+        }
+        _ => None,
+    }
+}
+
+// Only a network/protocol failure on a reused socket justifies a reconnect.
+fn stale_link_error(error: &str) -> bool {
+    error == "NETWORK_OR_PROTOCOL"
+}
+
+struct HistoryLink {
+    connection: PotatoConnection,
+    reused: bool,
+    connect_ms: u64,
+}
+
+impl HistoryLink {
+    fn open(config_dir: &Path, endpoint: &str, session: &HistorySession) -> Result<Self, String> {
+        let started = Instant::now();
+        if let Some(connection) = take_history_link(session) {
+            return Ok(Self { connection, reused: true, connect_ms: 0 });
+        }
+        let connection = connect(config_dir, endpoint)?;
+        Ok(Self {
+            connection,
+            reused: false,
+            connect_ms: started.elapsed().as_millis() as u64,
+        })
+    }
+
+    fn call(
+        &mut self,
+        config_dir: &Path,
+        endpoint: &str,
+        request: impl Fn() -> Result<Vec<u8>, String>,
+        client: &ClientProfile,
+    ) -> Result<(Vec<u8>, u64), String> {
+        let started = Instant::now();
+        match invoke_tato(&mut self.connection, request()?, client) {
+            Ok(response) => Ok((response, started.elapsed().as_millis() as u64)),
+            Err(error) if self.reused && stale_link_error(&error) => {
+                self.reused = false;
+                let reconnecting = Instant::now();
+                self.connection = connect(config_dir, endpoint)?;
+                self.connect_ms += reconnecting.elapsed().as_millis() as u64;
+                let started = Instant::now();
+                invoke_tato(&mut self.connection, request()?, client)
+                    .map(|response| (response, started.elapsed().as_millis() as u64))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn park(self, session: &HistorySession) {
+        *HISTORY_LINK.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((session.clone(), Instant::now(), self.connection));
+    }
+}
+
+fn history_request(peer: &str, access_hash: u64, offset_id: u32, limit: i32) -> Result<Vec<u8>, String> {
+    let mut request = TLWriter::new();
+    request.ctor(schema::find_ctor("messages.getHistory").ok_or("HISTORY_UNAVAILABLE")?);
+    commands::write_input_peer(&mut request, peer, access_hash)?;
+    request.int(offset_id as i32);
+    request.int(0);
+    request.int(0);
+    request.int(limit.clamp(1, HISTORY_LIMIT));
+    request.int(0);
+    request.int(0);
+    request.int(0);
+    Ok(request.build())
+}
+
+// Tato keeps pre-flag constructor ids while sometimes adding flag fields, so
+// the exact messages.search layout is probed once per process (A: no flags,
+// C: flags then max_id/limit, B: flags then limit/max_id/min_id).
+fn search_request(
+    peer: &str,
+    access_hash: u64,
+    offset_id: u32,
+    layout: u8,
+    filter: u32,
+) -> Result<Vec<u8>, String> {
+    if !matches!(layout, b'A' | b'B' | b'C') {
+        return Err("SEARCH_LAYOUT".into());
+    }
+    let mut request = TLWriter::new();
+    request.ctor(schema::find_ctor("messages.search").ok_or("SEARCH_UNAVAILABLE")?);
+    if layout != b'A' {
+        request.int(0);
+    }
+    commands::write_input_peer(&mut request, peer, access_hash)?;
+    request.string("");
+    request.ctor(filter);
+    request.int(0);
+    request.int(0);
+    request.int(offset_id as i32);
+    request.int(0);
+    if layout == b'B' {
+        request.int(SEARCH_LIMIT);
+        request.int(0);
+        request.int(0);
+    } else {
+        request.int(0);
+        request.int(SEARCH_LIMIT);
+    }
+    Ok(request.build())
+}
+
+// Ok(None) means this page must come from the unfiltered request instead.
+// While the layout and filter are still unknown, every structurally valid
+// answer is compared with an unfiltered page at the same offset: all documents
+// of the control page must appear in it before the pair is trusted.
+fn search_page(
+    link: &mut HistoryLink,
+    config_dir: &Path,
+    endpoint: &str,
+    session: &HistorySession,
+    peer: &str,
+    access_hash: u64,
+    offset_id: u32,
+    client: &ClientProfile,
+    probe: &mut String,
+) -> Result<Option<(Vec<u8>, u64)>, String> {
+    let state = *SEARCH_LAYOUT.lock().unwrap_or_else(|e| e.into_inner());
+    let (layouts, filters): (Vec<(char, u8)>, Vec<(char, u32)>) = match state {
+        SearchLayout::Layout { layout, filter } => {
+            let tag = SEARCH_FILTERS.iter().find(|(_, ctor)| *ctor == filter).map(|(tag, _)| *tag).unwrap_or('?');
+            (vec![(layout as char, layout)], vec![(tag, filter)])
+        }
+        SearchLayout::Disabled => return Ok(None),
+        SearchLayout::Unknown => (
+            SEARCH_LAYOUTS.iter().map(|layout| (*layout as char, *layout)).collect(),
+            SEARCH_FILTERS.to_vec(),
+        ),
+    };
+    let fixed = matches!(state, SearchLayout::Layout { .. });
+    let mut notes = Vec::new();
+    'layouts: for (_, layout) in layouts {
+        for (tag, filter) in &filters {
+            let outcome = link.call(config_dir, endpoint, || {
+                search_request(peer, access_hash, offset_id, layout, *filter)
+            }, client);
+            let (response, request_ms) = match outcome {
+                Ok(result) => result,
+                Err(error) => {
+                    notes.push(format!("{}{tag}:err {error}", layout as char));
+                    if fixed && stale_link_error(&error) {
+                        return Err(error);
+                    }
+                    if fixed {
+                        disable_search(&mut notes);
+                        *probe = notes.join(" | ");
+                        return Ok(None);
+                    }
+                    if stale_link_error(&error) {
+                        // A rejected layout can drop the socket. Probe the next
+                        // candidate on a fresh connection instead of failing the page.
+                        *link = HistoryLink::open(config_dir, endpoint, session)?;
+                    }
+                    continue;
+                }
+            };
+            let nonempty = match search_response_valid(&response) {
+                Ok(nonempty) => nonempty,
+                Err(error) => {
+                    notes.push(format!("{}{tag}:{error}", layout as char));
+                    if fixed {
+                        disable_search(&mut notes);
+                        *probe = notes.join(" | ");
+                        return Ok(None);
+                    }
+                    // A structural rejection is about the layout, not the filter.
+                    continue 'layouts;
+                }
+            };
+            notes.push(format!("{}{tag}:{}", layout as char, if nonempty { "ok" } else { "empty" }));
+            if nonempty && !fixed {
+                let control = link.call(config_dir, endpoint, || {
+                    history_request(peer, access_hash, offset_id, HISTORY_LIMIT)
+                }, client)?.0;
+                let documents = document_ids(&control)?;
+                let videos = video_ids(&control)?;
+                if videos.is_empty() {
+                    // No document in the control window: nothing to prove yet.
+                    notes.push("ctl=none".into());
+                    *probe = notes.join(" | ");
+                    return Ok(None);
+                }
+                let offered = document_ids(&response)?;
+                let missing_videos = videos.difference(&offered).count();
+                notes.push(format!("ctl docs={}/{} videos={}/{}",
+                    documents.len() - documents.difference(&offered).count(), documents.len(),
+                    videos.len() - missing_videos, videos.len()));
+                if missing_videos > 0 {
+                    continue;
+                }
+                *SEARCH_LAYOUT.lock().unwrap_or_else(|e| e.into_inner()) =
+                    SearchLayout::Layout { layout, filter: *filter };
+            }
+            // An empty answer is kept as an ending page. Kotlin still compares
+            // it with an unfiltered page before trusting it.
+            *probe = notes.join(" | ");
+            return Ok(Some((response, request_ms)));
+        }
+    }
+    *probe = notes.join(" | ");
+    Ok(None)
+}
+
+fn disable_search(notes: &mut Vec<String>) {
+    *SEARCH_LAYOUT.lock().unwrap_or_else(|e| e.into_inner()) = SearchLayout::Disabled;
+    notes.push("disabled".into());
+}
+
+fn document_ids(response: &[u8]) -> Result<HashSet<u32>, String> {
+    Ok(types::parse_messages_container(response)?
+        .iter()
+        .filter(|message| message.media_ctor == types::C_MEDIA_DOCUMENT)
+        .map(|message| message.real_id)
+        .collect())
+}
+
+// The catalog keeps video documents, so the control check only demands that
+// every video below the offset shows up in the filtered page.
+fn video_ids(response: &[u8]) -> Result<HashSet<u32>, String> {
+    let mut ids = HashSet::new();
+    for message in types::parse_messages_container(response)? {
+        if message.media_ctor != types::C_MEDIA_DOCUMENT {
+            continue;
+        }
+        if let Ok(Some(media)) = types::find_message_media(response, message.real_id) {
+            if types::document_meta(&media).map_or(false, |(mime, _, _)| mime.starts_with("video/")) {
+                ids.insert(message.real_id);
+            }
+        }
+    }
+    Ok(ids)
+}
+fn search_response_valid(response: &[u8]) -> Result<bool, String> {
+    let declared = history_count(response)?;
+    let messages = types::parse_messages_container(response)?;
+    if declared != messages.len() {
+        return Err("INCOMPLETE_PAGE".into());
+    }
+    if messages.windows(2).any(|pair| pair[0].real_id <= pair[1].real_id) {
+        return Err("SEARCH_ORDER".into());
+    }
+    Ok(declared > 0)
 }
 
 fn current_client() -> ClientProfile {
@@ -1062,12 +1405,62 @@ fn load_media_registry(config_dir: &Path) -> HashMap<String, StoredMedia> {
         .unwrap_or_default()
 }
 
-fn save_media_registry(
+// One in-memory copy serves history pages, thumbnails and range reads. The
+// on-disk file is a cache of re-fetchable references, so periodic flushes skip
+// the fsync and only the end of a scan pays for a durable write.
+fn with_media_registry<T>(
     config_dir: &Path,
-    registry: &HashMap<String, StoredMedia>,
-) -> Result<(), String> {
-    let bytes = serde_json::to_vec(registry).map_err(|e| format!("MEDIA_IO:{e}"))?;
-    write_private_file(&config_dir.join("media.json"), &bytes)
+    body: impl FnOnce(&mut HashMap<String, StoredMedia>) -> T,
+) -> T {
+    let mut pool = MEDIA_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let registry = pool
+        .registry
+        .get_or_insert_with(|| load_media_registry(config_dir));
+    body(registry)
+}
+
+fn media_registry_changed(config_dir: &Path, updates: Vec<(String, StoredMedia)>) -> Result<(), String> {
+    let mut pool = MEDIA_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let due = pool
+        .registry_flushed
+        .map_or(true, |at| at.elapsed() >= REGISTRY_FLUSH_EVERY);
+    {
+        let registry = pool
+            .registry
+            .get_or_insert_with(|| load_media_registry(config_dir));
+        for (key, media) in updates {
+            registry.insert(key, media);
+        }
+    }
+    pool.registry_dirty = true;
+    if !due {
+        return Ok(());
+    }
+    let bytes = {
+        let registry = pool
+            .registry
+            .get_or_insert_with(|| load_media_registry(config_dir));
+        serde_json::to_vec(&*registry).map_err(|e| format!("MEDIA_IO:{e}"))?
+    };
+    replace_file(&config_dir.join("media.json"), &bytes, false)?;
+    pool.registry_flushed = Some(Instant::now());
+    pool.registry_dirty = false;
+    Ok(())
+}
+
+fn flush_media_registry(config_dir: &Path) -> Result<(), String> {
+    let mut pool = MEDIA_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    if !pool.registry_dirty {
+        return Ok(());
+    }
+    let registry = pool
+        .registry
+        .get_or_insert_with(|| load_media_registry(config_dir));
+    let bytes = serde_json::to_vec(&*registry).map_err(|e| format!("MEDIA_IO:{e}"))?;
+    replace_file(&config_dir.join("media.json"), &bytes, true)?;
+    pool.registry_flushed = Some(Instant::now());
+    pool.registry_dirty = false;
+    Ok(())
 }
 
 fn fetch_avatar(
@@ -1104,10 +1497,10 @@ fn fetch_thumbnail(
 ) -> String {
     let result = (|| {
         require_scope(config_dir, reference.account)?;
-        let registry = load_media_registry(config_dir);
-        let thumbnail = reference
-            .lookup(&registry)
-            .and_then(|media| media.thumbnail.clone())
+        let media = with_media_registry(config_dir, |registry| reference.lookup(registry).cloned())
+            .ok_or_else(|| "THUMBNAIL_UNAVAILABLE".to_string())?;
+        let thumbnail = media
+            .thumbnail
             .ok_or_else(|| "THUMBNAIL_UNAVAILABLE".to_string())?;
         fetch_photo(config_dir, endpoint, &thumbnail, output_path)
     })();
@@ -1226,9 +1619,7 @@ fn probe_media(config_dir: &Path, endpoint: &str, reference: MediaRef<'_>) -> St
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let result: Result<(), String> = (|| {
         require_scope(config_dir, reference.account)?;
-        let registry = load_media_registry(config_dir);
-        let media = reference
-            .lookup(&registry)
+        let media = with_media_registry(config_dir, |registry| reference.lookup(registry).cloned())
             .ok_or_else(|| "MEDIA_NOT_INDEXED".to_string())?;
         let document_id = reference
             .id
@@ -1374,6 +1765,8 @@ pub extern "system" fn Java_tato_NativeTatoSource_resetMediaPool(
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = None;
     DIALOGS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    *HISTORY_LINK.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *SEARCH_LAYOUT.lock().unwrap_or_else(|e| e.into_inner()) = SearchLayout::Unknown;
     *MEDIA_POOL.lock().unwrap_or_else(|e| e.into_inner()) = MediaPool::default();
 }
 
@@ -1410,7 +1803,7 @@ fn resolve_media(
     {
         list_dialogs_inner(config_dir, endpoint)?;
     }
-    let page = fetch_history_inner(config_dir, endpoint, kind, peer, offset, 1)?;
+    let page = fetch_history_inner(config_dir, endpoint, kind, peer, offset, 1, false)?;
     if page.videos.iter().any(|row| {
         row.message == message.to_string()
             && row.account == reference.account
@@ -1662,14 +2055,37 @@ fn map_rpc_error(error: String) -> String {
     if error.starts_with("command failed: RPC error 401: SESSION_PASSWORD_NEEDED") {
         return "SESSION_PASSWORD_NEEDED".into();
     }
-    if message.contains("timed out") || message.contains("connection") {
-        "NETWORK_OR_PROTOCOL".into()
-    } else {
-        "LOGIN_FAILED".into()
+    // std::io::Error Display capitalizes ("Connection reset by peer"), and a
+    // stale socket must surface as a network failure rather than a login one.
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("timed out") || lower.contains("connection") || lower.contains("os error") {
+        return "NETWORK_OR_PROTOCOL".into();
     }
+    // Only HTTP-style 401 auth rejections are login failures. Arbitrary RPC
+    // errors carry free-form text and must not trigger reconnects or logout UI.
+    if error.contains("RPC error 401:") || error.starts_with("401 ") || message.starts_with("401 ") {
+        return "AUTH_FAILED".into();
+    }
+    if let Some(pos) = error.find("RPC error ") {
+        let rest = &error[pos + 10..];
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        let short: String = message
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == ' ')
+            .take(32)
+            .collect();
+        if !digits.is_empty() {
+            return format!("RPC_{digits}_{}", short.trim().replace(' ', "_"));
+        }
+    }
+    "RPC_FAILED".into()
 }
 
 fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    replace_file(path, bytes, true)
+}
+
+fn replace_file(path: &Path, bytes: &[u8], durable: bool) -> Result<(), String> {
     let mut suffix = [0u8; 16];
     getrandom::fill(&mut suffix).map_err(|e| format!("CONFIG_IO:{e}"))?;
     let suffix: String = suffix.iter().map(|byte| format!("{byte:02x}")).collect();
@@ -1689,7 +2105,9 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
             .map_err(|e| format!("CONFIG_IO:{e}"))?;
         file.write_all(bytes)
             .map_err(|e| format!("CONFIG_IO:{e}"))?;
-        file.sync_all().map_err(|e| format!("CONFIG_IO:{e}"))?;
+        if durable {
+            file.sync_all().map_err(|e| format!("CONFIG_IO:{e}"))?;
+        }
         fs::rename(&temporary, path).or_else(|first| {
             if path.exists() {
                 fs::remove_file(path).map_err(|e| format!("CONFIG_IO:{e}"))?;
@@ -1832,6 +2250,7 @@ pub extern "system" fn Java_tato_NativeTatoSource_history(
     peer_id: i64,
     offset_id: i64,
     limit: i32,
+    fast: jboolean,
 ) -> jstring {
     let result = (|| {
         let config_dir = jni_string(&mut env, config_dir)?;
@@ -1848,9 +2267,36 @@ pub extern "system" fn Java_tato_NativeTatoSource_history(
             peer_id,
             offset_id,
             limit,
+            fast != JNI_FALSE,
         ))
     })()
     .unwrap_or_else(CommandResult::text);
+    jni_return(&mut env, result)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_tato_NativeTatoSource_setFastHistory(
+    _env: JNIEnv<'_>,
+    _this: JObject<'_>,
+    enabled: jboolean,
+) {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if enabled == JNI_FALSE {
+        *SEARCH_LAYOUT.lock().unwrap_or_else(|e| e.into_inner()) = SearchLayout::Disabled;
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_tato_NativeTatoSource_flushMediaRegistry(
+    mut env: JNIEnv<'_>,
+    _this: JObject<'_>,
+    config_dir: jstring,
+) -> jstring {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let result = jni_string(&mut env, config_dir)
+        .and_then(|directory| flush_media_registry(Path::new(&directory)))
+        .map(|()| serde_json::to_string(&CommandResult::ok("media_flushed")).expect("serialize flush"))
+        .unwrap_or_else(CommandResult::text);
     jni_return(&mut env, result)
 }
 
@@ -2335,5 +2781,120 @@ mod tests {
         drop(slots);
         receiver.recv_timeout(Duration::from_secs(2)).unwrap();
         waiter.join().unwrap();
+    }
+
+    #[test]
+    fn history_request_keeps_the_verified_get_history_layout() {
+        let raw = history_request("channel_42", 7, 100, 500).unwrap();
+        let mut reader = TLReader::new(&raw);
+        assert_eq!(reader.ctor().unwrap(), schema::find_ctor("messages.getHistory").unwrap());
+        assert_eq!(reader.ctor().unwrap(), 0x20AD_AEF8);
+        assert_eq!(reader.uint().unwrap(), 42);
+        assert_eq!(reader.ulong().unwrap(), 7);
+        assert_eq!(reader.int().unwrap(), 100);
+        assert_eq!(reader.int().unwrap(), 0);
+        assert_eq!(reader.int().unwrap(), 0);
+        assert_eq!(reader.int().unwrap(), HISTORY_LIMIT);
+        assert_eq!(reader.int().unwrap(), 0);
+        assert_eq!(reader.int().unwrap(), 0);
+        assert_eq!(reader.int().unwrap(), 0);
+        assert_eq!(reader.remaining(), 0);
+    }
+
+    #[test]
+    fn search_requests_probe_three_candidate_layouts() {
+        let search = schema::find_ctor("messages.search").unwrap();
+        for (layout, flags, tail) in [
+            (b'A', false, vec![0, SEARCH_LIMIT]),
+            (b'C', true, vec![0, SEARCH_LIMIT]),
+            (b'B', true, vec![SEARCH_LIMIT, 0, 0]),
+        ] {
+            let filter = SEARCH_FILTERS[0].1;
+            let raw = search_request("user_5", 9, 77, layout, filter).unwrap();
+            let mut reader = TLReader::new(&raw);
+            assert_eq!(reader.ctor().unwrap(), search);
+            if flags {
+                assert_eq!(reader.int().unwrap(), 0);
+            }
+            assert_eq!(reader.ctor().unwrap(), 0x7B8E_7DE6);
+            assert_eq!(reader.uint().unwrap(), 5);
+            assert_eq!(reader.ulong().unwrap(), 9);
+            assert_eq!(reader.string().unwrap(), "");
+            assert_eq!(reader.ctor().unwrap(), filter);
+            assert_eq!(reader.int().unwrap(), 0);
+            assert_eq!(reader.int().unwrap(), 0);
+            assert_eq!(reader.int().unwrap(), 77);
+            assert_eq!(reader.int().unwrap(), 0);
+            for value in tail {
+                assert_eq!(reader.int().unwrap(), value);
+            }
+            assert_eq!(reader.remaining(), 0);
+        }
+        assert!(search_request("channel_1", 0, 0, b'Z', 0).is_err());
+        // The schema's document entry is not the official constructor; the
+        // probe must start from the official value and verify it on the wire.
+        assert_ne!(SEARCH_FILTERS[0].1, schema::find_ctor("inputMessagesFilterDocument").unwrap());
+    }
+
+    fn document_page(count: u32, ids: &[u32]) -> Vec<u8> {
+        let mut page = TLWriter::new();
+        page.ctor(types::C_MESSAGES_SLICE).int(count as i32).ctor(types::C_VECTOR).uint(count);
+        for id in ids {
+            page.ctor(0x44F9_B43D).int(0).uint(*id).ctor(types::C_PEER_CHANNEL).uint(42).uint(1_700_000_000).string("");
+        }
+        // Undecodable records still count on the wire but are skipped by the parser.
+        for _ in ids.len()..count as usize {
+            page.ctor(0x8C75_C832).int(256).int(0).int(12).int(4).ctor(types::C_PEER_CHAT).int(9).int(1_700_000_000).ctor(0xA663_8B9A);
+        }
+        page.ctor(types::C_VECTOR).int(0);
+        page.ctor(types::C_VECTOR).int(0);
+        page.build()
+    }
+
+    #[test]
+    fn search_pages_must_be_complete_and_descending() {
+        assert_eq!(search_response_valid(&document_page(3, &[30, 20, 10])), Ok(true));
+        assert_eq!(search_response_valid(&document_page(3, &[30, 20])), Err("INCOMPLETE_PAGE".into()));
+        assert_eq!(search_response_valid(&document_page(3, &[30, 30, 10])), Err("SEARCH_ORDER".into()));
+        assert_eq!(search_response_valid(&document_page(3, &[20, 30, 10])), Err("SEARCH_ORDER".into()));
+        assert_eq!(search_response_valid(&document_page(0, &[])), Ok(false));
+    }
+
+    #[test]
+    fn socket_failures_are_network_errors_regardless_of_letter_case() {
+        assert_eq!(map_rpc_error("x: Connection reset by peer (os error 104)".into()), "NETWORK_OR_PROTOCOL");
+        assert_eq!(map_rpc_error("x: Broken pipe (os error 32)".into()), "NETWORK_OR_PROTOCOL");
+        assert_eq!(map_rpc_error("x: I/O operation timed out (os error 116)".into()), "NETWORK_OR_PROTOCOL");
+        assert_eq!(map_rpc_error("command failed: RPC error 400: PEER_ID_INVALID".into()), "PEER_ID_INVALID");
+        assert_eq!(map_rpc_error("command failed: RPC error 406: PHONE_NUMBER_INVALID".into()), "PHONE_NUMBER_INVALID");
+        assert_eq!(map_rpc_error("command failed: RPC error 400: filter constructor is not supported".into()), "RPC_400_filter_constructor_is_not_suppor");
+        assert!(!stale_link_error("AUTH_FAILED"));
+        assert!(!stale_link_error("RPC_400_BAD_REQUEST"));
+        assert!(stale_link_error("NETWORK_OR_PROTOCOL"));
+    }
+
+    #[test]
+    fn dialog_list_parser_accepts_newer_channel_layouts_and_count_drift() {
+        fn dialog(channel: u32) -> Vec<u8> {
+            let mut writer = TLWriter::new();
+            writer.ctor(types::C_DIALOG).int(0).ctor(types::C_PEER_CHANNEL).uint(channel)
+                .int(100).int(1).int(1).int(0).int(0);
+            writer.build()
+        }
+        let mut raw = TLWriter::new();
+        raw.ctor(types::C_MESSAGES_DIALOGS);
+        raw.ctor(types::C_VECTOR).uint(2);
+        raw.buf.extend_from_slice(&dialog(7));
+        raw.buf.extend_from_slice(&dialog(9));
+        raw.ctor(types::C_VECTOR).uint(0);
+        // The server omits one referenced chat and leads with channel#D31A961E.
+        raw.ctor(types::C_VECTOR).uint(1);
+        raw.ctor(types::C_CHANNEL_V2).int(0).uint(7).ulong(42).string("Chat");
+        raw.ctor(types::C_VECTOR).uint(0);
+        let (dialogs, entities) = types::parse_dialogs_full(&raw.build()).unwrap();
+        assert_eq!(dialogs.len(), 2);
+        assert_eq!(entities.len(), 1);
+        assert_eq!((entities[0].ptype, entities[0].id, entities[0].access_hash), ("channel", 7, 42));
+        assert_eq!(entities[0].name, "Chat");
     }
 }

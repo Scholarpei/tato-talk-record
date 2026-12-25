@@ -11,15 +11,26 @@ class IndexQueueTest {
 
     @Test fun idx01TruncatedHeadMustRecoverOrFailBeforeCommittingCoverage() {
         val group = groups.first()
-        val widths = mutableListOf<Int>()
-        val result = checkedHistory(group, 0, 3) { width ->
-            widths += width
-            if (width == 3) end else CatalogPage(listOf(row(group, 20)), 20, 20, 20, 1, 20000)
+        val short = CatalogPage(listOf(row(group, 10)), 10, 10, 10, 3, 10000)
+        val requests = mutableListOf<Pair<Long, Int>>()
+        val result = checkedHistory(group, 0, 200) { offset, width ->
+            requests += offset to width
+            if (width == 200) short else CatalogPage(listOf(row(group, 20)), 20, 20, 20, 1, 20000)
         }
-        assertEquals(listOf(3,200), widths)
+        assertEquals(listOf(0L to 200, 0L to 1), requests)
         assertEquals(20, result.newestId)
-        assertFailsWith<SourceFailure> { checkedHistory(group, 0, 200) { end } }
-        assertEquals(end, checkedHistory(group, 20, 200) { end })
+        assertFailsWith<SourceFailure> { checkedHistory(group, 0, 200) { _, _ -> short } }
+        assertEquals(short, checkedHistory(group, 20, 200) { _, _ -> short })
+
+        // A channel whose history is empty for this account still has a high
+        // pts (topMessage) in the dialog list. Its empty vector is final.
+        val offsets = mutableListOf<Long>()
+        val recovered = checkedHistory(group, 0, 200) { offset, _ ->
+            offsets += offset
+            offsets.let { end }
+        }
+        assertEquals(listOf(0L), offsets)
+        assertTrue(recovered.ended)
     }
 
     private fun row(group: TatoDialog, id: Long) = Item(Video(group.account, "chat_${group.peerId}",
@@ -30,7 +41,7 @@ class IndexQueueTest {
             val calls = mutableListOf<Long>()
             var fail = true
             var playing = true
-            val queue = IndexQueue(db, { group, offset ->
+            val queue = IndexQueue(db, { group, offset, _ ->
                 check(!playing)
                 calls.add(group.peerId)
                 if (group == groups[1] && fail) throw SourceFailure("NETWORK_OR_PROTOCOL")
@@ -74,7 +85,7 @@ class IndexQueueTest {
     @Test fun idx03RequestedDialogGetsNextBackfillAndEmptyDaysWaitForCoverage() = runBlocking {
         Library(":memory:").use { db ->
             val calls = mutableListOf<Long>()
-            val queue = IndexQueue(db, { group, offset ->
+            val queue = IndexQueue(db, { group, offset, _ ->
                 calls += group.peerId
                 if (offset == 0L) CatalogPage(emptyList(), 20, 20, 20, 1, 20000) else end
             }, { _, _ -> false }, { 30000 })
@@ -92,6 +103,56 @@ class IndexQueueTest {
         }
     }
 
+    private fun backfillPage(group: TatoDialog, vararg ids: Long, filtered: Boolean = false) =
+        CatalogPage(ids.map { row(group, it) }, ids.min(), ids.min(), 19, ids.size, ids.min() * 1000, filtered = filtered)
+
+    @Test fun filteredBackfillIsReplacedWhenTheControlPageFindsAMissingVideo() = runBlocking {
+        Library(":memory:").use { db ->
+            val group = groups.first()
+            val calls = mutableListOf<Pair<Long, Boolean>>()
+            var disabled = 0
+            val queue = IndexQueue(db, { dialog, offset, raw ->
+                calls += offset to raw
+                when {
+                    offset == 0L -> CatalogPage(listOf(row(dialog, 20)), 20, 20, 20, 1, 20000)
+                    offset == 10L -> end
+                    raw -> backfillPage(dialog, 10, 12)
+                    else -> backfillPage(dialog, 10, filtered = true)
+                }
+            }, { _, _ -> false }, { 30000L }, { disabled++ })
+            queue.add(group, db.startCatalog(CatalogTask(group.dialogId, group.account, TimeRange(0, 30000)), 30000))
+            val stats = queue.run({ Browse() }, { false }) { _, _ -> }
+            assertEquals(listOf(0L to false, 20L to false, 20L to true, 20L to true, 10L to true), calls)
+            assertEquals(1, disabled)
+            assertEquals(3, stats.pages)
+            assertEquals(0, stats.filtered)
+            assertEquals(setOf(10L, 12L, 20L), db.page().items.map { it.video.message.toLong() }.toSet())
+            assertTrue(db.catalogTask(group.dialogId)!!.gaps.isEmpty())
+        }
+    }
+
+    @Test fun oneControlPageTrustsLaterFilteredPages() = runBlocking {
+        Library(":memory:").use { db ->
+            val group = groups.first()
+            val calls = mutableListOf<Pair<Long, Boolean>>()
+            val queue = IndexQueue(db, { dialog, offset, raw ->
+                calls += offset to raw
+                when {
+                    offset == 0L -> CatalogPage(listOf(row(dialog, 20)), 20, 20, 20, 1, 20000)
+                    offset == 10L -> end
+                    raw -> backfillPage(dialog, 10, 12)
+                    else -> backfillPage(dialog, 10, 12, filtered = true)
+                }
+            }, { _, _ -> false }, { 30000L }, { fail("fast history must stay enabled") })
+            queue.add(group, db.startCatalog(CatalogTask(group.dialogId, group.account, TimeRange(0, 30000)), 30000))
+            val stats = queue.run({ Browse() }, { false }) { _, _ -> }
+            assertEquals(listOf(0L to false, 20L to false, 20L to true, 10L to false), calls)
+            assertEquals(3, stats.pages)
+            assertEquals(1, stats.filtered)
+            assertEquals(setOf(10L, 12L, 20L), db.page().items.map { it.video.message.toLong() }.toSet())
+        }
+    }
+
     @Test fun failedAuthorizationAndFloodWaitHaveDistinctRecoveryStates() {
         Library(":memory:").use { db ->
             val group = groups.first()
@@ -101,6 +162,16 @@ class IndexQueueTest {
             val limited = scanFailure(db, db.startCatalog(login, 30), "FLOOD_WAIT_42", 30)
             assertFalse(limited.needsLogin)
             assertEquals(42030, limited.retryAt)
+
+            for (code in listOf("CHANNEL_PRIVATE", "CHAT_FORBIDDEN", "USER_BANNED_IN_CHANNEL")) {
+                val gone = scanFailure(db, db.startCatalog(task, 100), code, 100)
+                assertEquals(ScanState.GONE, gone.state)
+                assertEquals(ScanError.GONE, gone.error)
+                assertFalse(gone.runnable)
+                assertFalse(gone.needsLogin)
+                // Round-trip through SQLite keeps the GONE state.
+                assertEquals(gone, db.catalogTask(group.dialogId))
+            }
         }
     }
 

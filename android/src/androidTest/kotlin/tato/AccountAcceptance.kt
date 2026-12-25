@@ -151,10 +151,10 @@ class AccountAcceptance : Instrumentation() {
         }
         Library(":memory:").use { db ->
             var retries = 0
-            val queue = IndexQueue(db, { dialog, offset ->
-                checkedHistory(dialog, offset, 3) { limit ->
+            val queue = IndexQueue(db, { dialog, offset, _ ->
+                checkedHistory(dialog, offset, 3) { reqOffset, limit ->
                     if (limit != 3) retries++
-                    page(dialog, offset, limit)
+                    page(dialog, reqOffset, limit)
                 }
             }, app.tatoMedia::confirmedMissing)
             for (round in 1..2) {
@@ -559,7 +559,7 @@ class AccountAcceptance : Instrumentation() {
     }
 
     private fun page(dialog: TatoDialog, offset: Long, limit: Int = 100): NativeHistory {
-        val raw = native.history(config, dialog, offset, limit)
+        val raw = native.history(config, dialog, offset, limit, false)
         val response = org.json.JSONObject(raw)
         if (mode in setOf("album", "identity") && limit == 100 && offset == 0L) {
             val videoRows = response.optJSONArray("videos")

@@ -46,7 +46,8 @@ internal object TatoDiagnostics {
         val safeMessage = message.replace(Regex("[\\r\\n]+"), " ").take(1000)
         val suffix = failure?.let { " ${it.javaClass.simpleName}: ${it.message.orEmpty().replace(Regex("[\\r\\n]+"), " ").take(500)}" }.orEmpty()
         val line = "${clock.format(Date())} ${Thread.currentThread().name} $safeComponent $safeMessage$suffix"
-        Log.println(priority, TAG, line)
+        // Diagnostics must never break the caller, including on hosts without android.util.Log.
+        runCatching { Log.println(priority, TAG, line) }
         val target = file ?: return
         synchronized(lock) {
             runCatching {
