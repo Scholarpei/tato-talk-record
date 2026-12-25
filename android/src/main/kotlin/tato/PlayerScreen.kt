@@ -1,5 +1,6 @@
 package tato
 
+import android.Manifest
 import android.app.Activity
 import android.graphics.Bitmap
 import android.media.AudioManager
@@ -8,6 +9,8 @@ import android.content.res.Configuration
 import android.os.SystemClock
 import android.provider.Settings
 import android.view.WindowManager
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
 import androidx.compose.animation.AnimatedVisibility
@@ -193,6 +196,17 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
     val haptic = LocalHapticFeedback.current
     val density = LocalDensity.current
     val viewConfiguration = LocalViewConfiguration.current
+    var pendingDownload by remember { mutableStateOf<Pair<Video, String>?>(null) }
+    val downloadPermission = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val target = pendingDownload
+        pendingDownload = null
+        if (target != null) {
+            if (granted) vm.downloads.start(target.first, target.second)
+            else vm.notice("需要存储权限才能保存到相册")
+        }
+    }
     val cards = queue.review?.let { listOf(it) } ?: vm.cards
     val card = cards.getOrNull(index)
     if (card == null) {
@@ -201,8 +215,25 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
     }
     var selectedVersion by remember(card.video.rowId) { mutableStateOf<Video?>(null) }
     val video = selectedVersion ?: card.video
+    LaunchedEffect(video.rowId) { vm.downloads.refreshExisting(video) }
     val failedSources = remember(video.rowId) { mutableSetOf<String>() }
     var retryAt by remember(video.rowId) { mutableStateOf<Long?>(null) }
+    var downloadTarget by remember(video.rowId) { mutableStateOf<Pair<Video, String>?>(null) }
+    fun startDownload() {
+        val target = downloadTarget
+        TatoDiagnostics.info(
+            "player",
+            "downloadTap hasTarget=${target != null} status=${vm.downloads.state(video.fileId)?.status}"
+        )
+        if (target == null) {
+            vm.notice("当前视频没有可下载的来源")
+            return
+        }
+        if (needsStoragePermission(context)) {
+            pendingDownload = target
+            downloadPermission.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+        } else vm.downloads.toggle(target.first, target.second)
+    }
     // Keyed per video so the first drag on the next clip cannot show the previous clip's picture.
     var previewFrame by remember(video.rowId) { mutableStateOf<Pair<Long, Bitmap>?>(null) }
     val preview = remember(video.rowId, attempt) {
@@ -218,6 +249,7 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
     fun leave() {
         save()
         current = null
+        TatoDiagnostics.info("player", "leave")
         vm.leavePlayer()
     }
     fun advance(direction: Int, skipDisliked: Boolean = true, automatic: Boolean = false, wrap: Boolean = false) {
@@ -349,6 +381,7 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
         previewFrame = null
         cachedSpans = emptyList()
         seek = null
+        downloadTarget = null
         duration = video.duration
         var reportedWidth = 0
         var reportedHeight = 0
@@ -380,6 +413,7 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
             return@LaunchedEffect
         }
         val (source, address) = target
+        downloadTarget = source to address
         when {
             address == "cache:" -> vm.notice("原消息已失效，正在播放本机缓存")
             source.unavailable -> vm.notice("原消息已失效，原视频仍可读取")
@@ -866,6 +900,11 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
                                 }
                             }
                         }
+                        DownloadControl(
+                            vm.downloads.state(video.fileId),
+                            onDownload = ::startDownload,
+                            onCancel = { vm.downloads.cancel(video.fileId) }
+                        )
                         Tool(Icons.Outlined.MoreVert, "更多") { expanded = true }
                     }
                     if (lease != null && vm.diagnostics) {

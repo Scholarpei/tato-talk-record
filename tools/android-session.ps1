@@ -2,7 +2,7 @@
 param(
     [ValidateSet('Launch', 'Instrument', 'StartLog', 'StopLog', 'Tail', 'Status', 'PullDiagnostics')]
     [string] $Action = 'Launch',
-    [ValidateSet('index', 'history', 'offline', 'resume', 'play', 'seek', 'preview', 'album', 'cleanup', 'seed', 'signedOut', 'relogin', 'replay')]
+    [ValidateSet('index', 'history', 'offline', 'resume', 'play', 'seek', 'preview', 'album', 'cleanup', 'download', 'seed', 'signedOut', 'relogin', 'replay')]
     [string] $Mode = 'history',
     [string] $Group,
     [string] $Serial,
@@ -152,9 +152,13 @@ function Invoke-Gradle([string] $session, [string[]] $Arguments, [string] $sdk) 
         $env:CARGO_HOME = "$repoRoot/.work/cargo-home"
         $env:ANDROID_HOME = $sdk
         New-Item -ItemType Directory -Force -Path $env:CARGO_HOME | Out-Null
+        $previousErrorAction = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
         $output = & "$repoRoot/gradlew.bat" @Arguments 2>&1
+        $gradleCode = $LASTEXITCODE
+        $ErrorActionPreference = $previousErrorAction
         $output | Tee-Object -FilePath "$session/build.txt"
-        if ($LASTEXITCODE -ne 0) { throw "Gradle failed with exit $LASTEXITCODE" }
+        if ($gradleCode -ne 0) { throw "Gradle failed with exit $gradleCode" }
     } finally {
         $env:CARGO_HOME = $oldCargoHome
         $env:ANDROID_HOME = $oldAndroidHome

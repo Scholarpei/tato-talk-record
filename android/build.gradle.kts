@@ -81,6 +81,12 @@ tasks.register<Exec>("buildTatoSource") {
     )
 }
 
+// Robolectric keeps classloader-local executors and exception handlers alive across test
+// classes. Isolate each class in its own test JVM so one class cannot starve the next.
+tasks.withType<Test>().configureEach {
+    forkEvery = 1
+}
+
 // Only APK/AAB packaging consumes the arm64 library. JVM tests need no NDK.
 tasks.matching { it.name.startsWith("merge") && it.name.endsWith("JniLibFolders") }.configureEach {
     dependsOn("buildTatoSource")

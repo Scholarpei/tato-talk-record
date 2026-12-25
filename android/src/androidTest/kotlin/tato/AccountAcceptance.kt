@@ -14,6 +14,7 @@ import android.os.SystemClock
 import androidx.media3.common.MediaItem
 import androidx.media3.exoplayer.ExoPlayer
 import java.io.File
+import kotlinx.coroutines.cancel
 
 /** Explicit device-only runs. Report counts, never dialog contents, identifiers or native errors. */
 class AccountAcceptance : Instrumentation() {
@@ -95,6 +96,8 @@ class AccountAcceptance : Instrumentation() {
             } else if (mode == "cleanup") {
                 check(root.deleteRecursively())
                 app.deleteSharedPreferences("account-acceptance")
+            } else if (mode == "download") {
+                download()
             } else {
                 check(mode in listOf("history", "offline", "resume", "play", "seek", "preview"))
                 check(online == (mode != "offline"))
@@ -463,6 +466,190 @@ class AccountAcceptance : Instrumentation() {
         }
         check(app.library.backlog() == before)
         results.putBoolean("dailyUnchanged", true)
+    }
+
+    private fun download() = kotlinx.coroutines.runBlocking {
+        stage = "downloadSetup"
+        val block = BLOCK
+        val total = block * 4
+        val payload = ByteArray(total) { (it % 251).toByte() }
+        val stamp = System.currentTimeMillis()
+        val fileName = "tato-dl-check-$stamp.mp4"
+        val video = Video("test", "download", "下载测试", stamp.toString(), stamp, fileName = fileName, size = total.toLong())
+        val failMiddle = java.util.concurrent.atomic.AtomicBoolean(true)
+        val server = java.net.ServerSocket(0, 32, java.net.InetAddress.getByName("127.0.0.1"))
+        val running = java.util.concurrent.atomic.AtomicBoolean(true)
+        val serverThread = Thread {
+            while (running.get()) {
+                val socket = try { server.accept() } catch (_: java.io.IOException) { break }
+                Thread {
+                    socket.use { client ->
+                        try {
+                            client.soTimeout = 5_000
+                            val reader = java.io.BufferedReader(java.io.InputStreamReader(client.getInputStream(), Charsets.US_ASCII))
+                            reader.readLine() ?: return@Thread
+                            var range: String? = null
+                            while (true) {
+                                val line = reader.readLine() ?: break
+                                if (line.isEmpty()) break
+                                if (line.startsWith("Range:", true)) range = line.substringAfter(':').trim()
+                            }
+                            val match = Regex("""bytes=(\d+)-(\d*)""").find(range.orEmpty()) ?: return@Thread
+                            val start = match.groupValues[1].toInt()
+                            val end = (match.groupValues[2].toIntOrNull() ?: (total - 1)).coerceAtMost(total - 1)
+                            val expectedLength = end - start + 1
+                            val cutShort = failMiddle.get() && start >= block
+                            val sendLength = if (cutShort) 4096 else expectedLength
+                            val output = client.getOutputStream()
+                            output.write(
+                                ("HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\n" +
+                                    "Content-Range: bytes $start-$end/$total\r\nContent-Length: $expectedLength\r\n" +
+                                    "Connection: close\r\n\r\n").toByteArray(Charsets.US_ASCII)
+                            )
+                            output.write(payload, start, sendLength)
+                            output.flush()
+                        } catch (_: Exception) {
+                            // Expected socket resets when cancellation or a truncated response closes.
+                        }
+                    }
+                }.apply { isDaemon = true; start() }
+            }
+        }
+        serverThread.isDaemon = true
+        serverThread.start()
+
+        val cacheDir = File(root, "download-cache")
+        cacheDir.deleteRecursively()
+        cacheDir.mkdirs()
+        val cache = RangeCache(cacheDir, capacity = 32L * 1024 * 1024)
+        val bridge = Bridge(cache)
+        val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO)
+        val downloads = VideoDownloads(app, { bridge }, scope, notify = {})
+        val address = "http://127.0.0.1:${server.localPort}/clip.mp4"
+
+        fun rowsWithIds(): List<Triple<android.net.Uri, Int, Long>> {
+            val found = mutableListOf<Triple<android.net.Uri, Int, Long>>()
+            val projection = arrayOf(
+                android.provider.MediaStore.Video.Media._ID,
+                android.provider.MediaStore.Video.Media.IS_PENDING,
+                android.provider.MediaStore.Video.Media.SIZE
+            )
+            val cursor = app.contentResolver.query(
+                android.provider.MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+                projection,
+                "${android.provider.MediaStore.Video.Media.DISPLAY_NAME}=?",
+                arrayOf(fileName),
+                null
+            ) ?: error("MediaStore query returned null")
+            cursor.use {
+                while (it.moveToNext()) {
+                    val uri = android.content.ContentUris.withAppendedId(
+                        android.provider.MediaStore.Video.Media.EXTERNAL_CONTENT_URI, it.getLong(0)
+                    )
+                    found += Triple(uri, it.getInt(1), it.getLong(2))
+                }
+            }
+            return found
+        }
+
+        try {
+            stage = "downloadFail"
+            downloads.start(video, address)
+            var deadline = SystemClock.elapsedRealtime() + 20_000
+            while (downloads.state(video.fileId)?.status != DownloadStatus.FAILED &&
+                SystemClock.elapsedRealtime() < deadline
+            ) SystemClock.sleep(100)
+            check(downloads.state(video.fileId)?.status == DownloadStatus.FAILED) {
+                "expected FAILED, got ${downloads.state(video.fileId)}"
+            }
+            check(rowsWithIds().isEmpty()) { "failed download left MediaStore rows: ${rowsWithIds()}" }
+            results.putBoolean("failureCleaned", true)
+
+            stage = "downloadRetry"
+            failMiddle.set(false)
+            downloads.start(video, address)
+            deadline = SystemClock.elapsedRealtime() + 20_000
+            while (downloads.state(video.fileId)?.status != DownloadStatus.DONE &&
+                SystemClock.elapsedRealtime() < deadline
+            ) SystemClock.sleep(100)
+            check(downloads.state(video.fileId)?.status == DownloadStatus.DONE) {
+                "expected DONE on retry, got ${downloads.state(video.fileId)}"
+            }
+            val rows = rowsWithIds()
+            check(rows.size == 1 && rows[0].second == 0 && rows[0].third == total.toLong()) {
+                "unexpected published rows: $rows"
+            }
+            val saved = app.contentResolver.openInputStream(rows[0].first)?.use { it.readBytes() }
+                ?: error("cannot reopen saved video")
+            check(saved.contentEquals(payload)) { "saved bytes differ: ${saved.size} vs $total" }
+            results.putBoolean("retryPublished", true)
+            results.putBoolean("bytesMatch", true)
+            results.putLong("downloadBytes", saved.size.toLong())
+
+            stage = "downloadPersisted"
+            val restarted = VideoDownloads(app, { bridge }, scope, notify = {})
+            restarted.refreshExisting(video)
+            deadline = SystemClock.elapsedRealtime() + 10_000
+            while (restarted.state(video.fileId)?.status != DownloadStatus.DONE &&
+                SystemClock.elapsedRealtime() < deadline
+            ) SystemClock.sleep(100)
+            check(restarted.state(video.fileId)?.status == DownloadStatus.DONE) {
+                "persisted record was not recognized after simulated restart"
+            }
+            results.putBoolean("persistedRecognized", true)
+
+            stage = "downloadAdoptExisting"
+            app.getSharedPreferences("video-downloads", android.content.Context.MODE_PRIVATE)
+                .edit().remove(video.fileId).commit()
+            val adopter = VideoDownloads(app, { bridge }, scope, notify = {})
+            adopter.refreshExisting(video)
+            deadline = SystemClock.elapsedRealtime() + 10_000
+            while (adopter.state(video.fileId)?.status != DownloadStatus.DONE &&
+                SystemClock.elapsedRealtime() < deadline
+            ) SystemClock.sleep(100)
+            val adoptedPref = app.getSharedPreferences("video-downloads", android.content.Context.MODE_PRIVATE)
+                .getString(video.fileId, null)
+            check(adopter.state(video.fileId)?.status == DownloadStatus.DONE &&
+                adoptedPref?.substringBefore('\n') == rows[0].first.toString()
+            ) { "unrecorded album file was not adopted: state=${adopter.state(video.fileId)} pref=$adoptedPref" }
+            results.putBoolean("adoptRecognized", true)
+
+            stage = "downloadAfterAlbumDelete"
+            app.contentResolver.delete(rows[0].first, null, null)
+            restarted.toggle(video, address)
+            deadline = SystemClock.elapsedRealtime() + 20_000
+            while (SystemClock.elapsedRealtime() < deadline) {
+                val currentRows = rowsWithIds()
+                if (restarted.state(video.fileId)?.status == DownloadStatus.DONE &&
+                    currentRows.size == 1 && currentRows[0].second == 0 &&
+                    currentRows[0].first != rows[0].first
+                ) break
+                SystemClock.sleep(100)
+            }
+            val replaced = rowsWithIds()
+            check(replaced.size == 1 && replaced[0].second == 0 && replaced[0].first != rows[0].first) {
+                "expected a new MediaStore row after album delete, got $replaced"
+            }
+            val savedAgain = app.contentResolver.openInputStream(replaced[0].first)?.use { it.readBytes() }
+                ?: error("cannot reopen re-downloaded video")
+            check(savedAgain.contentEquals(payload)) { "re-downloaded bytes differ" }
+            results.putBoolean("redownloadAfterDelete", true)
+            stage = "done"
+        } finally {
+            downloads.cancel(video.fileId)
+            scope.cancel()
+            bridge.close()
+            cache.close()
+            running.set(false)
+            server.close()
+            serverThread.join(3000)
+            for (row in rowsWithIds()) {
+                runCatching { app.contentResolver.delete(row.first, null, null) }
+            }
+            app.getSharedPreferences("video-downloads", android.content.Context.MODE_PRIVATE)
+                .edit().remove(video.fileId).commit()
+            cacheDir.deleteRecursively()
+        }
     }
 
     private fun album() {

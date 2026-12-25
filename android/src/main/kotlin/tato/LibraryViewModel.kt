@@ -32,6 +32,9 @@ data class Notice(val text: String, val undo: (() -> Unit)? = null)
 class LibraryViewModel(application: Application) : AndroidViewModel(application) {
     val app = application as RecordApp
     val library get() = app.library
+    // The loopback bridge is only needed once a download starts; do not open its
+    // server socket during every ViewModel construction.
+    internal val downloads by lazy { VideoDownloads(app, { app.bridge }, viewModelScope, ::notice) }
     private fun importSize(uri: Uri): Long = runCatching {
         app.contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { cursor ->
             if (cursor.moveToFirst()) cursor.getLong(0).coerceAtLeast(0L) else -1L

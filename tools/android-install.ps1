@@ -47,7 +47,9 @@ function Install-AndroidApk([string] $adb, [string] $device, [string] $apk, [str
     $output = @()
     if (Test-Path -LiteralPath $outputPath) { $output += Get-Content -LiteralPath $outputPath }
     if (Test-Path -LiteralPath $errorPath) { $output += Get-Content -LiteralPath $errorPath }
-    if ($exitCode -ne 0) {
+    $text = $output -join [Environment]::NewLine
+    $success = $text -match '(?m)^Success\s*$'
+    if (($null -ne $exitCode -and $exitCode -ne 0) -or !$success) {
         throw "Exit $exitCode installing $apk`n$($output -join [Environment]::NewLine)"
     }
     return $output

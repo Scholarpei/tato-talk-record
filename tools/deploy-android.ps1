@@ -113,8 +113,13 @@ try {
     New-Item -ItemType Directory -Force -Path "$repoRoot/.work" | Out-Null
     $gradleLog = "$repoRoot/.work/gradle-deploy.log"
     for ($attempt = 1; $attempt -le 2; $attempt++) {
+        # gradlew.bat writes the JAVA_TOOL_OPTIONS banner to stderr. Do not let
+        # PowerShell turn that informational line into a terminating error.
+        $previousErrorAction = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
         $gradleOutput = & "$repoRoot/gradlew.bat" $tasks 2>&1
         $gradleCode = $LASTEXITCODE
+        $ErrorActionPreference = $previousErrorAction
         $gradleOutput | Set-Content -LiteralPath $gradleLog -Encoding utf8
         if ($gradleCode -eq 0) { break }
         if ($attempt -eq 1 -and ($gradleOutput -match 'classes\.jar|FileSystemException|locked')) {

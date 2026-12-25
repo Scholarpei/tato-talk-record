@@ -32,6 +32,29 @@ vivo V2502A，非计量 Wi-Fi，真实 Tato 视频约 520 MiB、844 秒。临时
 
 0.1.2-debug 常规安装包实测。播放页拖动至约 50%、90% 和 25% 后继续播放。顶部观测到峰值 64 路、单次采样 10.2 MB/s，缓冲到 72 秒时降到 0 路。视频库在两处滚动位置分别切换「我的」再返回、重复点「视频库」，各组操作前后的卡片区域像素哈希一致。持续吞吐、首帧和拖动 p95 仍需多样本验证。
 
+### 2026-12-26 · 播放器下载真机验收
+
+设备为 vivo V2502A（X300 Pro）、Android 16（SDK 36）、`10AG280YRH004QR`，非计量 Wi-Fi。验收全程只读取应用诊断日志（`no_backup/diagnostics/tatorecord.log`）、logcat、MediaStore 查询、SharedPreferences 文件和 `uiautomator` 文本树，未截图或读图。涉及私人来源的文件只记录匿名 `fileId` 前缀。最终主 APK SHA-256 为 `9d2119eedbcb4a9b1d7ae8171c8fde312900320183d50f6fc0e7f25e8ba02876`（设备端 `base.apk` 哈希一致）。
+
+| 项目 | 实测结果 | 结论 |
+| --- | --- | --- |
+| 本地回归 `./tools/test.ps1` | Rust 23 通过；core 82 通过 / 1 跳过（大库基准 `LargeCatalogTest`）；Android Robolectric 63 通过 / 0 跳过（含 `VideoDownloadTest` 6 项、`PlayerDownloadTest` 1 项） | 通过 |
+| 真机插桩 `download` 模式 | 会话 `.work/android-tests/20261226-022210`：`passed=download`、`INSTRUMENTATION_CODE: -1`、`failureCleaned=true`、`retryPublished=true`、`bytesMatch=true`、`downloadBytes=1048576`、`persistedRecognized=true`、`adoptRecognized=true`、`redownloadAfterDelete=true`；结束后 `tato-dl-check%` 条目 0 条、全局 `is_pending=1` 条目 0 条、无 `FATAL EXCEPTION` | 通过 |
+| 故障清理与重试 | 回环范围服务首轮在中间块截断响应，日志记录 `abandon uri=...` 后 `failed ProtocolException: unexpected end of stream`，MediaStore 无残留条目；重试后 `commit` 发布唯一 `is_pending=0` 行，读出字节与源逐字节一致 | 通过 |
+| 相册格式与扩展名 | FLV（`file=5fe4f474`）写入 `Movies/映迹`，`_id=1000032179`，`mime_type=video/x-flv`，大小 3,910,815 字节，文件头 `46 4c 56 01`，SHA-256 `47d8990b69ed1393e0762cd40e5eff2efef3592b49994ea416368f1ac233fbc2`；MKV（`file=245de172`）`_id=1000032182`，`mime_type=video/x-matroska`，大小 67,281,636 字节，文件头 `1a 45 df a3`，SHA-256 `7cd2f513bc15d90ab85c625900e7319a5057acce4d0abea64ab886544b80682e` | 通过 |
+| 取消与离开播放器续下 | MKV 下载至约 50% 点取消：日志 `abandon uri=...` 后相册条目与文件均删除，按钮恢复「下载」。另一次 MKV 在 40%～50% 退出播放器（`main player leave`）后继续在墙面下完：`60→100%` 后 `commit uri=...1000032182`，`done bytes=67281636 ms=2452` | 通过 |
+| 重启识别与防重复下载 | 冷启动后打开 FLV：`download recognized file=5fe4f474 size=3910815`；点按右上角下载位：日志 `main player downloadTap hasTarget=true status=DONE` 与 `download exists file=5fe4f474 action=alreadySaved`，无新的 `download start`，相册无新增行。按钮可访问性标签「已保存到相册」同时由 Robolectric UI 测试断言 | 通过 |
+| 无本地记录认领与删除后重下 | 旧包下载无偏好记录的 MKV 打开后：日志 `download adopt file=245de172 uri=content://media/external/video/media/1000032182` 与 `recognized`，补写 `video-downloads.xml`；再点按只记录 `alreadySaved` 不重下。插桩覆盖相册删除后再次点按生成新 URI 且字节一致 | 通过 |
+
+真机日志与测试过程中修复的问题：
+
+1. 初版把 `.flv` 统一兜底成 `.mp4` 扩展名，真机读取 `open name=...` 与相册 `mime_type` 后发现；已改为保留常见视频原扩展名并补全 MIME 映射（`flv`→`video/x-flv`、`mkv`→`video/x-matroska` 等）。
+2. 插桩进程结束时 SharedPreferences `.apply()` 异步落盘被进程回收打断，XML 中残留已删除测试条目；因写入均已在 `Dispatchers.IO`，改为同步 `.commit()`，复测无残留。
+3. Robolectric 跨测试类泄漏类加载器级执行器导致顺序执行时偶发超时/卡死，`android/build.gradle.kts` 为单测任务设置 `forkEvery = 1` 隔离 JVM；下载界面测试独立为 `PlayerDownloadTest`。
+4. vivo 安装弹窗与 `gradlew.bat` 的 `JAVA_TOOL_OPTIONS` stderr 横幅导致部署脚本误判失败：已在 `tools/deploy-android.ps1`、`tools/android-session.ps1` 临时切 `ErrorActionPreference` 并按 `$LASTEXITCODE` 判定，在 `tools/android-install.ps1` 同时校验退出码与输出中的独立 `Success` 行。`tools/android-session.ps1` 的 `-Mode` 增加 `download`。
+
+遗留边界：真机播放器内 `uiautomator` 在控制层自动收起时只返回根容器 5 个空节点（前台窗口、进程与日志正常，设备另开 GKD / 小星记账无障碍服务），因此末轮按钮状态以新补的 `recognized` / `adopt` / `downloadTap` / `exists` 日志加 MediaStore 行核对。Android 8–9 旧存储权限分支与本地 `content:`/`file:` 来源路径已实现，真机验收覆盖的是 Android 16 网络来源（经本地范围桥）路径。相册「映迹」中保留的两条测试下载视频（上述 `_id=1000032179`、`1000032182`）未删除，留待用户实机查看。
+
 ### 2026-12-24 · ID-04 撤回保留与跨群验收
 
 设备为 vivo X300 Pro、Android 16、`10AG280YRH004QR`，安装包 `0.1.2-debug`。测试 APK 与主 APK 均覆盖安装，最终主 APK SHA-256 为 `2498188F2A848FFA993D96E7A369218F23268CBD04A3863F471C47CF036EDED3`，原生库 SHA-256 为 `C68FEA6E78BE0CBB21DE2088C616F06498F056E034CE214DF516AB39CA23B493`。
