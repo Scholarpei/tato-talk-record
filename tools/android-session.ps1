@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('Launch', 'Instrument', 'StartLog', 'StopLog', 'Tail', 'Status')]
+    [ValidateSet('Launch', 'Instrument', 'StartLog', 'StopLog', 'Tail', 'Status', 'PullDiagnostics')]
     [string] $Action = 'Launch',
     [ValidateSet('index', 'history', 'offline', 'resume', 'play', 'seek', 'preview', 'album', 'cleanup', 'seed', 'signedOut', 'relogin', 'replay')]
     [string] $Mode = 'history',
@@ -188,6 +188,26 @@ if ($Action -eq 'Status') {
 }
 
 $device = Select-Device $Serial $adb
+
+if ($Action -eq 'PullDiagnostics') {
+    $dir = "$sessionRoot/diag-$(Get-Date -Format 'yyyyMMdd-HHmmss')"
+    New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    $dest = "$dir/tatorecord.log"
+    $stderrPath = "$dir/adb.stderr.txt"
+    $pull = Start-Process -FilePath $adb -ArgumentList @(
+        '-s', $device, 'exec-out', 'run-as', $packageName, 'cat', 'no_backup/diagnostics/tatorecord.log'
+    ) -RedirectStandardOutput $dest -RedirectStandardError $stderrPath -WindowStyle Hidden -Wait -PassThru
+    $stderr = if (Test-Path -LiteralPath $stderrPath) { (Get-Content -LiteralPath $stderrPath -Raw) } else { '' }
+    if ($pull.ExitCode -ne 0 -or !(Test-Path -LiteralPath $dest) -or
+        (Get-Item -LiteralPath $dest).Length -eq 0 -or $stderr -match 'not debuggable|No such file') {
+        throw "Could not pull diagnostics for $packageName from ${device}: $stderr (check that the debug package is installed and launched)"
+    }
+    Write-Host "Diagnostics saved: $dest"
+    Get-Content -LiteralPath $dest -Tail 400 |
+        Select-String -Pattern 'scan (page|run)|source\.dialogs|panic' |
+        Select-Object -Last 30 | ForEach-Object { $_.Line }
+    exit 0
+}
 
 if ($Action -eq 'StartLog') {
     $session = Start-LogSession $device $adb

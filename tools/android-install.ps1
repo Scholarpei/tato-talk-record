@@ -25,12 +25,20 @@ function Install-AndroidApk([string] $adb, [string] $device, [string] $apk, [str
         -RedirectStandardOutput $outputPath -RedirectStandardError $errorPath -WindowStyle Hidden -PassThru
     $deadline = [DateTime]::UtcNow.AddMinutes(3)
     $confirmed = $false
+    $lastWake = [DateTime]::MinValue
     while (!$process.HasExited) {
         if ([DateTime]::UtcNow -gt $deadline) {
             Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
             throw "Timed out installing $apk. Check $outputPath and the device install screen."
         }
-        if (!$confirmed) { $confirmed = Confirm-AndroidInstallPrompt $adb $device }
+        if (!$confirmed) {
+            if (([DateTime]::UtcNow - $lastWake).TotalSeconds -ge 10) {
+                & $adb -s $device shell input keyevent KEYCODE_WAKEUP 2>$null | Out-Null
+                & $adb -s $device shell wm dismiss-keyguard 2>$null | Out-Null
+                $lastWake = [DateTime]::UtcNow
+            }
+            $confirmed = Confirm-AndroidInstallPrompt $adb $device
+        }
         Start-Sleep -Milliseconds 500
     }
     $process.WaitForExit()

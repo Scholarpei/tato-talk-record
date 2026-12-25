@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('Quick', 'UI', 'Core', 'All')]
+    [ValidateSet('Quick', 'Source', 'UI', 'Core', 'All')]
     [string] $Suite = 'Quick',
     [string] $Test
 )
@@ -20,15 +20,23 @@ function Invoke-Checked([string] $Program, [string[]] $Arguments) {
 $oldCargoHome = $env:CARGO_HOME
 Push-Location (Split-Path -Parent $PSScriptRoot)
 try {
+    if ($Suite -in 'Quick', 'Source', 'All') {
+        $env:CARGO_HOME = "$PWD/.work/cargo-home"
+        New-Item -ItemType Directory -Force -Path $env:CARGO_HOME | Out-Null
+        $cargoConfig = "$env:CARGO_HOME/config.toml"
+        if (!(Test-Path -LiteralPath $cargoConfig)) {
+            @('[source.crates-io]', 'registry = "sparse+https://index.crates.io/"') |
+                Set-Content -LiteralPath $cargoConfig -Encoding ASCII
+        }
+        Invoke-Checked cargo @('test', '--locked', '--manifest-path', 'source/Cargo.toml', '--lib')
+        if ($Suite -eq 'Source') { return }
+    }
     $tasks = [ordered]@{}
     $options = @('--console=plain', '--continue')
     if ($Suite -eq 'All') {
-        # Share the project-local Cargo cache with deploy-android.ps1.
-        $env:CARGO_HOME = "$PWD/.work/cargo-home"
         # SyncTest launches this binary against a temporary local directory.
         Invoke-Checked cargo @('build', '--locked', '--manifest-path', 'server/Cargo.toml')
         Invoke-Checked cargo @('test', '--locked', '--manifest-path', 'server/Cargo.toml')
-        Invoke-Checked cargo @('test', '--locked', '--manifest-path', 'source/Cargo.toml', '--lib')
     } elseif ($Suite -eq 'Core') {
         $options += '-PcoreOnly'
     } else {

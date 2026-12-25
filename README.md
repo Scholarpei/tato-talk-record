@@ -36,9 +36,9 @@
 ./tools/test.ps1 -Suite All
 ~~~
 
-默认运行核心库和 Android UI。UI 测试用 Robolectric 在 JVM 内启动 MainActivity，使用独立 SQLite 库和合成消息，覆盖搜索、筛选、跨群去重、收藏、长按与撤销、分享确认、预览、播放设置和缺源切换。需要 JDK 21、Android SDK Platform 35 和 Build-Tools 35.0.1，首次运行联网下载依赖。无需手机、模拟器、账号或 APK 安装。仅跑 Core 可省去 Android SDK。
+默认先运行来源模块 Rust 单元测试（复用项目本地 `.work/cargo-home` 缓存），再运行核心库和 Android UI 测试。UI 测试用 Robolectric 在 JVM 内启动 MainActivity，使用独立 SQLite 库和合成消息，覆盖搜索、筛选、跨群去重、收藏、长按与撤销、分享确认、预览、播放设置和缺源切换。需要 JDK 21、Android SDK Platform 35 和 Build-Tools 35.0.1，首次运行联网下载依赖。无需手机、模拟器、账号或 APK 安装。仅跑 Core 可省去 Android SDK 和 Rust 工具链；`-Suite Source` 只跑来源模块 Rust 测试。
 
-All 还会用 Rust 工具链构建本地同步服务，启用双客户端联调，并运行服务端、来源模块和桌面端测试。脚本强制重跑所选测试，复用编译缓存。失败时返回非零退出码。Gradle 报告分别位于 `android/build/reports/tests/testDebugUnitTest/index.html`、`core/build/reports/tests/test/index.html` 和 `desktop/build/reports/tests/test/index.html`。
+All 还会用 Rust 工具链构建本地同步服务，启用双客户端联调，并运行服务端和桌面端测试。脚本强制重跑所选 JVM 测试，复用编译缓存。失败时返回非零退出码。Gradle 报告分别位于 `android/build/reports/tests/testDebugUnitTest/index.html`、`core/build/reports/tests/test/index.html` 和 `desktop/build/reports/tests/test/index.html`。
 
 播放器用例检查缺少播放来源时的提示、切换下一条、观看状态、点按/双击/滑动手势、横屏亮度音量手势、倍速与播放顺序持久化。硬件解码、长按触感、结束倒计时、音频焦点、实际网络吞吐与发热仍需真机验收。
 
@@ -80,6 +80,9 @@ Windows 真机部署时，连接已授权 USB 调试的 arm64 手机，在仓库
 
 # 完成操作后停止采集，并补齐设备、包信息、内存和应用诊断日志
 ./tools/android-session.ps1 -Action StopLog
+
+# 不启动采集会话，直接拉取当前应用诊断日志并打印最近的同步/错误行
+./tools/android-session.ps1 -Action PullDiagnostics -Serial 10AG280YRH004QR
 ```
 
 启动命令返回后，`logcat.txt` 仍会持续写入，手机上复现问题时不需要重新运行测试。`app-diagnostics.txt` 是应用在 `noBackupFilesDir` 内写入的本机诊断文件，包含启动、来源读取、同步、收藏、导入、播放器和未捕获异常的阶段信息。日志会自动轮转，单个应用日志保留约 2 MiB。
@@ -96,7 +99,7 @@ Windows 真机部署时，连接已授权 USB 调试的 arm64 手机，在仓库
 
 `Instrument` 会保存 `instrumentation.txt`、安装输出和设备快照，失败时仍然保留会话目录。需要反馈问题时，优先提供会话目录中的 `instrumentation.txt`、`app-diagnostics.txt` 和相关时间段的 `logcat.txt` 片段即可。可用 `-Action Status` 查看采集是否仍在运行。
 
-部分 vivo 系统会在 ADB 安装时显示“继续安装”。脚手架会识别系统安装器里的确认按钮并自动点击，安装过程最多等待 3 分钟。若设备停留在其他系统弹窗，脚本会保留会话目录并给出超时文件位置。
+部分 vivo 系统会在 ADB 安装时显示“继续安装”。脚手架会先唤醒屏幕并解除无密码锁屏，再识别系统安装器里的确认按钮并自动点击，安装过程最多等待 3 分钟。若设备有锁屏密码或停留在其他系统弹窗，脚本会保留会话目录并给出超时文件位置。日常安装加 `-NoLaunch` 时不会自动打开应用，拉日志前需要先手动启动过一次应用。
 
 Windows 端在「播放器和缓存」选择 64 位 libmpv-2.dll，或在本机设置 TATO_LIBMPV。动态预览使用 PATH 上的 ffmpeg。目录默认位于当前用户的 LocalAppData/TatoRecord，可用 TATO_RECORD_DIR 指定隔离目录。
 

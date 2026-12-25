@@ -70,6 +70,8 @@ tasks.register<Exec>("buildTatoSource") {
     inputs.file(rootProject.file("source/Cargo.toml"))
     inputs.file(rootProject.file("source/Cargo.lock"))
     inputs.dir(rootProject.file("source/src"))
+    inputs.file(rootProject.file("source/vendor/tatotalk-cli/Cargo.toml"))
+    inputs.dir(rootProject.file("source/vendor/tatotalk-cli/src"))
     outputs.dir(tatoJniDir)
     commandLine(
         "cargo", "ndk",

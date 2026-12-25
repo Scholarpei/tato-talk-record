@@ -110,7 +110,21 @@ try {
     $tasks = @('-PandroidOnly')
     if (!$NoClean) { $tasks += ':android:clean' }
     $tasks += ':android:assembleDebug'
-    Invoke-Checked "$repoRoot/gradlew.bat" $tasks
+    New-Item -ItemType Directory -Force -Path "$repoRoot/.work" | Out-Null
+    $gradleLog = "$repoRoot/.work/gradle-deploy.log"
+    for ($attempt = 1; $attempt -le 2; $attempt++) {
+        $gradleOutput = & "$repoRoot/gradlew.bat" $tasks 2>&1
+        $gradleCode = $LASTEXITCODE
+        $gradleOutput | Set-Content -LiteralPath $gradleLog -Encoding utf8
+        if ($gradleCode -eq 0) { break }
+        if ($attempt -eq 1 -and ($gradleOutput -match 'classes\.jar|FileSystemException|locked')) {
+            Write-Warning 'Gradle output looks locked; stopping daemons and retrying once.'
+            & "$repoRoot/gradlew.bat" --stop 2>&1 | Out-Null
+            continue
+        }
+        $gradleOutput | Select-Object -Last 60 | ForEach-Object { Write-Host $_ }
+        throw "Gradle build failed (exit $gradleCode). Full log: $gradleLog"
+    }
 } finally {
     $env:Path = $oldPath
     $env:CARGO_HOME = $oldCargoHome
