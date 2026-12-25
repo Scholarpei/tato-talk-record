@@ -523,6 +523,17 @@ fun AppearanceSettings(vm: LibraryViewModel, close: () -> Unit) {
             }
         }
         Description("拖动进度条时在画面中央显示关键帧预览，窗口高度按此设置，宽度随视频比例。")
+        HorizontalDivider(color = Layer)
+        Text("智能预览卡片数")
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            for (count in 1..6) {
+                FilterChip(vm.dynamicPreviewCount == count, {
+                    vm.dynamicPreviewCount = count
+                    vm.save("dynamicPreviewCount", count.toString())
+                }, label = { Text(count.toString() + " 张") })
+            }
+        }
+        Description("智能预览会优先为视口中心附近的这些卡片直接请求短片段生成动态封面。")
     }
 }
 

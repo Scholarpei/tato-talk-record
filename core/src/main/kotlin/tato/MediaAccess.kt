@@ -71,8 +71,8 @@ class MediaAccess(
         return null
     }
 
-    fun previewTicket(online: Boolean): ReadTicket {
-        val ticket = ReadTicket(if (online) 2L * 1024 * 1024 else 0)
+    fun previewTicket(online: Boolean, networkBudget: Long = 2L * 1024 * 1024): ReadTicket {
+        val ticket = ReadTicket(if (online) networkBudget else 0)
         activePreviews.add(ticket)
         return ticket
     }

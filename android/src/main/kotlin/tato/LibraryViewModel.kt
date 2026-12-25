@@ -68,6 +68,7 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     var diagnostics by mutableStateOf(false)
     var slideFullscreen by mutableStateOf(true)
     var previewSize by mutableStateOf(PreviewSize.MEDIUM)
+    var dynamicPreviewCount by mutableIntStateOf(3)
     var botAccount by mutableStateOf("")
     var paired by mutableStateOf(false)
     var status by mutableStateOf("")
@@ -118,6 +119,7 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
                 diagnostics = library.setting("diagnostics") == "1"
                 slideFullscreen = library.setting("slideFullscreen") != "0"
                 previewSize = PreviewSize.from(library.setting("previewSize"))
+                dynamicPreviewCount = library.setting("dynamicPreviewCount")?.toIntOrNull()?.coerceIn(1, 6) ?: 3
                 if (library.setting("preview") == "MOTION") mode = ViewMode.MOTION
                 previewNetwork = library.setting("network") ?: "wifi"
                 botAccount = library.setting("bot").orEmpty()

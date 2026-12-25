@@ -97,7 +97,17 @@ class RecordApp : Application() {
         }
     }
     val previewDir by lazy { File(cacheDir, "preview").also { it.mkdirs() } }
-    val metered get() = getSystemService(ConnectivityManager::class.java).isActiveNetworkMetered
+    val metered: Boolean
+        get() {
+            val connectivity = getSystemService(ConnectivityManager::class.java)
+            val wifiConnected = connectivity.allNetworks.any { network ->
+                connectivity.getNetworkCapabilities(network)?.let { capabilities ->
+                    capabilities.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) &&
+                        capabilities.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                } == true
+            }
+            return !wifiConnected && connectivity.isActiveNetworkMetered
+        }
 
     fun tatoAuthorized(): Boolean = library.setting("tatoSource") == "1" &&
         File(noBackupFilesDir, "tato-source/authkey.bin").length() == 256L

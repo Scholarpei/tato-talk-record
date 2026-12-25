@@ -27,6 +27,7 @@ private const val FRAMES = 6
 private const val PREVIEW_VERSION = "v4"
 private const val INTERVAL_MS = 150
 private const val COVER_HASH_LIMIT = 8L * 1024 * 1024
+private const val SMART_PREVIEW_BUDGET = 8L * 1024 * 1024
 internal const val WALL_DECODERS = 2
 internal val previewDecoders = Semaphore(WALL_DECODERS)
 private val generating = mutableSetOf<String>()
@@ -45,7 +46,9 @@ fun LoopPreview(vm: LibraryViewModel, video: Video, animate: Boolean) {
             return@LaunchedEffect
         }
         owner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
-            val online = vm.previewNetwork == "all" || (vm.previewNetwork == "wifi" && !app.metered)
+            val online = vm.previewNetwork != "cache" &&
+                (vm.mode == ViewMode.SMART || vm.previewNetwork == "all" ||
+                    (vm.previewNetwork == "wifi" && !app.metered))
             var coverHash = false
             strip = withContext(Dispatchers.IO) {
                 fun coverHashReady() = video.size > 0 && video.size <= COVER_HASH_LIMIT &&
@@ -71,7 +74,8 @@ fun LoopPreview(vm: LibraryViewModel, video: Video, animate: Boolean) {
                     val started = android.os.SystemClock.elapsedRealtime()
                     TatoDiagnostics.info("preview", "filmstrip start file=${video.fileId.take(8)}")
                     try {
-                        val ticket = app.media.previewTicket(online)
+                        val budget = if (vm.mode == ViewMode.SMART) SMART_PREVIEW_BUDGET else 2L * 1024 * 1024
+                        val ticket = app.media.previewTicket(online, budget)
                         try {
                             makeStrip(app, video, target, ticket).also { sheet ->
                                 coverHash = sheet != null && coverHashReady()

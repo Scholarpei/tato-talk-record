@@ -16,6 +16,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.*
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.*
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -118,7 +119,7 @@ fun Wall(vm: LibraryViewModel, grid: LazyStaggeredGridState, saved: Boolean, cov
             if (size > 0 && index >= size - 18) vm.more()
         }
     }
-    LaunchedEffect(inFront, isScrolling, vm.mode, cards.size, vm.columns, vm.refreshId,
+    LaunchedEffect(inFront, isScrolling, vm.mode, vm.dynamicPreviewCount, cards.size, vm.columns, vm.refreshId,
         vm.previewNetwork, vm.playback) {
         active = emptySet()
         vm.cancelPosterPrefetch()
@@ -127,7 +128,7 @@ fun Wall(vm: LibraryViewModel, grid: LazyStaggeredGridState, saved: Boolean, cov
         val info = grid.layoutInfo
         val center = (info.viewportStartOffset + info.viewportEndOffset) / 2
         val visible = info.visibleItemsInfo.sortedBy { abs(it.offset.y + it.size.height / 2 - center) }
-        active = if (vm.mode == ViewMode.SMART) visible.take(3).map { it.index }.toSet()
+        active = if (vm.mode == ViewMode.SMART) visible.take(vm.dynamicPreviewCount).map { it.index }.toSet()
                  else visible.map { it.index }.toSet()
         info.visibleItemsInfo.maxOfOrNull { it.index }?.let { vm.prefetchPosters(it + 1) }
     }
@@ -320,7 +321,8 @@ fun Wall(vm: LibraryViewModel, grid: LazyStaggeredGridState, saved: Boolean, cov
             ) {
                 itemsIndexed(cards, key = { _, c -> c.video.rowId }) { index, card ->
                     val selected = card.video.rowId in chosen
-                    VideoCard(vm, card, inFront && index in active && !isScrolling, selected,
+                    VideoCard(vm, card, inFront && index in active && !isScrolling,
+                        vm.mode == ViewMode.SMART && index in active, selected,
                         Modifier.combinedClickable(
                             onClick = {
                                 if (chosen.isNotEmpty()) {
@@ -346,7 +348,7 @@ fun Wall(vm: LibraryViewModel, grid: LazyStaggeredGridState, saved: Boolean, cov
 }
 
 @Composable
-private fun VideoCard(vm: LibraryViewModel, card: Card, animate: Boolean, selected: Boolean,
+private fun VideoCard(vm: LibraryViewModel, card: Card, animate: Boolean, previewTarget: Boolean, selected: Boolean,
                       modifier: Modifier, sources: () -> Unit) {
     val video = card.video
     val poster by backgroundValue<Any?>(null, video, vm.botAccount, vm.refreshId) {
@@ -357,9 +359,24 @@ private fun VideoCard(vm: LibraryViewModel, card: Card, animate: Boolean, select
             else -> java.io.File(address).takeIf { it.isFile }
         }
     }
-    val border = if (selected) Modifier.border(3.dp, Aqua) else Modifier
-    Box(modifier.fillMaxWidth().aspectRatio(video.ratio).clip(RoundedCornerShape(4.dp)).then(border).background(Layer)) {
-        if (poster != null) AsyncImage(poster, video.caption, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+    var highQualityPoster by remember(video.rowId, video.fileId) { mutableStateOf<java.io.File?>(null) }
+    LaunchedEffect(video.rowId, poster, vm.refreshId, vm.app.metered) {
+        val cached = poster as? java.io.File ?: return@LaunchedEffect
+        if (!video.account.isTatoAccount) return@LaunchedEffect
+        val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        android.graphics.BitmapFactory.decodeFile(cached.path, bounds)
+        if (bounds.outWidth >= 512) return@LaunchedEffect
+        vm.app.tatoMedia.highQualityPoster(video)?.let { highQualityPoster = java.io.File(it) }
+    }
+    val visiblePoster = highQualityPoster ?: poster
+    val shape = RoundedCornerShape(4.dp)
+    val border = when {
+        selected -> Modifier.border(3.dp, Aqua, shape)
+        previewTarget -> Modifier.shadow(9.dp, shape, clip = false).border(2.dp, Aqua.copy(alpha = .45f), shape)
+        else -> Modifier
+    }
+    Box(modifier.fillMaxWidth().aspectRatio(video.ratio).then(border).clip(shape).background(Layer)) {
+        if (visiblePoster != null) AsyncImage(visiblePoster, video.caption, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
         else Column(Modifier.align(Alignment.Center).padding(10.dp), horizontalAlignment = Alignment.CenterHorizontally) {
             Icon(Icons.Outlined.PlayCircle, null, tint = Hint)
             Text(video.caption.ifBlank { video.fileName.ifBlank { video.chatName } }, color = Ink, fontSize = 11.sp,
