@@ -97,6 +97,8 @@ class RangeCache(
     private val validators = ConcurrentHashMap<String, String>()
     private val contentRange = Regex("""bytes (\d+)-(\d+)/(\d+)""")
     private val disk = Any()
+    // Oldest first. Only real reads and successful writes refresh recency.
+    private val blocks = LinkedHashMap<File, Long>()
     private var diskBytes = 0L
     private var cacheEpoch = 0
     val received = AtomicLong()
@@ -106,12 +108,26 @@ class RangeCache(
         folder.mkdirs()
         synchronized(disk) {
             cleanParts()
-            files().forEach { diskBytes += it.length() }
+            indexBlocks()
             trim()
         }
     }
 
     private fun files() = folder.listFiles { f -> f.extension == "block" }?.toList().orEmpty()
+
+    private fun indexBlocks() {
+        blocks.clear()
+        diskBytes = 0L
+        // Stat each timestamp once, never inside the sort comparator.
+        files().map { it to it.lastModified() }.sortedBy { it.second }.forEach { (file, _) ->
+            recordBlock(file, file.length())
+        }
+    }
+
+    private fun recordBlock(file: File, size: Long) {
+        diskBytes += size - (blocks.remove(file) ?: 0L)
+        blocks[file] = size
+    }
 
     private fun cleanParts() {
         val cutoff = System.currentTimeMillis() - 86_400_000L
@@ -121,12 +137,13 @@ class RangeCache(
     }
 
     private fun trim() {
-        cleanParts()
-        if (diskBytes <= capacity) return
-        for (file in files().sortedBy { it.lastModified() }) {
-            if (diskBytes <= capacity) break
-            val size = file.length()
-            if (file.delete()) diskBytes -= size
+        val oldest = blocks.entries.iterator()
+        while (diskBytes > capacity && oldest.hasNext()) {
+            val (file, size) = oldest.next()
+            if (file.delete() || !file.exists()) {
+                diskBytes -= size
+                oldest.remove()
+            }
         }
     }
 
@@ -150,6 +167,7 @@ class RangeCache(
                 complete = false
             }
         }
+        indexBlocks()
         complete
     }
 
@@ -164,7 +182,7 @@ class RangeCache(
         val normal = video.fileId + "-"
         val direct = "direct-" + video.fileId + "-"
         val spans = synchronized(disk) {
-            files().mapNotNull { file ->
+            blocks.keys.mapNotNull { file ->
                 val choice = when {
                     file.name.startsWith(direct) -> direct to PERSONAL_BLOCK.toLong()
                     file.name.startsWith(normal) -> normal to BLOCK.toLong()
@@ -205,7 +223,7 @@ class RangeCache(
         cacheEpoch++
         files().forEach { it.delete() }
         cleanParts()
-        diskBytes = files().sumOf { it.length() }
+        indexBlocks()
         validators.clear()
     }
 
@@ -213,11 +231,14 @@ class RangeCache(
         cacheEpoch++
         files().filter { it.name.startsWith("direct-") }.forEach { it.delete() }
         cleanParts()
-        diskBytes = files().sumOf { it.length() }
+        indexBlocks()
     }
 
     private fun load(file: File, start: Long, expectedLimit: Int = BLOCK): Chunk? = synchronized(disk) {
-        if (!file.isFile) return null
+        if (!file.isFile) {
+            diskBytes -= blocks.remove(file) ?: 0L
+            return null
+        }
         try {
             DataInputStream(file.inputStream().buffered()).use { input ->
                 val magic = input.readInt()
@@ -241,12 +262,12 @@ class RangeCache(
                 val previous = validators.putIfAbsent(id, etag)
                 if (previous != null && previous != etag) throw IOException("缓存版本变化")
                 file.setLastModified(System.currentTimeMillis())
+                recordBlock(file, blocks[file] ?: file.length())
                 reused.addAndGet(size.toLong())
                 Chunk(start, length, data, etag)
             }
         } catch (_: IOException) {
-            val size = file.length()
-            if (file.delete()) diskBytes -= size
+            if (file.delete()) diskBytes -= blocks.remove(file) ?: 0L
             null
         }
     }
@@ -263,9 +284,8 @@ class RangeCache(
                 it.writeLong(java.util.zip.CRC32().apply { update(chunk.bytes) }.value)
                 it.write(chunk.bytes)
             }
-            val old = file.length()
             Files.move(temp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
-            diskBytes += file.length() - old
+            recordBlock(file, file.length())
             trim()
         } catch (_: IOException) {
             // A full disk must not interrupt an already downloaded playback chunk.

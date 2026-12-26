@@ -453,6 +453,22 @@ class RangeTest {
         }
     }
 
+    @Test fun fullCacheEvictsLeastRecentlyReadBlockEvenAfterSpanQueries() {
+        fun fill(index: Int) = cache.readDirect(video, "tato:doc", index * BLOCK.toLong()) { _, size, _ ->
+            ByteArray(size)
+        }
+        fill(0)
+        fill(1)
+        assertNotNull(cache.cached(video, 0))
+        assertEquals(listOf(CachedSpan(0, 2L * BLOCK)), cache.cachedSpans(video))
+        fill(2)
+        assertNull(cache.cached(video, BLOCK.toLong()))
+        assertNotNull(cache.cached(video, 0))
+        assertNotNull(cache.cached(video, 2L * BLOCK))
+        assertEquals(dir.listFiles()!!.filter { it.extension == "block" }.sumOf { it.length() }, cache.size())
+        assertTrue(cache.size() <= BLOCK * 3L)
+    }
+
     @Test fun persistedPersonalBlocksKeepPerVideoValidatorIdentity() {
         val first = video.copy(account = "tato", mediaId = "tato-doc-10", size = 1000)
         val second = video.copy(account = "tato", mediaId = "tato-doc-11", size = 1000)
