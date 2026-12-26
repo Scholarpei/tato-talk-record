@@ -62,9 +62,12 @@ import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
+import androidx.media3.common.text.CueGroup
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
 import kotlinx.coroutines.*
@@ -83,7 +86,8 @@ internal fun RecordApp.createPlayer(): ExoPlayer {
             setPrioritizeTimeOverSizeThresholds(false)
         }
     }.build()
-    return ExoPlayer.Builder(this)
+    val renderers = DefaultRenderersFactory(this).setMediaCodecSelector(playbackCodecs).setEnableDecoderFallback(true)
+    return ExoPlayer.Builder(this, renderers)
         // Music stream with audio focus: a call pauses playback and resumes afterwards, and
         // unplugging headphones pauses instead of blasting the speaker.
         .setAudioAttributes(AudioAttributes.Builder()
@@ -165,6 +169,11 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
     var help by remember { mutableStateOf<String?>(null) }
     var changing by remember { mutableStateOf(false) }
     var expanded by remember { mutableStateOf(false) }
+    var subtitleMenu by remember { mutableStateOf(false) }
+    var editingStyle by remember { mutableStateOf(false) }
+    val subtitlePrefs = remember { context.getSharedPreferences("player-subtitles", 0) }
+    var subtitleStyle by remember { mutableStateOf(SubtitleStyle.from(subtitlePrefs.getString("style", null))) }
+    var subtitles by remember { mutableStateOf(emptyList<SubtitleTrack>()) }
     // The wall's 连续播放 entry starts a sequential session; every change here is remembered.
     var order by remember { mutableStateOf(if (queue.continuous) PlayRepeat.ORDER else vm.playOrder) }
     var explicitPlay by remember { mutableStateOf(!queue.continuous) }
@@ -215,6 +224,10 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
     }
     var selectedVersion by remember(card.video.rowId) { mutableStateOf<Video?>(null) }
     val video = selectedVersion ?: card.video
+    var compatibility by remember(video.rowId, attempt) { mutableStateOf<PlatformPlayback?>(null) }
+    fun seekPlayer(position: Long) {
+        compatibility?.restart(position) ?: player.seekTo(position)
+    }
     LaunchedEffect(video.rowId) { vm.downloads.refreshExisting(video) }
     val failedSources = remember(video.rowId) { mutableSetOf<String>() }
     var retryAt by remember(video.rowId) { mutableStateOf<Long?>(null) }
@@ -324,10 +337,10 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
     }
     BackHandler { if (fullscreen) exitFullscreen() else leave() }
 
-    LaunchedEffect(chrome, playing, seek, waiting, expanded) {
+    LaunchedEffect(chrome, playing, seek, waiting, expanded, subtitleMenu) {
         // Bilibili-style: controls fade while the video plays in either orientation, and stay
         // while paused, buffering, scrubbing or with a sheet open.
-        if (chrome && playing && seek == null && !waiting && !expanded) {
+        if (chrome && playing && seek == null && !waiting && !expanded && !subtitleMenu) {
             delay(4000)
             chrome = false
         }
@@ -345,7 +358,7 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
         val limit = if (duration > 0) duration else Long.MAX_VALUE
         val target = (player.currentPosition + if (hint.forward) hint.seconds * 1000L else -hint.seconds * 1000L).coerceIn(0L, limit)
         current?.sample(SystemClock.elapsedRealtime(), target, false, discontinuity = true)
-        player.seekTo(target)
+        seekPlayer(target)
         skipHint = null
     }
     LaunchedEffect(resumeHint) {
@@ -371,6 +384,13 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
         peakLanes = 0
         throughput = "0.0"
         player.stop()
+        subtitles = emptyList()
+        subtitleMenu = false
+        player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+            .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+            .setPreferredTextLanguage("zh")
+            .build()
         current = null
         waiting = true
         help = null
@@ -430,7 +450,48 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
             vm.library.session(source, vm.seconds * 1000L) to vm.library.playhead(source.fileId)
         }
         current = watch
+        val item = MediaItem.fromUri(playable)
+        val namedMkv = source.fileName.endsWith(".mkv", true) || video.fileName.endsWith(".mkv", true)
+        var platformVideo = false
+        var initialSubtitles = true
+        var loggedCues = 0
         val listener = object : Player.Listener {
+            override fun onCues(cueGroup: CueGroup) {
+                if (watch !== current || cueGroup.cues.isEmpty() || loggedCues >= 3) return
+                loggedCues++
+                val bitmaps = cueGroup.cues.count { it.bitmap != null }
+                TatoDiagnostics.info("player", "cue file=${source.fileId.take(8)} posMs=${player.currentPosition} " +
+                    "cueUs=${cueGroup.presentationTimeUs} text=${cueGroup.cues.size - bitmaps} bitmaps=$bitmaps")
+            }
+
+            override fun onTracksChanged(tracks: Tracks) {
+                if (watch !== current || tracks.isEmpty) return
+                loggedCues = 0
+                val hasVideo = tracks.isTypeSelected(C.TRACK_TYPE_VIDEO)
+                val options = subtitleTracks(tracks)
+                val formats = tracks.groups.map { it.getTrackFormat(0) }
+                TatoDiagnostics.info("player", "file=${source.fileId.take(8)} platform=$platformVideo video=$hasVideo " +
+                    "formats=${tracks.groups.map { it.getTrackFormat(0).sampleMimeType to it.getTrackSupport(0) }} " +
+                    "subtitles=${options.size} active=${options.indexOfFirst { it.selected } + 1}")
+                if (!hasVideo && (namedMkv || formats.any { it.containerMimeType == "video/x-matroska" })) {
+                    if (platformVideo) {
+                        player.pause()
+                        waiting = false
+                        help = "设备无法解码该 MKV 的视频轨"
+                        return
+                    }
+                    platformVideo = true
+                    compatibility = PlatformPlayback(vm.app, player, item, source.size)
+                    seekPlayer(player.currentPosition)
+                    return
+                }
+                subtitles = options
+                if (options.isEmpty()) subtitleMenu = false
+                if (initialSubtitles && options.isNotEmpty()) {
+                    initialSubtitles = false
+                    if (options.none { it.selected }) player.selectSubtitle(options.first())
+                }
+            }
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 if (watch !== current) return
                 playing = isPlaying
@@ -438,6 +499,7 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
             }
             override fun onVideoSizeChanged(videoSize: VideoSize) {
                 if (watch !== current) return
+                TatoDiagnostics.info("player", "video size file=${source.fileId.take(8)} ${videoSize.width}x${videoSize.height}")
                 val dimensions = orientedDimensions(
                     videoSize.width, videoSize.height, videoSize.unappliedRotationDegrees
                 )
@@ -446,7 +508,10 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
                 reportObservedMedia()
             }
             override fun onRenderedFirstFrame() {
-                if (watch === current) preview.playbackSettled()
+                if (watch !== current) return
+                TatoDiagnostics.info("player", "first frame file=${source.fileId.take(8)} platform=$platformVideo " +
+                    "posMs=${player.currentPosition} mime=${player.videoFormat?.sampleMimeType}")
+                preview.playbackSettled()
             }
             override fun onPlaybackStateChanged(state: Int) {
                 if (watch !== current) return
@@ -457,14 +522,14 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
                     save(true)
                     when {
                         cancelAdvance -> Unit
-                        order == PlayRepeat.SINGLE -> player.seekTo(0)
+                        order == PlayRepeat.SINGLE -> seekPlayer(0)
                         order.advances -> advance(1, automatic = true, wrap = order == PlayRepeat.LOOP)
                     }
                 }
             }
             override fun onPlayerError(error: PlaybackException) {
                 if (watch !== current) return
-                TatoDiagnostics.error("player", "media3 playback error code=${error.errorCode}", error)
+                TatoDiagnostics.error("player", "media3 playback error code=${error.errorCode}", generateSequence<Throwable>(error) { it.cause }.last())
                 media.prioritizePlayback()
                 preview.playbackSettled()
                 if (error.errorCode in 2000..2999 && card.sources > 1 && failedSources.add(source.rowId)) {
@@ -474,7 +539,7 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
                     attempt++
                 } else {
                     waiting = false
-                    help = "播放失败，检查网络或重新选择来源"
+                    help = if (platformVideo) "兼容播放失败，无法读取或解码视频轨" else "播放失败，检查网络或重新选择来源"
                 }
             }
         }
@@ -483,10 +548,11 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
             val ticket = lease?.ticket
             var sampleStart = SystemClock.elapsedRealtime()
             var sampleBytes = 0L
+            var lastReport = 0L
             val start = retryAt ?: if (resume.second) 0L else resume.first
             if (retryAt == null && !resume.second && resume.first > 5000) resumeHint = resume.first
             retryAt = null
-            player.setMediaItem(MediaItem.fromUri(playable), start)
+            player.setMediaItem(item, start)
             player.prepare()
             player.setPlaybackSpeed(speed)
             player.playWhenReady = true
@@ -506,6 +572,8 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
                     continue
                 }
                 delay(250)
+                if (current !== watch) break
+                compatibility?.checkFrames()
                 time = player.currentPosition
                 bufferedUntil = player.bufferedPosition
                 if (player.duration > 0) duration = player.duration
@@ -520,6 +588,14 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
                     val elapsed = clock - sampleStart
                     if (elapsed >= 1000) {
                         val bytes = ticket.networkBytes
+                        if (waiting || clock - lastReport >= 5000) {
+                            lastReport = clock
+                            TatoDiagnostics.info("player.net", "file=${source.fileId.take(8)} waiting=$waiting posMs=$time " +
+                                "aheadMs=${bufferedUntil - time} active=$activeLanes peak=$peakLanes window=${lease?.lanes} " +
+                                "limit=${vm.app.bridge.parallelism} bytes=${bytes - sampleBytes} elapsedMs=$elapsed " +
+                                "requests=${lease?.sockets?.size} cached=${cachedSpans.sumOf { it.end - it.start }} " +
+                                "frames=${player.videoDecoderCounters?.renderedOutputBufferCount}")
+                        }
                         throughput = String.format(java.util.Locale.ROOT, "%.1f", (bytes - sampleBytes) / (elapsed * 1000.0))
                         sampleStart = clock
                         sampleBytes = bytes
@@ -613,7 +689,7 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
         hud = null
         if (!seekCancel) seek?.toLong()?.let { target ->
             current?.sample(SystemClock.elapsedRealtime(), target, false, discontinuity = true)
-            player.seekTo(target)
+            seekPlayer(target)
         }
         seek = null
         seekCancel = false
@@ -705,7 +781,7 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
             onValueChangeFinished = {
                 seek?.toLong()?.let { target ->
                     current?.sample(SystemClock.elapsedRealtime(), target, false, discontinuity = true)
-                    player.seekTo(target)
+                    seekPlayer(target)
                 }
                 seek = null
             }
@@ -716,9 +792,13 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
     Box(Modifier.fillMaxSize().background(Color.Black)) {
         AndroidView(factory = { PlayerView(it).apply {
             useController = false
+            subtitleView?.setApplyEmbeddedStyles(false)
             this.player = player
             keepScreenOn = playing
-        } }, update = { it.keepScreenOn = playing }, modifier = Modifier.fillMaxSize())
+        } }, update = {
+            it.keepScreenOn = playing
+            it.subtitleView?.let { view -> subtitleStyle.applyTo(view, chrome && landscape) }
+        }, modifier = Modifier.fillMaxSize())
         // One recognizer owns the picture so a tap never waits for the double-tap timeout and
         // drags are classified once by direction and zone: portrait swipes switch clips, landscape
         // side swipes adjust brightness and volume, the middle toggles fullscreen.
@@ -826,13 +906,13 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
                         color = Ink)
                     Text(left.toString(), color = Aqua, fontWeight = FontWeight.Bold)
                     TextButton(onClick = { cancelAdvance = true }) { Text("取消") }
-                    TextButton(onClick = { player.seekTo(0) }) { Text("重播") }
+                    TextButton(onClick = { seekPlayer(0) }) { Text("重播") }
                 }
             }
             resumeHint?.let { resumed ->
                 Pill {
                     Text("已从 " + clock(resumed) + " 继续", color = Ink)
-                    TextButton(onClick = { player.seekTo(0); resumeHint = null }) { Text("从头播放") }
+                    TextButton(onClick = { seekPlayer(0); resumeHint = null }) { Text("从头播放") }
                 }
             }
             hud?.let { current ->
@@ -880,6 +960,37 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
                             listOf(video.chatName, video.caption.ifBlank { video.fileName }).filter { it.isNotBlank() }.joinToString(" · "),
                             Modifier.weight(1f).padding(horizontal = 12.dp), color = Ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         else Spacer(Modifier.weight(1f))
+                        if (subtitles.isNotEmpty()) {
+                            Box {
+                                Tool(Icons.Outlined.Subtitles, "字幕", if (subtitles.any { it.selected }) Aqua else Ink) {
+                                    editingStyle = false
+                                    subtitleMenu = true
+                                }
+                                DropdownMenu(expanded = subtitleMenu, onDismissRequest = { subtitleMenu = false }) {
+                                    if (editingStyle) {
+                                        SubtitleStyleMenu(subtitleStyle, change = { style ->
+                                            subtitleStyle = style
+                                            subtitlePrefs.edit().putString("style", style.encode()).apply()
+                                            TatoDiagnostics.info("player", "subtitle style=${style.encode()}")
+                                        }, done = { subtitleMenu = false })
+                                        return@DropdownMenu
+                                    }
+                                    DropdownMenuItem(text = { Text("字幕样式") }, onClick = { editingStyle = true },
+                                        trailingIcon = { Icon(Icons.Outlined.Tune, null) })
+                                    HorizontalDivider()
+                                    DropdownMenuItem(text = { Text("关闭字幕") }, onClick = {
+                                        player.selectSubtitle(null)
+                                        subtitleMenu = false
+                                    }, trailingIcon = if (subtitles.none { it.selected }) ({ Icon(Icons.Outlined.Check, null) }) else null)
+                                    subtitles.forEach { track ->
+                                        DropdownMenuItem(text = { Text(track.title) }, onClick = {
+                                            player.selectSubtitle(track)
+                                            subtitleMenu = false
+                                        }, trailingIcon = if (track.selected) ({ Icon(Icons.Outlined.Check, null) }) else null)
+                                    }
+                                }
+                            }
+                        }
                         var orderMenu by remember { mutableStateOf(false) }
                         Box {
                             TextButton(onClick = { orderMenu = true },

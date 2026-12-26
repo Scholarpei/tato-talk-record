@@ -30,6 +30,7 @@ class AccountAcceptance : Instrumentation() {
     private val results = Bundle()
     private var stage = "start"
     private val foreground = java.util.concurrent.CountDownLatch(1)
+    private lateinit var host: Activity
 
     // Keep only the test host in the foreground. Loading the production wall
     // here would start previews and contaminate the network measurements.
@@ -46,6 +47,7 @@ class AccountAcceptance : Instrumentation() {
                     text = "映迹 · 正在验证视频来源\n测试记录保存在隔离目录"
                     textSize = 18f
                 })
+                host = this
                 foreground.countDown()
             }
         }
@@ -60,6 +62,14 @@ class AccountAcceptance : Instrumentation() {
 
     override fun onStart() {
         try {
+            if (mode == "mkv") {
+                stage = "mkv"
+                sendStatus(1, Bundle().apply { putString("host", "ready") })
+                check(foreground.await(25, java.util.concurrent.TimeUnit.SECONDS))
+                verifyMkv(host, group)
+                finish(Activity.RESULT_OK, results)
+                return
+            }
             if (mode == "index") {
                 stage = "indexHost"
                 sendStatus(1, Bundle().apply { putString("host", "ready") })
@@ -125,6 +135,101 @@ class AccountAcceptance : Instrumentation() {
                 it.className.startsWith("tato.AccountAcceptance")
             }?.lineNumber ?: 0)
             finish(Activity.RESULT_CANCELED, results)
+        }
+    }
+
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+    private fun verifyMkv(activity: Activity, address: String) {
+        require(address.startsWith("content://"))
+        val descriptor = app.contentResolver.openAssetFileDescriptor(android.net.Uri.parse(address), "r")!!
+        val input = descriptor.createInputStream().channel
+        val video = Video("test", "local", "mkv", "1", 1, size = input.size(), fileName = "video.mkv")
+        val cache = RangeCache(File(root, "mkv-${SystemClock.elapsedRealtime()}"))
+        val bridge = Bridge(cache) { _, _, offset, size, _ ->
+            SystemClock.sleep(180)
+            val data = java.nio.ByteBuffer.allocate(size)
+            while (data.hasRemaining()) check(input.read(data, offset + data.position()) > 0)
+            data.array()
+        }
+        bridge.parallelism = 32
+        val lease = bridge.lease(video, "tato:local", startupLanes = 32)
+        val preview = FramePreview(app)
+        val item = MediaItem.fromUri(lease.url)
+        lateinit var player: ExoPlayer
+        lateinit var playback: PlatformPlayback
+        runOnMainSync {
+            val view = androidx.media3.ui.PlayerView(activity)
+            view.useController = false
+            activity.setContentView(view)
+            player = app.createPlayer()
+            playback = PlatformPlayback(app, player, item, video.size)
+            view.player = player
+            player.volume = 0f
+            preview.open(lease.url, video.size)
+            preview.durationMs = 389320
+            preview.request(281332)
+            player.addListener(object : androidx.media3.common.Player.Listener {
+                override fun onTracksChanged(tracks: androidx.media3.common.Tracks) {
+                    if (tracks.isEmpty) return
+                    player.removeListener(this)
+                    playback.restart(player.currentPosition)
+                }
+            })
+            player.setMediaItem(item, 281332L)
+            player.prepare()
+            player.playWhenReady = true
+        }
+        try {
+            SystemClock.sleep(1550)
+            for (target in listOf(0L, 137512L, 209323L, 154000L, 184500L, 41000L, 290000L)) {
+                runOnMainSync {
+                    preview.playbackSettled()
+                    preview.request(target)
+                    playback.restart(target)
+                }
+                SystemClock.sleep(280)
+            }
+            for (target in listOf(137512L, 209323L, 155000L, 78000L)) {
+                stage = "seek-$target"
+                runOnMainSync { playback.restart(target) }
+                repeat(12) {
+                    SystemClock.sleep(250)
+                    runOnMainSync { playback.checkFrames() }
+                }
+                fun sample(): Int {
+                    var count = 0
+                    runOnMainSync {
+                        val counters = player.videoDecoderCounters
+                        counters?.ensureUpdated()
+                        count = counters?.renderedOutputBufferCount ?: 0
+                        sendStatus(1, Bundle().apply {
+                            putString("frames", "target=$target pos=${player.currentPosition} rendered=$count " +
+                                "input=${counters?.queuedInputBufferCount} dropped=${counters?.droppedBufferCount} " +
+                                "skipped=${counters?.skippedOutputBufferCount} error=${player.playerError?.cause}")
+                        })
+                    }
+                    return count
+                }
+                val before = sample()
+                SystemClock.sleep(1500)
+                if (sample() - before < 15) {
+                    SystemClock.sleep(5000)
+                    val after = sample()
+                    SystemClock.sleep(1500)
+                    check(sample() - after >= 15)
+                }
+            }
+        } finally {
+            runOnMainSync {
+                preview.close()
+                player.release()
+            }
+            lease.close()
+            bridge.close()
+            cache.clear()
+            cache.close()
+            input.close()
+            descriptor.close()
         }
     }
 
