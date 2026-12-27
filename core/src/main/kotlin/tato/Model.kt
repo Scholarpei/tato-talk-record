@@ -200,6 +200,35 @@ data class Dialog(
     val origins: Int = total,
     val latest: Long = 0
 )
+
+enum class DedupFileState {
+    PENDING, CHECKED, MERGED, NO_PEERS, WAITING_NETWORK, FAILED, INTERRUPTED, SKIPPED
+}
+
+data class DedupFile(
+    val fileId: String,
+    val video: Video,
+    val state: DedupFileState,
+    val reason: String,
+    val mergedSources: Int,
+    val checkedAt: Long
+)
+
+data class DedupPending(val fileId: String, val bytes: Long)
+
+data class DedupDialog(
+    val dialogId: String,
+    val title: String,
+    val total: Int,
+    val done: Int,
+    val pending: Int,
+    val merged: Int,
+    val failed: Int = 0,
+    val waiting: Int = 0,
+    val skipped: Int = 0,
+    val lastChecked: Long = 0
+)
+
 @Serializable
 data class PageKey(val sortValue: Long, val id: String, val snapshot: Long? = null)
 data class CardPage(val items: List<Card>, val next: PageKey?)

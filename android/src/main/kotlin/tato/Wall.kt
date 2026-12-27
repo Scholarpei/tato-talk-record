@@ -379,7 +379,8 @@ fun Wall(vm: LibraryViewModel, grid: LazyStaggeredGridState, saved: Boolean, cov
     }
     if (sourceMenu) ModalBottomSheet(onDismissRequest = { sourceMenu = false },
         containerColor = Layer, contentColor = Ink) {
-        DialogsScreen(vm, { vm.reload(it, true); sourceMenu = false }) { sourceMenu = false; open("source") }
+        DialogsScreen(vm, { vm.reload(it, true); sourceMenu = false },
+            { sourceMenu = false; open("source") }) { sourceMenu = false; open("dedup") }
     }
     if (filterSheet) FilterSheet(vm) { filterSheet = false }
     if (calendar) CalendarSheet(vm) { calendar = false }

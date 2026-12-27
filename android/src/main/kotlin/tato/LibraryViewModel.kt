@@ -79,6 +79,7 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     var refreshId by mutableIntStateOf(0)
     var anchor by mutableStateOf<PageKey?>(null)
     var wallReady by mutableStateOf(false)
+    val dedup by lazy { DedupController(viewModelScope, this) }
     val tatoAuthorized: Boolean get() = app.tatoAuthorized()
     private var refreshDetails: Job? = null
     private var dialogCounts: Job? = null
@@ -745,15 +746,18 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
 
     suspend fun comparePosterSamples(videos: List<Video>) {
         if (playback != null || videos.isEmpty()) return
+        if (dedup.blocksWall) return
         try {
             withContext(Dispatchers.IO) {
                 val checked = mutableSetOf<String>()
                 for (visible in videos.distinctBy { it.fileId }) {
                     ensureActive()
                     if (playback != null) break
+                    if (dedup.blocksWall) break
                     for (target in library.sampleTargets(visible)) {
                         ensureActive()
                         if (playback != null) break
+                        if (dedup.blocksWall) break
                         // Background dedup sampling reads five scattered video blocks per file and
                         // competes with thumbnails and visible covers. Yield while wall covers are
                         // actively queued so scrolling and cover loading stay responsive.
@@ -761,6 +765,7 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
                             kotlinx.coroutines.delay(400)
                         }
                         if (playback != null) break
+                        if (dedup.blocksWall) break
                         if (!checked.add(target.fileId)) continue
                         val fetch = onlinePreview()
                         val id = target.fileId.take(8)

@@ -189,7 +189,7 @@ fun RecordRoot(vm: LibraryViewModel) {
                     Section.WALL, Section.SAVED -> Wall(vm, grid, section == Section.SAVED,
                         covered = play != null || sheet.isNotEmpty() || vm.preview != null,
                         open = { target -> if (target == "add") openAdd() else sheet = target })
-                    Section.CHATS -> DialogsScreen(vm, ::goWall, ::openAdd)
+                    Section.CHATS -> DialogsScreen(vm, ::goWall, ::openAdd) { sheet = "dedup" }
                     Section.SETTINGS -> SettingsScreen(vm, ::goWall) { sheet = it }
                 }
             }
@@ -210,6 +210,7 @@ fun RecordRoot(vm: LibraryViewModel) {
         "settings" -> PlaybackSettings(vm) { sheet = "" }
         "appearance" -> AppearanceSettings(vm) { sheet = "" }
         "similar" -> if (play == null) SimilarSheet(vm) { sheet = "" }
+        "dedup" -> DedupPanel(vm, source, { sheet = "" }) { sheet = "similar" }
     }
     if (vm.saving != null || vm.manageLists) FavoriteSheet(vm)
     vm.incoming?.let { incoming ->

@@ -160,7 +160,7 @@ fun ImportSheet(vm: LibraryViewModel, preview: ImportPreview, done: () -> Unit) 
 }
 
 @Composable
-fun DialogsScreen(vm: LibraryViewModel, open: (Browse) -> Unit, add: () -> Unit) {
+fun DialogsScreen(vm: LibraryViewModel, open: (Browse) -> Unit, add: () -> Unit, dedup: () -> Unit) {
     LaunchedEffect(Unit) { vm.refreshDialogs() }
     val context = LocalContext.current
     val source = viewModel<TatoSourceViewModel>()
@@ -172,7 +172,25 @@ fun DialogsScreen(vm: LibraryViewModel, open: (Browse) -> Unit, add: () -> Unit)
             Tool(Icons.Outlined.CreateNewFolder, "新建分组") {
                 editing = Folder(UUID.randomUUID().toString(), "", emptySet())
             }
+            Tool(Icons.Outlined.AutoAwesome, "主动去重", Aqua, dedup)
             Tool(Icons.Outlined.Add, "添加 Tato 对话", Aqua, add)
+        }
+        if (vm.dedup.blocksWall) {
+            val status = vm.dedup.state
+            Column(
+                Modifier.fillMaxWidth().clickable(onClick = dedup).padding(vertical = 4.dp),
+                verticalArrangement = Arrangement.spacedBy(3.dp)
+            ) {
+                Text(
+                    (if (status.phase == DedupPhase.PAUSED) "去重已暂停" else "去重中") +
+                        " · 已检查 ${status.checked}/${status.total} · 合并 ${status.merged}",
+                    color = Hint, style = MaterialTheme.typography.bodySmall
+                )
+                LinearProgressIndicator(
+                    progress = { if (status.total > 0) status.checked.toFloat() / status.total else 0f },
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
         }
         OutlinedTextField(search, { search = it }, singleLine = true, modifier = Modifier.fillMaxWidth(),
             placeholder = { Text("搜索对话或分组") }, leadingIcon = { Icon(Icons.Outlined.Search, null, tint = Hint) })

@@ -85,9 +85,13 @@ class MediaAccess(
     }
 
     /** Each sample is one cache block. Only those five blocks may trigger transfers. */
-    fun sample(video: Video, online: Boolean, canContinue: () -> Boolean = { true }): List<Fingerprint> {
+    fun sample(
+        video: Video, online: Boolean, onTicket: ((ReadTicket) -> Unit)? = null,
+        canContinue: () -> Boolean = { true }
+    ): List<Fingerprint> {
         if (!online || video.unavailable) return cache.collectFingerprints(video, SAMPLE, canContinue, null)
         val ticket = ReadTicket(5L * BLOCK)
+        onTicket?.invoke(ticket)
         activePreviews.add(ticket)
         try {
             val url by lazy { address(video) }

@@ -59,10 +59,14 @@ class RecordUiTest {
 
     @After
     fun closeLibrary() {
+        val app = app
         val library = app.library
         val store = ui.activity.viewModelStore
         ui.activityRule.scenario.close()
         store.clear()
+        // Parked preview workers occupy Dispatchers.IO threads; without closing
+        // the queue each test leaks them until later tests cannot run IO work.
+        app.previewQueue.close()
         shadowOf(Looper.getMainLooper()).idle()
         library.close()
     }
@@ -156,6 +160,107 @@ class RecordUiTest {
         ui.onAllNodesWithContentDescription("更新 ", substring = true).assertCountEquals(2)
     }
 
+    @Test
+    fun activeDedupListsDialogsAndCompletesWithoutSamplingUniqueFiles() {
+        val coast = Video("test", "A", "甲群", "101", 400, caption = "海岸", mediaId = "X", size = 8_000, duration = 60_000)
+        val forest = Video("test", "B", "乙群", "102", 300, caption = "森林", mediaId = "Y", size = 9_000, duration = 60_001)
+        assertEquals(2, app.library.ingest(listOf(Item(coast), Item(forest))))
+        ui.onNodeWithContentDescription("刷新").performClick()
+        visible("海岸")
+        visible("对话").performClick()
+        ui.onNodeWithContentDescription("主动去重").performClick()
+        visible("主动去重")
+        ui.waitUntil(5_000) {
+            ui.onAllNodesWithText("已检查 1/1", substring = true, useUnmergedTree = true)
+                .fetchSemanticsNodes().size == 2 &&
+                ui.onAllNodesWithText("尚未检查", substring = true, useUnmergedTree = true)
+                    .fetchSemanticsNodes().size == 2
+        }
+        choose("开始")
+        ui.waitUntil(10_000) { model.dedup.state.phase == DedupPhase.DONE }
+        assertEquals(0, model.dedup.state.pending)
+        assertEquals(0, model.dedup.state.failed)
+        assertEquals(0, model.dedup.state.bytesRead)
+        ui.waitUntil(5_000) { model.dedup.state.summary.contains("已检查 2 / 2") }
+        assertEquals(1, model.dedup.state.dialogs.first { it.title == "甲群" }.done)
+        assertEquals(DedupFileState.NO_PEERS, app.library.dedupFiles(coast.dialogId).single().state)
+    }
+
+    @Test
+    fun activeDedupKeepsSourcelessPeersPendingWithoutRecordingFailure() {
+        val first = Video("test", "A", "甲群", "1", 100, caption = "同一视频", size = 8_000)
+        val second = Video("test", "B", "乙群", "2", 200, caption = "同一视频", size = 8_000)
+        assertEquals(2, app.library.ingest(listOf(Item(first), Item(second))))
+        ui.onNodeWithContentDescription("刷新").performClick()
+        visible("对话").performClick()
+        ui.onNodeWithContentDescription("主动去重").performClick()
+        visible("主动去重")
+        ui.waitUntil(5_000) {
+            ui.onAllNodesWithText("已检查 0/1", substring = true, useUnmergedTree = true)
+                .fetchSemanticsNodes().size == 2
+        }
+        choose("开始")
+        ui.waitUntil(10_000) { model.dedup.state.phase == DedupPhase.DONE }
+        assertEquals(2, model.dedup.state.pending)
+        assertEquals(0, model.dedup.state.failed)
+        assertEquals(0, model.dedup.state.bytesRead)
+        assertEquals(2, app.library.dedupPending(first.dialogId).size +
+            app.library.dedupPending(second.dialogId).size)
+        assertEquals(DedupFileState.PENDING, app.library.dedupFiles(first.dialogId).single().state)
+    }
+
+    @Test
+    fun activeDedupMergesSameBytesInParallelAndTheSecondRunReadsNothing() {
+        val data = ByteArray(BLOCK * 9 + 7) { (it % 251).toByte() }
+        val first = Video("test", "A", "甲群", "1", 100, caption = "同一视频",
+            size = data.size.toLong(), duration = 1000)
+        val second = first.copy(chat = "B", chatName = "乙群", message = "2", sent = 200)
+        assertEquals(2, app.library.ingest(listOf(Item(first), Item(second))))
+        ui.runOnIdle { model.previewNetwork = "off" }
+        ui.onNodeWithContentDescription("刷新").performClick()
+        visible("对话").performClick()
+        ui.waitForIdle()
+        // Pre-populate both files' blocks so the cache-only network policy can
+        // sample them; the real HTTP path is covered by RangeTest. Do it after
+        // leaving the wall so its own scroll sampling does not merge them first.
+        for (video in listOf(first, second)) {
+            var start = 0L
+            while (start < video.size) {
+                app.media.cache.readDirect(video, "test:cache", start) { offset, amount, _ ->
+                    data.copyOfRange(offset.toInt(), offset.toInt() + amount)
+                }
+                start += BLOCK
+            }
+        }
+        ui.onNodeWithContentDescription("主动去重").performClick()
+        visible("主动去重")
+        ui.waitUntil(5_000) {
+            val ok = model.dedup.state.pending == 2 && !model.dedup.state.loading
+            if (!ok) println("DEDUP5 phase=" + model.dedup.state.phase + " pending=" + model.dedup.state.pending +
+                " loading=" + model.dedup.state.loading + " proofs=" + app.library.relationEvidence() +
+                " files=" + app.library.dedupFiles(first.dialogId).map { it.state } +
+                app.library.dedupFiles(second.dialogId).map { it.state })
+            ok
+        }
+        choose("开始")
+        ui.waitUntil(15_000) { model.dedup.state.phase == DedupPhase.DONE }
+        assertEquals(0, model.dedup.state.pending)
+        assertEquals(0, model.dedup.state.failed)
+        assertEquals(2, model.dedup.state.merged)
+        // Exactly one five-block sample per file: workers never sample a peer
+        // that another worker already claimed.
+        assertEquals(2 * 5L * BLOCK, model.dedup.state.bytesRead)
+        assertEquals(1, app.library.page().items.size)
+        assertEquals(2, app.library.page().items.single().sources)
+        assertEquals(DedupFileState.MERGED, app.library.dedupFiles(first.dialogId).single().state)
+        assertEquals(DedupFileState.MERGED, app.library.dedupFiles(second.dialogId).single().state)
+
+        choose("开始")
+        ui.waitUntil(15_000) { model.dedup.state.phase == DedupPhase.DONE }
+        assertEquals(0, model.dedup.state.pending)
+        assertEquals(0, model.dedup.state.bytesRead)
+        assertEquals(1, app.library.page().items.size)
+    }
     @Test
     fun searchAndCloseRestoreBothCards() {
         loadCatalog()

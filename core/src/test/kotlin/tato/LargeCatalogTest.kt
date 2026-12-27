@@ -34,6 +34,17 @@ class LargeCatalogTest {
                     assertEquals(100, dialogs.size)
                     assertEquals(100000, dialogs.sumOf { it.total })
                 }
+                timed("Dedup dialogs") {
+                    val rows = db.dedupDialogs()
+                    assertEquals(100, rows.size)
+                    assertEquals(100000, rows.sumOf { it.total })
+                }
+                timed("Dedup one dialog") {
+                    val group = db.dialogs().first()
+                    val row = db.dedupDialog(group.id)!!
+                    assertEquals(group.total, row.total)
+                    assertTrue(db.dedupPending(group.id).size <= group.total)
+                }
                 timed("Candidates") {
                     val candidates = db.candidates()
                     assertEquals(100, candidates.size)

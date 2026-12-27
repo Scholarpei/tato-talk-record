@@ -405,6 +405,23 @@ class Library(private val path: String) : AutoCloseable {
     ).isNullOrEmpty()
 
     @Synchronized
+    fun hasSample(file: String) = db.number(
+        "SELECT 1 FROM fingerprints WHERE file=? AND type=? AND value<>''", db.canonical(file), SAMPLE
+    ) == 1L
+
+    @Synchronized
+    fun mergedCountFor(file: String): Int = db.number(
+        "SELECT COUNT(*) FROM files WHERE cluster=(SELECT cluster FROM files WHERE id=?)",
+        db.canonical(file)
+    ).toInt()
+
+    /** Files that currently share a cluster; cheap enough to poll during a batch. */
+    @Synchronized
+    fun mergedFiles(): Int = db.number(
+        "SELECT COALESCE(SUM(n),0) FROM (SELECT COUNT(*) AS n FROM files GROUP BY cluster HAVING COUNT(*)>1)"
+    ).toInt()
+
+    @Synchronized
     fun contentOf(file: String) = db.clusterOf(file)
 
     @Synchronized
@@ -636,6 +653,214 @@ class Library(private val path: String) : AutoCloseable {
     @Synchronized
     fun candidates(limit: Int = 100, rejected: Boolean = false) = db.candidates(limit, rejected)
 
+    /** Per-dialog file flags for the active dedup panel. Every CTE is a single
+     * index pass; the pairwise checks only run for files that could be pending. */
+    private fun dedupFlags(one: Boolean): String = """
+        WITH active AS MATERIALIZED (
+            SELECT c.dialog,c.file,MAX(c.sent) AS sent,
+                   MAX(CASE WHEN c.unavailable=0 THEN 1 ELSE 0 END) AS readable
+            FROM clips c
+            JOIN visible_files vf ON vf.id=c.file
+            WHERE c.active=1 ${if (one) "AND c.dialog=?" else ""}
+            GROUP BY c.dialog,c.file
+        ), proofs AS MATERIALIZED (
+            SELECT file,
+                   MAX(CASE WHEN type='$SAMPLE' THEN 1 ELSE 0 END) AS v3,
+                   MAX(CASE WHEN type='sha256' THEN 1 ELSE 0 END) AS sha,
+                   MAX(CASE WHEN type IN ('sha256','$SAMPLE') THEN 1 ELSE 0 END) AS comparable,
+                   MAX(observed) AS observed
+            FROM fingerprints GROUP BY file
+        ), ${if (one) """scope_clusters AS MATERIALIZED (
+            SELECT DISTINCT f2.cluster AS cluster FROM active b CROSS JOIN files f2 ON f2.id=b.file
+        ), scope_sizes AS MATERIALIZED (
+            SELECT DISTINCT f2.account AS account,f2.bytes AS bytes
+            FROM active b CROSS JOIN files f2 ON f2.id=b.file WHERE f2.bytes>0
+        ), """ else ""}clusters AS MATERIALIZED (
+            SELECT fl.cluster AS cluster,COUNT(*) AS members,COALESCE(MAX(p.v3),0) AS v3
+            FROM ${if (one) "scope_clusters s CROSS JOIN files fl INDEXED BY cluster_members ON fl.cluster=s.cluster" else "files fl"}
+            LEFT JOIN proofs p ON p.file=fl.id
+            GROUP BY fl.cluster
+        ), sizes AS MATERIALIZED (
+            SELECT fl.account AS account,fl.bytes AS bytes,COUNT(DISTINCT fl.cluster) AS clusters
+            FROM ${if (one) "scope_sizes s CROSS JOIN files fl INDEXED BY file_size ON fl.account=s.account AND fl.bytes=s.bytes" else "files fl"}
+            JOIN visible_files v ON v.id=fl.id
+            WHERE fl.bytes>0 AND EXISTS(SELECT 1 FROM clips pc INDEXED BY file_order
+                WHERE pc.file=fl.id AND pc.active=1 AND pc.unavailable=0)
+            GROUP BY fl.account,fl.bytes
+        ), flags AS MATERIALIZED (
+            SELECT b.dialog,b.file,b.sent,b.readable,fl.bytes,fl.cluster,fl.account,
+                   COALESCE(p.v3,0) AS has_v3,
+                   cl.v3 AS cluster_v3,
+                   COALESCE(p.sha,0) AS has_sha,
+                   cl.members AS cluster_size,
+                   EXISTS(SELECT 1 FROM relations r
+                          WHERE (r.first=b.file OR r.second=b.file) AND r.linked=1) AS linked,
+                   sz.clusters>1 AS same_size,
+                   CASE WHEN b.readable=1 AND fl.bytes>0 AND COALESCE(p.v3,0)=0 AND cl.v3=0
+                             AND sz.clusters>1 THEN
+                       CASE WHEN COALESCE(p.comparable,0)=0 AND NOT EXISTS(SELECT 1 FROM relations r
+                                 WHERE r.first=b.file OR r.second=b.file) THEN 1
+                       ELSE EXISTS(SELECT 1 FROM files b2 INDEXED BY file_size
+                           JOIN visible_files v ON v.id=b2.id
+                           WHERE b2.account=fl.account AND b2.bytes=fl.bytes AND b2.bytes>0
+                             AND b2.cluster<>fl.cluster
+                             AND NOT EXISTS(SELECT 1 FROM relations r
+                                 WHERE (r.first=fl.id AND r.second=b2.id)
+                                    OR (r.first=b2.id AND r.second=fl.id))
+                             AND NOT EXISTS(SELECT 1 FROM fingerprints q JOIN fingerprints s ON s.type=q.type
+                                 WHERE q.file=fl.id AND s.file=b2.id
+                                   AND q.type IN ('sha256','$SAMPLE'))
+                             AND EXISTS(SELECT 1 FROM clips pc INDEXED BY file_order WHERE pc.file=b2.id
+                                 AND pc.active=1 AND pc.unavailable=0)) END
+                   ELSE 0 END AS has_peer,
+                   CASE WHEN COALESCE(p.sha,0)=1 THEN NOT EXISTS(SELECT 1 FROM files b2 INDEXED BY file_size
+                          JOIN visible_files v ON v.id=b2.id
+                          WHERE b2.account=fl.account AND b2.bytes=fl.bytes AND b2.bytes>0
+                            AND b2.cluster<>fl.cluster
+                            AND NOT EXISTS(SELECT 1 FROM relations r
+                                WHERE (r.first=fl.id AND r.second=b2.id)
+                                   OR (r.first=b2.id AND r.second=fl.id))
+                            AND NOT EXISTS(SELECT 1 FROM fingerprints q JOIN fingerprints s ON s.type=q.type
+                                WHERE q.file=fl.id AND s.file=b2.id
+                                  AND q.type IN ('sha256','$SAMPLE'))
+                            AND EXISTS(SELECT 1 FROM clips pc INDEXED BY file_order WHERE pc.file=b2.id
+                                AND pc.active=1 AND pc.unavailable=0)
+                            AND NOT EXISTS(SELECT 1 FROM fingerprints s
+                                WHERE s.file=b2.id AND s.type='sha256')) ELSE 0 END AS all_peers_sha,
+                   COALESCE(p.observed,0) AS checked_at
+            FROM active b
+            JOIN files fl ON fl.id=b.file
+            LEFT JOIN proofs p ON p.file=b.file
+            LEFT JOIN clusters cl ON cl.cluster=fl.cluster
+            LEFT JOIN sizes sz ON sz.account=fl.account AND sz.bytes=fl.bytes
+        )
+    """
+    private fun dedupDialogsSql() = dedupFlags(false) + """
+        SELECT d.id,d.title,
+               COALESCE(SUM(CASE WHEN f.readable=1 AND f.bytes>0 THEN 1 ELSE 0 END),0) AS total,
+               COALESCE(SUM(CASE WHEN f.readable=1 AND f.bytes>0 AND f.has_v3=0 AND f.cluster_v3=0
+                                  AND f.same_size=1 AND f.has_peer=1
+                                  AND NOT (f.has_sha=1 AND f.all_peers_sha=1) THEN 1 ELSE 0 END),0) AS pending,
+               COALESCE(SUM(CASE WHEN f.readable=1 AND f.bytes>0 AND f.cluster_size>1
+                                  THEN 1 ELSE 0 END),0) AS merged,
+               COALESCE(SUM(CASE WHEN f.readable=0 OR f.bytes<=0 THEN 1 ELSE 0 END),0) AS skipped,
+               COALESCE(MAX(f.checked_at),0) AS checked_at
+        FROM dialogs d LEFT JOIN flags f ON f.dialog=d.id
+        GROUP BY d.id,d.title
+        ORDER BY d.title COLLATE NOCASE
+    """
+
+    private fun dedupFilesSql() = dedupFlags(true) + """
+        SELECT f.dialog,f.file,
+               (SELECT c.video FROM clips c INDEXED BY clips_dialog
+                WHERE c.dialog=f.dialog AND c.file=f.file AND c.active=1
+                ORDER BY c.unavailable,c.sent DESC,c.id DESC LIMIT 1) AS video,
+               bytes,has_v3,cluster_v3,has_sha,cluster_size,linked,
+               readable,same_size,has_peer,all_peers_sha,checked_at
+        FROM flags f ORDER BY sent DESC,file
+    """
+
+    private fun dedupDialogSql() = dedupFlags(true) + """
+        SELECT d.id,d.title,
+               COALESCE(SUM(CASE WHEN f.readable=1 AND f.bytes>0 THEN 1 ELSE 0 END),0) AS total,
+               COALESCE(SUM(CASE WHEN f.readable=1 AND f.bytes>0 AND f.has_v3=0 AND f.cluster_v3=0
+                                  AND f.same_size=1 AND f.has_peer=1
+                                  AND NOT (f.has_sha=1 AND f.all_peers_sha=1) THEN 1 ELSE 0 END),0) AS pending,
+               COALESCE(SUM(CASE WHEN f.readable=1 AND f.bytes>0 AND f.cluster_size>1
+                                  THEN 1 ELSE 0 END),0) AS merged,
+               COALESCE(SUM(CASE WHEN f.readable=0 OR f.bytes<=0 THEN 1 ELSE 0 END),0) AS skipped,
+               COALESCE(MAX(f.checked_at),0) AS checked_at
+        FROM dialogs d JOIN flags f ON f.dialog=d.id
+        GROUP BY d.id,d.title
+    """
+
+    private fun dedupPendingSql() = dedupFlags(true) + """
+        SELECT file,bytes FROM flags
+        WHERE readable=1 AND bytes>0 AND has_v3=0 AND cluster_v3=0
+          AND same_size=1 AND has_peer=1 AND NOT (has_sha=1 AND all_peers_sha=1)
+        ORDER BY sent DESC,file
+    """
+
+    private fun dedupState(
+        bytes: Long, readable: Boolean, sampled: Boolean, merged: Boolean,
+        sameSize: Boolean, hasPeer: Boolean, hasSha: Boolean, allPeersSha: Boolean
+    ): DedupFileState = when {
+        !readable || bytes <= 0 -> DedupFileState.SKIPPED
+        merged -> DedupFileState.MERGED
+        sampled -> DedupFileState.CHECKED
+        !sameSize -> DedupFileState.NO_PEERS
+        !hasPeer -> DedupFileState.CHECKED
+        hasSha && allPeersSha -> DedupFileState.CHECKED
+        else -> DedupFileState.PENDING
+    }
+
+    private fun dedupReason(
+        state: DedupFileState, bytes: Long, sampled: Boolean, hasSha: Boolean,
+        allPeersSha: Boolean, clusterSize: Int
+    ) = when (state) {
+        DedupFileState.SKIPPED -> if (bytes <= 0) "文件大小未知" else "来源已失效或已替换"
+        DedupFileState.MERGED -> "已合并 $clusterSize 个来源"
+        DedupFileState.CHECKED -> when {
+            sampled -> "已有采样指纹"
+            hasSha && allPeersSha -> "完整哈希可比"
+            else -> "已有合并或排除结论"
+        }
+        DedupFileState.NO_PEERS -> "没有同大小同伴"
+        DedupFileState.PENDING -> if (hasSha) "等待补采 sample-v3" else "等待采样"
+        DedupFileState.WAITING_NETWORK -> "等待联网"
+        DedupFileState.FAILED -> "读取失败"
+        DedupFileState.INTERRUPTED -> "已中断"
+    }
+
+    @Synchronized
+    fun dedupDialogs(): List<DedupDialog> = db.rows(dedupDialogsSql()) {
+        val total = getLong(2).toInt()
+        val pending = getLong(3).toInt()
+        DedupDialog(
+            dialogId = getText(0), title = getText(1), total = total,
+            done = (total - pending).coerceAtLeast(0), pending = pending,
+            merged = getLong(4).toInt(), skipped = getLong(5).toInt(),
+            lastChecked = getLong(6)
+        )
+    }
+
+    @Synchronized
+    fun dedupDialog(dialog: String): DedupDialog? = db.rows(dedupDialogSql(), dialog) {
+        val total = getLong(2).toInt()
+        val pending = getLong(3).toInt()
+        DedupDialog(
+            dialogId = getText(0), title = getText(1), total = total,
+            done = (total - pending).coerceAtLeast(0), pending = pending,
+            merged = getLong(4).toInt(), skipped = getLong(5).toInt(),
+            lastChecked = getLong(6)
+        )
+    }.firstOrNull()
+
+    @Synchronized
+    fun dedupFiles(dialog: String): List<DedupFile> = db.rows(dedupFilesSql(), dialog) {
+        val bytes = getLong(3)
+        val readable = getLong(9) == 1L
+        val sampled = getLong(4) == 1L || getLong(5) == 1L
+        val clusterSize = getLong(7).toInt()
+        val merged = clusterSize > 1 || getLong(8) == 1L
+        val hasSha = getLong(6) == 1L
+        val allPeersSha = getLong(12) == 1L
+        val state = dedupState(
+            bytes, readable, sampled, merged,
+            getLong(10) == 1L, getLong(11) == 1L, hasSha, allPeersSha
+        )
+        DedupFile(
+            fileId = getText(1), video = format.decodeFromString(getText(2)),
+            state = state, reason = dedupReason(state, bytes, sampled, hasSha, allPeersSha, clusterSize),
+            mergedSources = clusterSize, checkedAt = getLong(13)
+        )
+    }
+
+    @Synchronized
+    fun dedupPending(dialog: String): List<DedupPending> = db.rows(dedupPendingSql(), dialog) {
+        DedupPending(getText(0), getLong(1))
+    }
+
     /** Find same-size peers across dialogs, including versions that differ only in document date. */
     @Synchronized
     fun sampleTargets(video: Video): List<Video> {
@@ -649,7 +874,7 @@ class Library(private val path: String) : AutoCloseable {
             return db.rows("""SELECT b.id FROM visible_files a JOIN files b INDEXED BY $index
                 ON b.account=a.account AND b.bytes=a.bytes AND b.bytes>0 AND b.cluster<>a.cluster
                 WHERE a.id=? AND $reference AND NOT EXISTS(SELECT 1 FROM relations r
-                    WHERE r.first=min(a.id,b.id) AND r.second=max(a.id,b.id))
+                    WHERE (r.first=a.id AND r.second=b.id) OR (r.first=b.id AND r.second=a.id))
                 AND EXISTS(SELECT 1 FROM clips c WHERE c.file=b.id AND c.active=1 AND c.unavailable=0)
                 AND NOT EXISTS(SELECT 1 FROM fingerprints p JOIN fingerprints q ON q.type=p.type
                     WHERE p.file=a.id AND q.file=b.id AND p.type IN ('sha256',?))
