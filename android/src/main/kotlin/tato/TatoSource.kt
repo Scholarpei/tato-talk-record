@@ -466,6 +466,9 @@ class TatoSourceViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     private fun runQueue(owner: LibraryViewModel) {
+        // loadDialogs clears its own busy flag before this coroutine starts;
+        // the queue must own the flag for its whole lifetime.
+        busy = true
         scanJob = viewModelScope.launch {
             var added = 0
             var retired = 0

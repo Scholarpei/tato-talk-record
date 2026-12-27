@@ -376,7 +376,7 @@ class TatoPersonalMedia(context: Context) {
                     "Tato range failed file=${video.fileId.take(8)} offset=$next length=$missing " +
                         "probe=${probe?.code ?: "UNKNOWN"}"
                 )
-                throw IOException("Tato 视频范围读取失败")
+                throw MediaRangeFailure(probe?.code ?: "UNKNOWN", "Tato 视频范围读取失败（${probe?.code ?: "UNKNOWN"}）")
             }
             if (bytes.isEmpty() || bytes.size > missing) throw IOException("Tato 返回了无效的视频范围")
             bytes.copyInto(output, filled)
@@ -385,3 +385,5 @@ class TatoPersonalMedia(context: Context) {
         return output
     }
 }
+
+class MediaRangeFailure(val probeCode: String, message: String) : java.io.IOException(message)
