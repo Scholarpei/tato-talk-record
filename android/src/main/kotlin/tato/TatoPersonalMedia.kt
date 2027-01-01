@@ -137,6 +137,7 @@ class TatoPersonalMedia(context: Context) {
                 val temporary = File(thumbnailDir, name + ".part")
                 val saved = runCatching {
                     if (!native.thumbnail(configDir, video, temporary).ok) return@runCatching false
+                    application.library.traffic.record(TrafficKind.POSTER, temporary.length())
                     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
                     BitmapFactory.decodeFile(temporary.path, bounds)
                     if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching false
@@ -224,7 +225,7 @@ class TatoPersonalMedia(context: Context) {
         val output = File(posterFrameDir, digest("poster-frame-v1", video.account, video.rowId, video.fileId) + ".jpg")
         cachedHighQualityPoster(video)?.let { return it }
         val started = android.os.SystemClock.elapsedRealtime()
-        val ticket = application.media.previewTicket(online, POSTER_NETWORK_BUDGET)
+        val ticket = application.media.previewTicket(online, POSTER_NETWORK_BUDGET, TrafficKind.POSTER)
         val retriever = MediaMetadataRetriever()
         val leaseRef = AtomicReference<Bridge.Lease?>(null)
         val rangeRef = AtomicReference<RangeDataSource?>(null)

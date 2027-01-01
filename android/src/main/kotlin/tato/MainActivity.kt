@@ -209,6 +209,10 @@ fun RecordRoot(vm: LibraryViewModel) {
         "sync" -> SyncSheet(vm) { sheet = "" }
         "settings" -> PlaybackSettings(vm) { sheet = "" }
         "appearance" -> AppearanceSettings(vm) { sheet = "" }
+        "tags" -> TagManager(vm, { sheet = "" }) { tag ->
+            sheet = ""
+            goWall(Browse(tag = tag))
+        }
         "similar" -> if (play == null) SimilarSheet(vm) { sheet = "" }
         "dedup" -> DedupPanel(vm, source, { sheet = "" }) { sheet = "similar" }
     }

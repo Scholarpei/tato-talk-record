@@ -32,7 +32,7 @@ data class CachedSpan(val start: Long, val end: Long)
 class SequentialOnly : IOException("此来源只支持顺序播放")
 class SourceChanged : IOException("媒体已更换，请刷新目录")
 
-class ReadTicket(val budget: Long = Long.MAX_VALUE) {
+class ReadTicket(val budget: Long = Long.MAX_VALUE, val kind: TrafficKind = TrafficKind.PLAYBACK) {
     private val used = AtomicLong()
     internal var window: AdaptiveWindow? = null
     private val active = AtomicInteger()
@@ -83,10 +83,15 @@ class ReadTicket(val budget: Long = Long.MAX_VALUE) {
 class RangeCache(
     private val folder: File,
     private val capacity: Long = 512L * 1024 * 1024,
-    private val http: OkHttpClient = mediaNetwork
+    http: OkHttpClient = mediaNetwork,
+    val traffic: TrafficMeter = TrafficMeter()
 ) : Closeable {
-    private class Transfer {
-        val ticket = ReadTicket()
+    private val http = http.newBuilder().eventListenerFactory { call ->
+        traffic.listener(requireNotNull(call.request().tag(TrafficKind::class.java)))
+    }.build()
+
+    private class Transfer(kind: TrafficKind) {
+        val ticket = ReadTicket(kind = kind)
         val result = CompletableFuture<Chunk>()
         var readers = 0
         var call: Call? = null
@@ -102,7 +107,7 @@ class RangeCache(
     private var diskBytes = 0L
     private var cacheEpoch = 0
     val received = AtomicLong()
-    val reused = AtomicLong()
+    val reused = traffic.cacheHits
 
     init {
         folder.mkdirs()
@@ -312,7 +317,7 @@ class RangeCache(
                 val cached = load(file, start)
                 if (cached != null) return cached
                 val epoch = synchronized(disk) { cacheEpoch }
-                val created = Transfer()
+                val created = Transfer(ticket.kind)
                 val amount = if (video.size > start) minOf(BLOCK.toLong(), video.size - start) else BLOCK.toLong()
                 ticket.reserve(amount)
                 created.readers = 1
@@ -393,7 +398,7 @@ class RangeCache(
                 val cached = load(file, start, PERSONAL_BLOCK)
                 if (cached != null) return cached
                 val epoch = synchronized(disk) { cacheEpoch }
-                val created = Transfer()
+                val created = Transfer(ticket.kind)
                 val amount = minOf(PERSONAL_BLOCK.toLong(), video.size - start)
                 require(amount > 0)
                 ticket.reserve(amount)
@@ -404,6 +409,7 @@ class RangeCache(
                         try {
                             val chunk = ticket.transfer(created.ticket) {
                                 val bytes = fetch(start, amount.toInt(), created.ticket)
+                                traffic.record(ticket.kind, bytes.size.toLong())
                                 if (bytes.size.toLong() != amount) throw IOException("个人来源返回的视频块长度不符")
                                 received.addAndGet(amount)
                                 Chunk(start, video.size, bytes, "direct:" + address + ":" + video.version)
@@ -452,6 +458,7 @@ class RangeCache(
 
     private fun download(video: Video, url: String, start: Long, amount: Long, task: Transfer): Chunk {
         val builder = Request.Builder().url(url).header("Accept-Encoding", "identity")
+            .tag(TrafficKind::class.java, task.ticket.kind)
             .header("Range", "bytes=$start-" + (start + amount - 1))
         validators[video.fileId]?.takeIf { it.isNotBlank() }?.let { builder.header("If-Range", it) }
         val call = http.newCall(builder.build())

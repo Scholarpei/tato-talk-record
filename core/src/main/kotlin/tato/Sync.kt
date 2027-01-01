@@ -158,13 +158,18 @@ class SyncClient(private val library: Library, private val credentials: Pairing)
 
     companion object {
         private val transport = network.newBuilder().followRedirects(false)
+            .eventListenerFactory { call ->
+                requireNotNull(call.request().tag(TrafficMeter::class.java)).listener(TrafficKind.SYNC)
+            }
             .writeTimeout(25, TimeUnit.SECONDS).callTimeout(60, TimeUnit.SECONDS).build()
 
-        private fun call(base: String, route: String, token: String = "", payload: String? = null, delete: Boolean = false): String {
+        private fun call(meter: TrafficMeter, base: String, route: String, token: String = "",
+                         payload: String? = null, delete: Boolean = false): String {
             val root = base.trimEnd('/').toHttpUrl()
             require(root.isHttps || root.host in setOf("127.0.0.1", "localhost")) { "远程服务必须使用 HTTPS" }
             require(root.username.isEmpty() && root.password.isEmpty() && root.query == null && root.fragment == null)
             val request = Request.Builder().url(root.toString().trimEnd('/') + "/v1/" + route)
+                .tag(TrafficMeter::class.java, meter)
             if (token.isNotEmpty()) request.header("Authorization", "Bearer " + token)
             if (payload != null) request.post(payload.toRequestBody("application/json".toMediaType()))
             if (delete) request.delete()
@@ -191,20 +196,20 @@ class SyncClient(private val library: Library, private val credentials: Pairing)
                 put("key_id", digest("library", key))
                 put("generation", library.generation())
             }
-            val data = format.parseToJsonElement(call(base, "devices/pair", payload = body.toString())).jsonObject
+            val data = format.parseToJsonElement(call(library.traffic, base, "devices/pair", payload = body.toString())).jsonObject
             val generation = data.getValue("generation").jsonPrimitive.content
             val previous = data["restoredFrom"]?.jsonPrimitive?.content.orEmpty()
             check(library.generation() in setOf("", generation, previous)) { "本地目录属于其他同步世代，请先对账" }
             val token = data.getValue("token").jsonPrimitive.content
             val escrowed = data["escrowRequested"]?.jsonPrimitive?.booleanOrNull == true &&
-                escrow(base, token, key)
+                escrow(library.traffic, base, token, key)
             return Pairing(base, token, key, generation,
                 data.getValue("admin").jsonPrimitive.boolean, previous,
                 data["restoredHead"]?.jsonPrimitive?.long ?: 0L, escrowed)
         }
 
-        private fun escrow(base: String, token: String, key: String): Boolean = try {
-            call(base, "library-key", token, buildJsonObject { put("key", key) }.toString())
+        private fun escrow(meter: TrafficMeter, base: String, token: String, key: String): Boolean = try {
+            call(meter, base, "library-key", token, buildJsonObject { put("key", key) }.toString())
             true
         } catch (_: IOException) {
             false
@@ -212,14 +217,14 @@ class SyncClient(private val library: Library, private val credentials: Pairing)
     }
 
     private fun api(route: String, payload: String? = null, delete: Boolean = false) =
-        call(credentials.base, route, credentials.token, payload, delete)
+        call(library.traffic, credentials.base, route, credentials.token, payload, delete)
 
     /** Pairing uploads the key once. Older pairings get a second chance on the
      * first sync after the server gains a backup recipient. */
     private fun ensureEscrow() {
         if (credentials.escrowed || escrowAttempted) return
         escrowAttempted = true
-        escrow(credentials.base, credentials.token, credentials.libraryKey)
+        escrow(library.traffic, credentials.base, credentials.token, credentials.libraryKey)
     }
 
     fun status(): ServerStatus = format.decodeFromString(api("status"))

@@ -7,6 +7,8 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import androidx.work.*
+import coil.ImageLoader
+import coil.ImageLoaderFactory
 import java.io.File
 import java.security.KeyStore
 import java.util.concurrent.TimeUnit
@@ -66,7 +68,11 @@ class DeviceSecrets(context: Context) {
     }
 }
 
-class RecordApp : Application() {
+class RecordApp : Application(), ImageLoaderFactory {
+    override fun newImageLoader() = ImageLoader.Builder(this)
+        .okHttpClient { okhttp3.OkHttpClient.Builder().eventListener(library.traffic.listener(TrafficKind.POSTER)).build() }
+        .build()
+
     override fun onCreate() {
         super.onCreate()
         TatoDiagnostics.install(this)
@@ -81,7 +87,8 @@ class RecordApp : Application() {
             library,
             RangeCache(
                 File(noBackupFilesDir, "media/ranges"),
-                capacity = 1024L * 1024 * 1024
+                capacity = 1024L * 1024 * 1024,
+                traffic = library.traffic
             ),
             { account -> secrets.read(account)?.let { TatoBot(it) } },
             { video -> tatoMedia.poster(video) },

@@ -178,6 +178,7 @@ data class Browse(
 
     /** Reconcile membership only when returning to the wall, keeping the playing queue stable. */
     fun matchesState(card: Card): Boolean {
+        if (tag.isNotBlank() && tag.trim() !in parseTags(card.tags)) return false
         if (listId.isNotEmpty() && listId !in card.listIds) return false
         if (watched != null && watched != card.watched) return false
         return when (filter) {

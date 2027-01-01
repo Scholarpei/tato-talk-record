@@ -291,6 +291,7 @@ class Bridge(
                 val count = input.read(bytes)
                 if (count < 0) break
                 cache.received.addAndGet(count.toLong())
+                cache.traffic.record(lease.ticket.kind, count.toLong())
                 output.write(bytes, 0, count)
             }
         }

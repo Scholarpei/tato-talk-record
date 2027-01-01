@@ -12,6 +12,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.Label
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -300,10 +301,10 @@ fun CardActions(vm: LibraryViewModel, card: Card, close: () -> Unit,
     }
     val tagEditor: @Composable () -> Unit = {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            OutlinedTextField(tags, { tags = it }, Modifier.weight(1f), label = { Text("标签，用逗号分隔") })
-            TextButton(onClick = { perform(Action.TAGS, true, tags.split(',', '，').map { it.trim() }.distinct()
-                .filter { it.isNotEmpty() }.joinToString(",")) }) { Text("保存") }
+            OutlinedTextField(tags, { tags = it }, Modifier.weight(1f), singleLine = true, label = { Text("标签，用逗号分隔") })
+            TextButton(onClick = { perform(Action.TAGS, true, parseTags(tags).joinToString(",")) }) { Text("保存") }
         }
+        TagChoices(vm, tags) { tags = it }
     }
     val actionList: @Composable () -> Unit = { if (landscape) ActionGrid(actions) else actions.forEach { it() } }
     val sourceList: @Composable () -> Unit = {
@@ -400,6 +401,7 @@ fun FilterSheet(vm: LibraryViewModel, close: () -> Unit) {
         }
         OutlinedTextField(filter.tag, { filter = filter.copy(tag = it) }, Modifier.fillMaxWidth(),
             singleLine = true, label = { Text("标签") })
+        TagChoices(vm, filter.tag, single = true) { filter = filter.copy(tag = it) }
         Option(Icons.Outlined.VideoLibrary, "隐藏已失效来源", selected = filter.availableOnly) {
             filter = filter.copy(availableOnly = !filter.availableOnly)
         }
@@ -417,9 +419,7 @@ fun SettingsScreen(vm: LibraryViewModel, browse: (Browse) -> Unit, open: (String
     val stats by backgroundValue("", revision, vm.status) {
         val media = vm.app.media
         val short = vm.app.previewDir.listFiles().orEmpty().sumOf { it.length() }
-        "片段 " + media.cache.size() / 1048576 + " MiB · 动态封面 " + short / 1048576 + " MiB" +
-            "\n本次网络读取 " + media.cache.received.get() / 1048576 + " MiB · 缓存命中 " +
-            media.cache.reused.get() / 1048576 + " MiB"
+        "片段 " + media.cache.size() / 1048576 + " MiB · 动态封面 " + short / 1048576 + " MiB"
     }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 16.dp)) {
         Heading("我的")
@@ -437,7 +437,9 @@ fun SettingsScreen(vm: LibraryViewModel, browse: (Browse) -> Unit, open: (String
         Option(Icons.Outlined.History, "观看历史") { browse(Browse(Filter.HISTORY)) }
         Option(Icons.Outlined.VisibilityOff, "不感兴趣") { browse(Browse(Filter.SKIPPED)) }
         Option(Icons.Outlined.ContentCopy, "相似视频") { open("similar") }
+        Option(Icons.AutoMirrored.Outlined.Label, "标签管理") { open("tags") }
         HorizontalDivider(color = Layer)
+        TrafficStats(vm.app)
         Option(Icons.Outlined.Cached, "媒体缓存", stats) { revision++ }
         TextButton(onClick = { vm.launchTask("清理缓存") {
             withContext(Dispatchers.IO) {

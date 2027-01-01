@@ -285,7 +285,8 @@ internal class VideoDownloads(
                     }
                 }
                 else -> {
-                    val lease = bridge().lease(video, address, startupLanes = DOWNLOAD_LANES)
+                    val lease = bridge().lease(video, address, ReadTicket(kind = TrafficKind.DOWNLOAD),
+                        startupLanes = DOWNLOAD_LANES)
                     TatoDiagnostics.info(
                         "download",
                         "lease file=${key.take(8)} lanes=${lease.lanes} kind=${sourceKind(address)}"

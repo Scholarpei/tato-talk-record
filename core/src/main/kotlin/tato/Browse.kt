@@ -215,8 +215,12 @@ internal fun Sql.selectCards(query: Browse, cursor: PageKey?, count: Int, row: S
         val video = if (getBoolean(12)) original else original.copy(unavailable = true)
         val lists = getText(3)
         val listIds = if (lists == "[]") emptySet() else format.decodeFromString<Set<String>>(lists)
+        // GROUP_CONCAT combines whole member lists, which may contain overlapping tags.
+        val tags = getText(8)
+        val distinctTags = if (',' in tags) parseTags(tags).joinToString(",") else tags
         Card(video, getBoolean(1), getBoolean(2), listIds, getBoolean(4), getLong(5),
-            getBoolean(6), getInt(7), getText(8), getText(9), getBoolean(11), getText(13)) to PageKey(getLong(10), video.rowId, snapshot)
+            getBoolean(6), getInt(7), distinctTags,
+            getText(9), getBoolean(11), getText(13)) to PageKey(getLong(10), video.rowId, snapshot)
     }
     return CardPage(results.take(count).map { it.first }, if (results.size > count) results[count - 1].second else null)
 }

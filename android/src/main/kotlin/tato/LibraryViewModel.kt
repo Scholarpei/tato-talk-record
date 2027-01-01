@@ -48,6 +48,10 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     var favorites by mutableStateOf(FavoriteOverview())
     var saving by mutableStateOf<List<Card>?>(null)
     var manageLists by mutableStateOf(false)
+    var savingTags by mutableStateOf(false)
+        private set
+    var tagRevision by mutableIntStateOf(0)
+        private set
     var preview by mutableStateOf<ImportPreview?>(null)
     var incoming by mutableStateOf<Incoming?>(null)
     var indexing by mutableStateOf<IndexStatus?>(null)
@@ -445,7 +449,8 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     private fun reconcileWall() {
         if (playback != null || !wallReady) return
         val removed = cards.filterNot { query.matchesState(it) ||
-            (query.watchFilter == Filter.FRESH && it.video.rowId in retainedRows && !it.disliked) }.toSet()
+            (query.watchFilter == Filter.FRESH && it.video.rowId in retainedRows && !it.disliked &&
+                query.matchesState(it.copy(watched = false))) }.toSet()
         if (removed.isNotEmpty()) {
             cards.removeAll(removed)
             if (cards.size < 24) more()
@@ -680,6 +685,59 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
                 }
             }
         }
+    }
+
+    private fun saveTags(work: suspend () -> Unit) {
+        if (savingTags) return
+        savingTags = true
+        viewModelScope.launch {
+            try {
+                work()
+                tagRevision++
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: IllegalArgumentException) {
+                notice(failure.message ?: "请检查标签名称")
+            } catch (failure: Exception) {
+                TatoDiagnostics.error("tags", "save failed", failure)
+                notice("标签未能保存，请重试")
+            } finally {
+                savingTags = false
+            }
+        }
+    }
+
+    fun manageTag(old: String?, name: String?, done: () -> Unit) = saveTags {
+        val next = name?.trim()
+        val count = withContext(Dispatchers.IO) {
+            library.manageTag(old, next).also { if (it > 0) app.enqueueSync() }
+        }
+        if (old != null && query.tag.trim() == old) {
+            reload(query.copy(tag = next.orEmpty()), resetPosition = true)
+        } else if (old != null && count > 0) {
+            for (index in cards.indices) {
+                val card = cards[index]
+                val tags = card.tags.replaceTag(old, next)
+                if (tags != card.tags) cards[index] = card.copy(tags = tags)
+            }
+        }
+        TatoDiagnostics.info("tags", "manage create=${old == null} remove=${next == null} groups=$count")
+        done()
+    }
+
+    fun changeTags(selected: List<Card>, text: String, add: Boolean, done: () -> Unit) = saveTags {
+        val states = withContext(Dispatchers.IO) {
+            val origins = selected.associate { it.video.fileId to it.video.rowId }
+            library.changeTags(origins, text, add).also { app.enqueueSync() }
+        }
+        for (index in cards.indices) {
+            val card = cards[index]
+            states[card.groupId]?.let { cards[index] = card.copy(tags = it) }
+        }
+        reconcileWall()
+        TatoDiagnostics.info("tags", "batch add=$add rows=${selected.size} groups=${states.size}")
+        notice("已处理 ${states.size} 个内容")
+        done()
     }
 
     fun progress(event: Event) {

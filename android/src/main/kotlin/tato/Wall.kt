@@ -65,6 +65,7 @@ fun Wall(vm: LibraryViewModel, grid: LazyStaggeredGridState, saved: Boolean, cov
     var searching by remember { mutableStateOf(false) }
     var search by remember { mutableStateOf(query.text) }
     val chosen = remember { mutableStateMapOf<String, Card>() }
+    var editingTags by remember { mutableStateOf(false) }
     var active by remember { mutableStateOf(emptySet<Int>()) }
     var visibleIndices by remember { mutableStateOf(emptySet<Int>()) }
     var menuMode by remember { mutableStateOf(false) }
@@ -198,6 +199,7 @@ fun Wall(vm: LibraryViewModel, grid: LazyStaggeredGridState, saved: Boolean, cov
                 Tool(Icons.Outlined.DoneAll, "标为已看") { vm.act(chosen.values.toList(), Action.WATCH); chosen.clear() }
                 Tool(Icons.Outlined.VisibilityOff, "不感兴趣") { vm.act(chosen.values.toList(), Action.DISLIKE); chosen.clear() }
                 Tool(Icons.Outlined.BookmarkAdd, "收藏到…") { vm.saving = chosen.values.toList(); chosen.clear() }
+                Tool(Icons.AutoMirrored.Outlined.Label, "批量编辑标签") { editingTags = true }
             } else {
                 if (searching) {
                     OutlinedTextField(search, { search = it }, singleLine = true,
@@ -223,7 +225,7 @@ fun Wall(vm: LibraryViewModel, grid: LazyStaggeredGridState, saved: Boolean, cov
                         calendar = true
                     }
                 }
-                Tool(Icons.Outlined.Tune, "筛选", if (query.watched != null) Aqua else Ink) { filterSheet = true }
+                Tool(Icons.Outlined.Tune, "筛选", if (query.watched != null || query.tag.isNotBlank()) Aqua else Ink) { filterSheet = true }
                 if (saved) Tool(Icons.Outlined.CreateNewFolder, "管理收藏夹", Aqua) { vm.manageLists = true }
                 else Tool(Icons.Outlined.Add, "添加 Tato 对话", Aqua) { open("add") }
             }
@@ -233,6 +235,11 @@ fun Wall(vm: LibraryViewModel, grid: LazyStaggeredGridState, saved: Boolean, cov
             listOf(Filter.ALL, Filter.FRESH, Filter.SEEN, Filter.RESUME, Filter.HISTORY, Filter.SKIPPED)
         Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp),
             horizontalArrangement = Arrangement.spacedBy(20.dp)) {
+            if (query.tag.isNotBlank()) {
+                Text("#" + query.tag + " ×", color = Aqua, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.widthIn(max = 160.dp).clickable { vm.reload(query.copy(tag = ""), true) }
+                        .padding(vertical = 6.dp))
+            }
             filters.forEach { f ->
                     Column(Modifier.clickable { vm.reload(query.copy(filter = f, listId = "", watched = null), true) }.padding(top = 6.dp),
                     horizontalAlignment = Alignment.CenterHorizontally) {
@@ -383,6 +390,10 @@ fun Wall(vm: LibraryViewModel, grid: LazyStaggeredGridState, saved: Boolean, cov
             { sourceMenu = false; open("source") }) { sourceMenu = false; open("dedup") }
     }
     if (filterSheet) FilterSheet(vm) { filterSheet = false }
+    if (editingTags) BatchTags(vm, chosen.values.toList(), { editingTags = false }) {
+        editingTags = false
+        chosen.clear()
+    }
     if (calendar) CalendarSheet(vm) { calendar = false }
     menu?.let { current ->
         CardActions(vm, current, { menu = null }) { chosen[current.video.rowId] = current }

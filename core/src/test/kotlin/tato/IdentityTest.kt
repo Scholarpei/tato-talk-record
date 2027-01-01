@@ -193,6 +193,54 @@ class IdentityTest {
         assertEquals(left.relationEvidence(), right.relationEvidence())
     }
 
+    @Test fun tagEditsDeduplicateClustersAndPreservePerFileTagsOnSplitAndReplay() {
+        val a = video(chat = "a", message = "1", media = "a")
+        val b = video(chat = "b", message = "2", media = "b")
+        Library(":memory:").use { left ->
+            Library(":memory:").use { right ->
+                left.ingest(listOf(Item(a), Item(b)))
+                left.act(listOf(a.fileId), Action.TAGS, text = "旧,旧版")
+                left.act(listOf(b.fileId), Action.TAGS, text = "旧,其他")
+                left.relate(a.fileId, b.fileId, true)
+                left.manageTag(null, " 待选 ")
+                assertEquals(mapOf("旧" to 1, "旧版" to 1, "其他" to 1, "待选" to 0), left.tagCounts())
+                val origins = mapOf(a.fileId to a.rowId, b.fileId to b.rowId)
+                val before = left.backlog()
+                assertEquals(1, left.changeTags(origins, "待选， 待选,临时", true).size)
+                left.changeTags(origins, "待选", true)
+                assertEquals(before + 2, left.backlog())
+                left.changeTags(origins, "临时", false)
+                left.rememberView(Browse(tag = "旧"), PageKey(a.sent, a.rowId))
+                assertFailsWith<IllegalArgumentException> { left.manageTag("旧", "待选") }
+                assertEquals(1, left.manageTag("旧", "新"))
+                assertEquals("新", left.lastView().tag)
+                assertEquals(a.rowId, left.savedAnchor(left.lastView())?.id)
+                assertTrue(left.page(Browse(tag = "旧")).items.isEmpty())
+                assertEquals(1, left.page(Browse(tag = "新")).items.size)
+                left.manageTag("待选", null)
+                left.relate(a.fileId, b.fileId, false)
+                synchronize(left, right, false)
+                assertEquals("新,旧版", right.card(a.rowId)!!.tags)
+                assertEquals("新,其他", right.card(b.rowId)!!.tags)
+                assertEquals(2, right.tagCounts()["新"])
+            }
+        }
+    }
+
+    @Test fun tagManagerOnlyTouchesVisibleAccounts() {
+        val a = video(chat = "a", message = "1", media = "a")
+        val b = a.copy(account = "tato:second")
+        Library(":memory:").use { library ->
+            library.ingest(listOf(Item(a), Item(b)))
+            library.act(listOf(a.fileId, b.fileId), Action.TAGS, text = "共享名")
+            library.selectTatoAccount(a.account)
+            library.manageTag("共享名", null)
+            library.manageTag(null, "空标签")
+            library.selectTatoAccount(b.account)
+            assertEquals(mapOf("共享名" to 1), library.tagCounts())
+        }
+    }
+
     @Test fun id06FullTimelineBeforeDuringAndAfterSplitSurvivesReplay() {
         val a = video(chat = "group:a", message = "1", media = "a")
         val b = video(chat = "group:b", message = "2", media = "b").copy(width = 1920, height = 1080, size = 2000000)

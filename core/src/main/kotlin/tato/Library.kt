@@ -9,6 +9,7 @@ import java.time.ZoneId
 class Library(private val path: String) : AutoCloseable {
     internal val db = Sql(path)
     internal val syncLock = Any()
+    val traffic = TrafficMeter()
     val device: String = db.setting("device") ?: newId().also { db.save("device", it) }
 
     @Synchronized
@@ -532,16 +533,28 @@ class Library(private val path: String) : AutoCloseable {
     ): Map<String, String> = db.transaction {
         require(action !in setOf(Action.PROGRESS, Action.MERGE, Action.SEPARATE, Action.UNDO_DISLIKE))
         val targets = files.distinctBy(db::clusterOf).flatMap(db::members)
+        writeActions(targets, action, value, origins) { text }
+    }
+
+    private fun writeActions(
+        targets: Collection<String>, action: Action, value: Boolean, origins: Map<String, String>,
+        text: (String) -> String
+    ): Map<String, String> {
         val batch = newId()
         val time = System.currentTimeMillis()
         val ids = targets.associateWith { file ->
-            val event = Event(action, file, time, currentEpoch(file), value, text,
+            val event = Event(action, file, time, currentEpoch(file), value, text(file),
                 origin = origins[file] ?: representative(file)?.rowId.orEmpty(), batch = batch)
             val id = add("event", format.encodeToString(event), file)
             id
         }
         targets.forEach(db::refreshFile)
-        ids
+        return ids
+    }
+
+    // Called inside the tag edit transaction. Preserve each member's other tags across splits.
+    internal fun writeTags(changes: Map<String, String>, origins: Map<String, String>) {
+        writeActions(changes.keys, Action.TAGS, true, origins, changes::getValue)
     }
 
     @Synchronized

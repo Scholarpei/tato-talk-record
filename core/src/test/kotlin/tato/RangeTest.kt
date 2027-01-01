@@ -146,6 +146,7 @@ class RangeTest {
             assertEquals(SAMPLE, media.sample(clip, online = true).single().type)
             assertEquals(listOf(0L, 5L, 10L, 15L, 21L), offsets)
             assertEquals(1_291_432L, cache.received.get())
+            assertEquals(1_291_432L, cache.traffic.snapshot().getValue(TrafficKind.SIMILARITY))
             offsets.clear()
             val full = media.sample(tiny, online = true)
             assertEquals(listOf(0L), offsets)
@@ -236,9 +237,59 @@ class RangeTest {
             assertEquals(2, server.requestCount)
             assertEquals(21, cache.read(video, url, length - 1).bytes.size)
             assertEquals(2, server.requestCount)
+            assertEquals(BLOCK + 21L, cache.traffic.snapshot().values.sum())
             assertFailsWith<IOException> { cache.read(video, url, BLOCK.toLong(), ReadTicket(0)) }
         } finally {
             pool.shutdownNow()
+        }
+    }
+
+    @Test fun playbackPosterAndPreviewCountOnlyTheOriginalReader() {
+        Library(":memory:").use { library ->
+            val media = MediaAccess(library, cache, { null })
+            val poster = media.previewTicket(true, kind = TrafficKind.POSTER)
+            val preview = media.previewTicket(true)
+            val url = mediaUrl("/clip")
+            cache.read(video, url, length - 1, poster)
+            cache.read(video, url, length - 1, preview)
+            cache.read(video, url, 0, preview)
+            cache.read(video, url, BLOCK.toLong())
+            val totals = cache.traffic.snapshot()
+            assertEquals(21L, totals.getValue(TrafficKind.POSTER))
+            assertEquals(BLOCK.toLong(), totals.getValue(TrafficKind.PREVIEW))
+            assertEquals(BLOCK.toLong(), totals.getValue(TrafficKind.PLAYBACK))
+            assertEquals(21L, cache.traffic.cacheHits.get())
+            assertEquals(cache.received.get(), totals.values.sum())
+            media.finishPreview(poster)
+            media.finishPreview(preview)
+        }
+    }
+
+    @Test fun nextVideoPrefetchChargesItsOwnTransferAndPlaybackReusesIt() {
+        val clip = video.copy(account = "tato:scope", mediaId = "doc")
+        Library(":memory:").use { library ->
+            library.ingest(listOf(Item(clip)))
+            val started = CountDownLatch(1)
+            MediaAccess(library, cache, { null }, personalSource = { "tato:doc" },
+                personalReader = { _, _, amount, _ -> started.countDown(); ByteArray(amount) }).use { media ->
+                media.preload(listOf(clip), listOf(Preload(1, 1000, BLOCK)))
+                assertTrue(started.await(3, TimeUnit.SECONDS))
+                cache.readDirect(clip, "tato:doc", 0) { _, _, _ -> error("重复下载") }
+                val totals = cache.traffic.snapshot()
+                assertEquals(BLOCK.toLong(), totals.getValue(TrafficKind.PREFETCH))
+                assertEquals(0L, totals.getValue(TrafficKind.PLAYBACK))
+            }
+        }
+    }
+
+    @Test fun syncCountsActualRequestAndResponsePayloads() {
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest) = MockResponse().setBody("成功")
+        }
+        Library(":memory:").use { library ->
+            val client = SyncClient(library, Pairing(mediaUrl("/"), "token", newLibraryKey(), "gen", true))
+            client.backup()
+            assertEquals(8L, library.traffic.snapshot().getValue(TrafficKind.SYNC))
         }
     }
 

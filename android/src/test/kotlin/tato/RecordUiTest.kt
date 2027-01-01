@@ -288,6 +288,84 @@ class RecordUiTest {
     }
 
     @Test
+    fun batchTagsManagerAndFilterShareTheSameContents() {
+        loadCatalog()
+        visible("海岸").performTouchInput { longClick() }
+        choose("多选")
+        visible("海岸转载").performTouchInput { click() }
+        visible("森林").performTouchInput { click() }
+        visible("已选 2 个内容")
+        ui.onNodeWithContentDescription("批量编辑标签").performClick()
+        ui.onNode(hasSetTextAction()).performTextInput("风景，风景")
+        choose("批量添加")
+        ui.waitUntil(5_000) { app.library.tagCounts()["风景"] == 2 }
+        visible("我的").performClick()
+        choose("标签管理")
+        visible("2 个内容")
+        ui.onNodeWithContentDescription("重命名标签 风景").performSemanticsAction(SemanticsActions.OnClick)
+        ui.onNode(hasSetTextAction()).performTextReplacement("自然")
+        choose("保存名称")
+        ui.waitUntil(5_000) { ui.onNodeWithContentDescription("重命名标签 自然").isDisplayed() }
+        visible("自然").performSemanticsAction(SemanticsActions.OnClick)
+        ui.waitUntil(5_000) { model.query.tag == "自然" && model.cards.all { it.tags == "自然" } }
+        visible("森林")
+        visible("我的").performClick()
+        choose("标签管理")
+        visible("自然")
+        ui.onNodeWithContentDescription("移除标签 自然").performSemanticsAction(SemanticsActions.OnClick)
+        visible("确认移除").performSemanticsAction(SemanticsActions.OnClick)
+        ui.waitUntil(5_000) { model.query.tag.isEmpty() && app.library.tagCounts().isEmpty() }
+    }
+
+    @Test
+    @Config(qualifiers = "w360dp-h740dp")
+    fun createdTagIsSelectableAndBatchRemovalReconcilesTheFilteredWall() {
+        loadCatalog()
+        visible("我的").performClick()
+        choose("标签管理")
+        ui.onNode(hasSetTextAction()).performTextInput("旅行")
+        ui.waitUntil(5_000) { ui.onNode(hasText("创建标签") and isEnabled()).isDisplayed() }
+        choose("创建标签")
+        visible("0 个内容")
+        ui.onNode(SemanticsMatcher.keyIsDefined(SemanticsActions.Dismiss))
+            .performSemanticsAction(SemanticsActions.Dismiss)
+        ui.waitUntil(5_000) { !ui.onNodeWithText("创建标签").isDisplayed() }
+        visible("视频库").performClick()
+        visible("海岸").performTouchInput { longClick() }
+        visible("旅行").performSemanticsAction(SemanticsActions.OnClick)
+        choose("保存")
+        ui.waitUntil(5_000) { app.library.tagCounts()["旅行"] == 1 }
+        ui.onNodeWithContentDescription("筛选").performClick()
+        visible("旅行").performSemanticsAction(SemanticsActions.OnClick)
+        choose("应用筛选")
+        ui.waitUntil(5_000) { model.query.tag == "旅行" && model.cards.size == 2 }
+        visible("海岸").performTouchInput { longClick() }
+        choose("多选")
+        ui.onNodeWithContentDescription("批量编辑标签").performClick()
+        visible("旅行").performSemanticsAction(SemanticsActions.OnClick)
+        choose("批量移除")
+        visible("没有匹配的视频")
+        assertEquals(0, app.library.tagCounts()["旅行"])
+    }
+
+    @Test
+    fun trafficPanelShowsSeparateCategoriesAndCacheHits() {
+        app.library.traffic.record(TrafficKind.POSTER, 123)
+        app.library.traffic.cacheHits.addAndGet(456)
+        visible("我的").performClick()
+        choose("流量统计")
+        visible("正式播放")
+        visible("后续视频预取")
+        visible("静态封面")
+        visible("动态预览")
+        visible("相似检查")
+        visible("同步")
+        visible("缓存命中")
+        visible("456 B")
+        assertEquals(2, ui.onAllNodesWithText("123 B").fetchSemanticsNodes().size)
+    }
+
+    @Test
     fun longPressMarksAllCopiesWatched() {
         loadCatalog()
         visible("海岸").performTouchInput { longClick() }

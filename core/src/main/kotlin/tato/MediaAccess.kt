@@ -73,8 +73,9 @@ class MediaAccess(
         return null
     }
 
-    fun previewTicket(online: Boolean, networkBudget: Long = 2L * 1024 * 1024): ReadTicket {
-        val ticket = ReadTicket(if (online) networkBudget else 0)
+    fun previewTicket(online: Boolean, networkBudget: Long = 2L * 1024 * 1024,
+                      kind: TrafficKind = TrafficKind.PREVIEW): ReadTicket {
+        val ticket = ReadTicket(if (online) networkBudget else 0, kind)
         activePreviews.add(ticket)
         return ticket
     }
@@ -90,7 +91,7 @@ class MediaAccess(
         canContinue: () -> Boolean = { true }
     ): List<Fingerprint> {
         if (!online || video.unavailable) return cache.collectFingerprints(video, SAMPLE, canContinue, null)
-        val ticket = ReadTicket(5L * BLOCK)
+        val ticket = ReadTicket(5L * BLOCK, TrafficKind.SIMILARITY)
         onTicket?.invoke(ticket)
         activePreviews.add(ticket)
         try {
@@ -134,7 +135,7 @@ class MediaAccess(
         for ((file, request) in requested) {
             if (file in tasks) continue
             val (spec, video) = request
-            val ticket = ReadTicket(maxOf(BLOCK, spec.byteLimit).toLong())
+            val ticket = ReadTicket(maxOf(BLOCK, spec.byteLimit).toLong(), TrafficKind.PREFETCH)
             tasks[file] = ticket to prefetch.submit {
                 try {
                     val (target, url) = locate(video) ?: return@submit
