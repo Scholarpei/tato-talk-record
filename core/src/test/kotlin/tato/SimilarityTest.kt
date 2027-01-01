@@ -65,6 +65,29 @@ class SimilarityTest {
         assertContains(match.reason, "大小、时长也一致")
     }
 
+    @Test fun centerCropIsSymmetricAndDoesNotMergeOrMatchLongerCompilations() {
+        for (delta in listOf(-200L, 200L)) Library(":memory:").use { db ->
+            val base = Video("source", "A", "A", "1", 5000, size = 10000, duration = 19000)
+            val crop = base.copy(message = "2", size = 9000, duration = base.duration + delta)
+            val collection = base.copy(message = "3", size = 22000, duration = 41000)
+            val mixed = base.copy(message = "4", size = 11000)
+            db.ingest(listOf(base, crop, collection, mixed).map { Item(it) })
+            val full = "0:000000000000aaaa|2:ffffffffffff5555"
+            val center = "0:ffffffffffff5555|2:000000000000aaaa"
+            db.storeFingerprints(listOf(
+                Fingerprint(base.fileId, "frames-v2", full),
+                Fingerprint(base.fileId, "frames-center-v1", center),
+                Fingerprint(crop.fileId, "frames-v2", center),
+                Fingerprint(collection.fileId, "frames-v2", full),
+                Fingerprint(mixed.fileId, "frames-v2", "0:000000000000aaaa|2:000000000000aaaa")
+            ))
+            val candidate = db.candidates().single()
+            assertEquals(setOf(base.fileId, crop.fileId), setOf(candidate.first.fileId, candidate.second.fileId))
+            assertContains(candidate.reason, "中心裁剪")
+            assertFalse(candidate.combined)
+        }
+    }
+
     @Test fun visualComparisonExcludesBlankFrames() {
         assertNull(visualHash(IntArray(72)))
         assertNotNull(visualHash(IntArray(72) { if (it % 2 == 0) 0 else 0xffffff }))

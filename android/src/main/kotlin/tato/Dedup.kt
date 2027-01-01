@@ -267,13 +267,12 @@ class DedupController(
                     for (work in queue) {
                         currentCoroutineContext().ensureActive()
                         if (cancelled) break
-                        // Claim the file before the first suspension so no other
-                        // worker can pick it as a peer target in the meantime.
-                        hold(work.fileId)
-                        while (runningWorkers >= effectiveLanes && !cancelled) {
-                            delay(300)
-                            currentCoroutineContext().ensureActive()
+                        // A peer may already be reading this queued file. Let its proof
+                        // become visible before taking ownership of the primary work.
+                        while (runningWorkers >= effectiveLanes || work.fileId in inFlight) {
+                            delay(if (runningWorkers >= effectiveLanes) 300 else 20)
                         }
+                        hold(work.fileId)
                         runningWorkers++
                         try {
                             waitForResume()
@@ -346,6 +345,9 @@ class DedupController(
             if (targetsMs > 150) TatoDiagnostics.info("dedup", "targets file=${video.fileId.take(8)} ms=$targetsMs")
             if (targets.isEmpty()) break
             for (target in targets) {
+                // Earlier reads and flushes suspend, so this snapshot can be stale.
+                if (target.fileId in sampledThisRun ||
+                    (target.fileId != video.fileId && target.fileId in inFlight)) continue
                 attempted += target.fileId
                 hold(target.fileId)
                 val result = try {

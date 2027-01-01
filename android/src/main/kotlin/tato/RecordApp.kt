@@ -68,7 +68,7 @@ class DeviceSecrets(context: Context) {
     }
 }
 
-class RecordApp : Application(), ImageLoaderFactory {
+open class RecordApp : Application(), ImageLoaderFactory {
     override fun newImageLoader() = ImageLoader.Builder(this)
         .okHttpClient { okhttp3.OkHttpClient.Builder().eventListener(library.traffic.listener(TrafficKind.POSTER)).build() }
         .build()
@@ -82,7 +82,7 @@ class RecordApp : Application(), ImageLoaderFactory {
     val secrets by lazy { DeviceSecrets(this) }
     val tatoMedia by lazy { TatoPersonalMedia(this) }
     internal val previewQueue by lazy { PreviewWorkQueue() }
-    val media by lazy {
+    open val media by lazy {
         MediaAccess(
             library,
             RangeCache(
@@ -99,7 +99,7 @@ class RecordApp : Application(), ImageLoaderFactory {
             onPrioritizePlayback = { previewQueue.cancelAll() }
         }
     }
-    val bridge by lazy {
+    open val bridge by lazy {
         Bridge(media.cache) { video, _, offset, amount, ticket ->
             tatoMedia.readBlock(video, offset, amount, ticket)
         }.apply {
@@ -122,7 +122,7 @@ class RecordApp : Application(), ImageLoaderFactory {
     fun tatoAuthorized(): Boolean = library.setting("tatoSource") == "1" &&
         File(noBackupFilesDir, "tato-source/authkey.bin").length() == 256L
 
-    fun pairing(): Pairing? = secrets.read("sync")?.let { format.decodeFromString(it) }
+    open fun pairing(): Pairing? = secrets.read("sync")?.let { format.decodeFromString(it) }
 
     fun connect(pairing: Pairing) {
         secrets.save("sync", format.encodeToString(pairing))

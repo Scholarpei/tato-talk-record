@@ -67,11 +67,12 @@ fun Wall(vm: LibraryViewModel, grid: LazyStaggeredGridState, saved: Boolean, cov
     val chosen = remember { mutableStateMapOf<String, Card>() }
     var editingTags by remember { mutableStateOf(false) }
     var active by remember { mutableStateOf(emptySet<Int>()) }
-    var visibleIndices by remember { mutableStateOf(emptySet<Int>()) }
+    var visibleRows by remember { mutableStateOf(emptySet<String>()) }
     var menuMode by remember { mutableStateOf(false) }
     val inFront = !covered && chosen.isEmpty() && menu == null && !filterSheet && !sourceMenu &&
         vm.saving == null && !vm.manageLists && !calendar
     val isScrolling = grid.isScrollInProgress
+    val previewClock = rememberPreviewClock(inFront && !isScrolling && active.isNotEmpty() && vm.playback == null)
     val owner = LocalLifecycleOwner.current
     val first by remember(grid) { derivedStateOf { grid.firstVisibleItemIndex } }
     val latestGrid by rememberUpdatedState(grid)
@@ -122,14 +123,14 @@ fun Wall(vm: LibraryViewModel, grid: LazyStaggeredGridState, saved: Boolean, cov
             val center = (layout.viewportStartOffset + layout.viewportEndOffset) / 2
             val ordered = layout.visibleItemsInfo.sortedBy { abs(it.offset.y + it.size.height / 2 - center) }
                 .mapNotNull { item -> (item.key as? String) }
-            Triple(ordered, grid.isScrollInProgress, layout.visibleItemsInfo.map { it.index })
-        }.distinctUntilChanged().collect { (rowIds, scrollingNow, indices) ->
+            ordered to grid.isScrollInProgress
+        }.distinctUntilChanged().collect { (rowIds, scrollingNow) ->
             vm.visibleWallRows(rowIds)
             val windowReady = inFront && !scrollingNow && vm.playback == null
             // Always report the real visible keys, even mid-scroll, so visible work is queued now
             // and starts as soon as the scroll settles instead of being treated as off-screen.
             vm.app.previewQueue.updateWindow(rowIds, windowReady)
-            visibleIndices = if (windowReady) indices.toSet() else emptySet()
+            visibleRows = if (windowReady) rowIds.toSet() else emptySet()
         }
     }
     LaunchedEffect(grid) {
@@ -161,11 +162,7 @@ fun Wall(vm: LibraryViewModel, grid: LazyStaggeredGridState, saved: Boolean, cov
         }
         val motionKeys = visible.filter { it.index in activeIndices }.mapNotNull { it.key as? String }
         vm.app.previewQueue.updateWindow(allKeys, vm.playback == null, motionKeys)
-        active = when (vm.mode) {
-            ViewMode.SMART -> visible.take(vm.dynamicPreviewCount).map { it.index }.toSet()
-            ViewMode.MOTION -> visible.map { it.index }.toSet()
-            ViewMode.OFF -> emptySet()
-        }
+        active = activeIndices.toSet()
         info.visibleItemsInfo.maxOfOrNull { it.index }?.let { vm.prefetchPosters(it + 1) }
     }
     // Finish the current comparison across scroll events. Keep only the newest
@@ -174,6 +171,7 @@ fun Wall(vm: LibraryViewModel, grid: LazyStaggeredGridState, saved: Boolean, cov
         if (!inFront) return@LaunchedEffect
         owner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             snapshotFlow {
+                if (grid.isScrollInProgress) return@snapshotFlow emptyList<Video>()
                 val visible = grid.layoutInfo.visibleItemsInfo.map { it.index }
                 val next = (visible.maxOrNull() ?: -1) + 1
                 if (!vm.wallReady || next == 0) emptyList()
@@ -368,9 +366,9 @@ fun Wall(vm: LibraryViewModel, grid: LazyStaggeredGridState, saved: Boolean, cov
             ) {
                 itemsIndexed(cards, key = { _, c -> c.video.rowId }) { index, card ->
                     val selected = card.video.rowId in chosen
-                    val laidOutVisible = index in visibleIndices || index in grid.layoutInfo.visibleItemsInfo.map { it.index }
-                    VideoCard(vm, card, inFront && index in active && !isScrolling,
-                        vm.mode == ViewMode.SMART && index in active, selected, inFront && laidOutVisible,
+                    val animate = inFront && !isScrolling && index in active && card.video.rowId in visibleRows
+                    VideoCard(vm, card, animate, vm.mode == ViewMode.SMART && index in active, selected,
+                        animate && vm.mode == ViewMode.MOTION && active.size > 12, previewClock,
                         Modifier.combinedClickable(
                             onClick = {
                                 if (chosen.isNotEmpty()) {
@@ -402,7 +400,7 @@ fun Wall(vm: LibraryViewModel, grid: LazyStaggeredGridState, saved: Boolean, cov
 
 @Composable
 private fun VideoCard(vm: LibraryViewModel, card: Card, animate: Boolean, previewTarget: Boolean, selected: Boolean,
-                      visible: Boolean, modifier: Modifier, sources: () -> Unit) {
+                      denseMotion: Boolean, previewClock: State<Int>, modifier: Modifier, sources: () -> Unit) {
     val video = card.video
     val poster by backgroundValue<Any?>(null, video, vm.botAccount, vm.refreshId) {
         val address = runCatching { vm.app.media.address(video, true) }.getOrNull()
@@ -413,13 +411,15 @@ private fun VideoCard(vm: LibraryViewModel, card: Card, animate: Boolean, previe
         }
     }
     var highQualityPoster by remember(video.rowId, video.fileId, video.version) { mutableStateOf<java.io.File?>(null) }
-    LaunchedEffect(video.rowId, video.fileId, video.version, poster, vm.refreshId, vm.app.metered, vm.previewNetwork) {
+    LaunchedEffect(video.rowId, video.fileId, video.version, poster, vm.refreshId, vm.previewNetwork) {
         if (!video.account.isTatoAccount) return@LaunchedEffect
         vm.app.tatoMedia.cachedHighQualityPoster(video)?.let { frame ->
             highQualityPoster = java.io.File(frame.path)
             return@LaunchedEffect
         }
-        if (vm.app.metered && vm.previewNetwork != "all" && !vm.app.media.cache.covers(video)) {
+        if (vm.previewNetwork != "all" && withContext(Dispatchers.IO) {
+                vm.app.metered && !vm.app.media.cache.covers(video)
+            }) {
             return@LaunchedEffect
         }
         // poster() resolves on Dispatchers.IO. Wait briefly for the real thumbnail instead of
@@ -457,7 +457,7 @@ private fun VideoCard(vm: LibraryViewModel, card: Card, animate: Boolean, previe
             Text(video.caption.ifBlank { video.fileName.ifBlank { video.chatName } }, color = Ink, fontSize = 11.sp,
                 maxLines = 2, lineHeight = 14.sp, overflow = TextOverflow.Ellipsis)
         }
-        if (card.playable) LoopPreview(vm, video, animate, visible)
+        if (card.playable && animate) LoopPreview(vm, video, denseMotion, previewClock)
         Box(Modifier.fillMaxSize().background(Brush.verticalGradient(
             listOf(Color.Black.copy(alpha = .30f), Color.Transparent, Color.Black.copy(alpha = .70f)))))
         if (vm.query.text.isNotBlank()) {

@@ -2,7 +2,7 @@
 param(
     [ValidateSet('Launch', 'Instrument', 'StartLog', 'StopLog', 'Tail', 'Status', 'PullDiagnostics')]
     [string] $Action = 'Launch',
-    [ValidateSet('index', 'history', 'offline', 'resume', 'play', 'seek', 'preview', 'album', 'cleanup', 'download', 'seed', 'signedOut', 'relogin', 'replay')]
+    [ValidateSet('catalogBench', 'mediaBench', 'index', 'history', 'offline', 'resume', 'play', 'seek', 'preview', 'album', 'cleanup', 'download', 'seed', 'signedOut', 'relogin', 'replay')]
     [string] $Mode = 'history',
     [string] $Group,
     [string] $Serial,
@@ -274,6 +274,12 @@ try {
     Install-AndroidApk $adb $device $apk.FullName "$session/install-app.txt" | Out-File -LiteralPath "$session/install-app.txt.result" -Encoding utf8
     Install-AndroidApk $adb $device $testApk.FullName "$session/install-test.txt" | Out-File -LiteralPath "$session/install-test.txt.result" -Encoding utf8
 
+    if ($Mode -in 'catalogBench', 'mediaBench') {
+        $fixtures = "$repoRoot/.work/device-media"
+        if (!(Test-Path "$fixtures/movie.mp4")) { throw 'Run python -X utf8 tools/device-media.py first.' }
+        Invoke-Checked $adb @('-s', $device, 'push', $fixtures, '/data/local/tmp/') | Out-Null
+        Invoke-Checked $adb @('-s', $device, 'shell', 'run-as', $packageName, 'cp', '-R', '/data/local/tmp/device-media', 'cache/') | Out-Null
+    }
     $instrumentArgs = @('-s', $device, 'shell', 'am', 'instrument', '-w', '-r', '-e', 'mode', $Mode)
     if ($Group) {
         # adb shell joins its arguments into one device-side shell command, so a
@@ -308,6 +314,10 @@ for (`$i = 0; `$i -lt 60; `$i++) {
         $_
     }
     $instrumentExit = $LASTEXITCODE
+    if ($Mode -in 'catalogBench', 'mediaBench') {
+        & $adb -s $device shell run-as $packageName cat cache/device-bench/metrics.txt |
+            Tee-Object -FilePath "$session/metrics.txt"
+    }
     $instrumentOutput | Tee-Object -FilePath "$session/instrumentation.txt"
     if ($Mode -ne 'index') { Save-Snapshot $session $device $adb }
     $instrumentFailure = @($instrumentOutput | Where-Object {

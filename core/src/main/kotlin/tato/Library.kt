@@ -450,6 +450,11 @@ class Library(private val path: String) : AutoCloseable {
     ).isNullOrEmpty()
 
     @Synchronized
+    fun hasCenterFrames(file: String) = db.number(
+        "SELECT 1 FROM fingerprints WHERE file=? AND type='frames-center-v1'", db.canonical(file)
+    ) == 1L
+
+    @Synchronized
     fun hasSample(file: String) = db.number(
         "SELECT 1 FROM fingerprints WHERE file=? AND type=? AND value<>''", db.canonical(file), SAMPLE
     ) == 1L

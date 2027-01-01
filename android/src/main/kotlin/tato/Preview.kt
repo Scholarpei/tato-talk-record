@@ -3,6 +3,7 @@ package tato
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
+import android.graphics.Paint
 import android.graphics.Rect
 import android.media.MediaMetadataRetriever
 import android.net.Uri
@@ -21,8 +22,7 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 
-// Six samples still cover the whole clip while keeping a long video from occupying one of the
-// two wall decoders for tens of seconds before the first visible animation can be shown.
+// Six samples from the opening keep a long clip from monopolizing a wall decoder.
 private const val FRAMES = 6
 private const val PREVIEW_VERSION = "v6"
 private const val INTERVAL_MS = 150
@@ -33,8 +33,9 @@ private const val MOTION_PREVIEW_BUDGET = 6L * 1024 * 1024
 internal const val WALL_DECODERS = 2
 internal val previewDecoders = Semaphore(WALL_DECODERS)
 private val generating = mutableSetOf<String>()
+private val diskDecodes = Semaphore(2)
 
-private class Filmstrip(
+internal class Filmstrip(
     val bitmap: Bitmap,
     val width: Int,
     val height: Int,
@@ -45,24 +46,36 @@ private class Filmstrip(
 /** Awaiting static covers take priority over the remaining motion frames. */
 private class PosterPriorityYield : Exception()
 
-/** A short filmstrip lets the visible wall animate without one live player per tile. */
 @Composable
-fun LoopPreview(vm: LibraryViewModel, video: Video, animate: Boolean, visible: Boolean) {
+internal fun rememberPreviewClock(active: Boolean): State<Int> {
+    val owner = LocalLifecycleOwner.current
+    val tick = remember { mutableIntStateOf(0) }
+    LaunchedEffect(owner, active) {
+        if (!active) return@LaunchedEffect
+        owner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            while (isActive) {
+                delay(INTERVAL_MS.toLong())
+                tick.intValue = (tick.intValue + 1) % FRAMES
+            }
+        }
+    }
+    return tick
+}
+
+/** All tiles invalidate in one draw pass but start at their own first frame. */
+@Composable
+internal fun LoopPreview(vm: LibraryViewModel, video: Video, denseMotion: Boolean, clock: State<Int>) {
     val app = vm.app
     var strip by remember(video.fileId, video.version) { mutableStateOf<Bitmap?>(null) }
     var yieldedOnce by remember(video.rowId, video.fileId) { mutableStateOf(false) }
-    var frame by remember(video.fileId, video.version) { mutableIntStateOf(0) }
+    var startTick by remember(video.fileId, video.version) { mutableIntStateOf(0) }
     val owner = LocalLifecycleOwner.current
-    LaunchedEffect(animate, video.fileId, video.version, vm.previewNetwork, owner, visible, yieldedOnce) {
-        if (!animate || yieldedOnce) {
+    LaunchedEffect(video.fileId, video.version, vm.previewNetwork, owner, denseMotion, yieldedOnce) {
+        if (yieldedOnce) {
             strip = null
-            frame = 0
             return@LaunchedEffect
         }
         owner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
-            val online = vm.previewNetwork != "cache" &&
-                (vm.mode == ViewMode.SMART || vm.previewNetwork == "all" ||
-                    (vm.previewNetwork == "wifi" && !app.metered))
             var coverHash = false
             var yieldedFlag = false
             val made = withContext(Dispatchers.IO) {
@@ -71,7 +84,16 @@ fun LoopPreview(vm: LibraryViewModel, video: Video, animate: Boolean, visible: B
                 val target = File(app.previewDir, PREVIEW_VERSION + "-" + video.fileId + "-" + video.width + "x" + video.height + ".jpg")
                 if (target.isFile) {
                     target.setLastModified(System.currentTimeMillis())
-                    BitmapFactory.decodeFile(target.path)?.let { bitmap ->
+                    val cached = diskDecodes.withPermit {
+                        BitmapFactory.decodeFile(target.path, BitmapFactory.Options().apply {
+                            inPreferredConfig = Bitmap.Config.RGB_565
+                            inSampleSize = if (denseMotion) 2 else 1
+                        })
+                    }
+                    cached?.let { bitmap ->
+                        if (!app.library.hasCenterFrames(video.fileId)) {
+                            storeVisualFrames(app.library, video, bitmap)
+                        }
                         return@withContext Filmstrip(
                             bitmap,
                             video.width.takeIf { it > 0 } ?: bitmap.width,
@@ -81,8 +103,9 @@ fun LoopPreview(vm: LibraryViewModel, video: Video, animate: Boolean, visible: B
                     }
                     target.delete()
                 }
-                // Only generate for cards that are currently on screen and in front of overlays.
-                if (!visible) return@withContext null
+                val online = vm.previewNetwork != "cache" &&
+                    (vm.mode == ViewMode.SMART || vm.previewNetwork == "all" ||
+                        (vm.previewNetwork == "wifi" && !app.metered))
                 val local = app.media.cache.covers(video)
                 val contentUri = app.library.item(video.rowId)?.url?.startsWith("content:") == true
                 if (!online && !local && !contentUri) {
@@ -106,10 +129,10 @@ fun LoopPreview(vm: LibraryViewModel, video: Video, animate: Boolean, visible: B
                         var madeStrip: Filmstrip? = null
                         try {
                             token.throwIfCancelled()
-        val budget = if (vm.mode == ViewMode.SMART) SMART_PREVIEW_BUDGET else MOTION_PREVIEW_BUDGET
+                            val budget = if (vm.mode == ViewMode.SMART) SMART_PREVIEW_BUDGET else MOTION_PREVIEW_BUDGET
                             val ticket = app.media.previewTicket(online, budget)
                             try {
-                                madeStrip = makeStrip(app, video, target, ticket, token)
+                                madeStrip = makeStrip(app, video, target, ticket, token, denseMotion)
                                 val size = madeStrip?.let { " size=${it.bitmap.width}x${it.bitmap.height / FRAMES}" }.orEmpty()
                                 val blocks = madeStrip?.blocks ?: 0
                                 TatoDiagnostics.info("preview", "filmstrip ${if (madeStrip == null) "failed" else "ready"} " +
@@ -143,31 +166,64 @@ fun LoopPreview(vm: LibraryViewModel, video: Video, animate: Boolean, visible: B
                     }
                 }
             }
-            strip = made?.bitmap
-            if (yieldedFlag) yieldedOnce = true
-            if (coverHash) vm.fingerprint(video)
-            made?.let { vm.observeMedia(video, it.width, it.height, it.duration) }
-            if (strip != null) while (isActive) {
-                delay(INTERVAL_MS.toLong())
-                frame = (frame + 1) % FRAMES
+            try {
+                startTick = clock.value
+                strip = made?.bitmap
+                if (yieldedFlag) yieldedOnce = true
+                if (coverHash) vm.fingerprint(video)
+                made?.let { vm.observeMedia(video, it.width, it.height, it.duration) }
+                if (strip != null) awaitCancellation()
+            } finally {
+                strip = null
             }
         }
     }
     val sheet = strip ?: return
-    val tileHeight = sheet.height / FRAMES
     val image = remember(sheet) { sheet.asImageBitmap() }
     FrameCanvas(Modifier.fillMaxSize()) {
-        drawImage(image, srcOffset = IntOffset(0, frame * tileHeight), srcSize = IntSize(sheet.width, tileHeight),
+        val frame = (clock.value - startTick + FRAMES) % FRAMES
+        val top = frame * sheet.height / FRAMES
+        val bottom = (frame + 1) * sheet.height / FRAMES
+        drawImage(image, srcOffset = IntOffset(0, top), srcSize = IntSize(sheet.width, bottom - top),
             dstSize = IntSize(size.width.toInt(), size.height.toInt()))
     }
 }
 
-private suspend fun makeStrip(
+// Derive both signatures from the same decoded frames. An existing JPEG can be
+// upgraded on first use even if its source is offline or no longer available.
+private fun storeVisualFrames(library: Library, video: Video, sheet: Bitmap) {
+    val tiny = Bitmap.createBitmap(9, 8, Bitmap.Config.ARGB_8888)
+    val canvas = Canvas(tiny)
+    val pixels = IntArray(72)
+    val paint = Paint(Paint.FILTER_BITMAP_FLAG)
+    val destination = Rect(0, 0, 9, 8)
+    fun signature(type: String, center: Boolean): Fingerprint? {
+        val hashes = mutableListOf<String>()
+        for (index in 0 until FRAMES step 2) {
+            val rect = Rect(0, index * sheet.height / FRAMES, sheet.width, (index + 1) * sheet.height / FRAMES)
+            if (center) rect.inset(rect.width() / 20, rect.height() / 20)
+            canvas.drawBitmap(sheet, rect, destination, paint)
+            tiny.getPixels(pixels, 0, 9, 0, 0, 9, 8)
+            visualHash(pixels)?.let { hashes.add("$index:$it") }
+        }
+        if (hashes.size < 2) return null
+        return Fingerprint(video.fileId, type, hashes.joinToString("|"), video.rowId, video.size)
+    }
+    try {
+        val full = signature("frames-v2", false) ?: return
+        library.storeFingerprints(listOfNotNull(full, signature("frames-center-v1", true)))
+    } finally {
+        tiny.recycle()
+    }
+}
+
+internal suspend fun makeStrip(
     app: RecordApp,
     video: Video,
     file: File,
     ticket: ReadTicket,
-    token: PreviewCancelToken
+    token: PreviewCancelToken,
+    denseMotion: Boolean = false
 ): Filmstrip? {
     val (source, url) = app.media.locate(video) ?: return null
     token.throwIfCancelled()
@@ -215,7 +271,6 @@ private suspend fun makeStrip(
         val (width, height) = previewDimensions(ratio)
         val sheet = Bitmap.createBitmap(width, height * FRAMES, Bitmap.Config.RGB_565)
         val canvas = Canvas(sheet)
-        val hashes = mutableListOf<String>()
         for (index in 0 until FRAMES) {
             token.throwIfCancelled()
             currentCoroutineContext().ensureActive()
@@ -229,19 +284,10 @@ private suspend fun makeStrip(
                     return null
                 }
             canvas.drawBitmap(bitmap, null, Rect(0, index * height, width, (index + 1) * height), null)
-            if (index == 2) {
-                val tiny = Bitmap.createScaledBitmap(bitmap, 9, 8, true)
-                val pixels = IntArray(72)
-                tiny.getPixels(pixels, 0, 9, 0, 0, 9, 8)
-                visualHash(pixels)?.let { hashes.add(index.toString() + ":" + it) }
-                if (tiny !== bitmap) tiny.recycle()
-            }
             bitmap.recycle()
         }
         token.throwIfCancelled()
-        if (hashes.size >= 2) app.library.storeFingerprints(
-            listOf(Fingerprint(source.fileId, "frames-v2", hashes.joinToString("|"), source.rowId, source.size))
-        )
+        storeVisualFrames(app.library, source, sheet)
         temp.outputStream().buffered().use { sheet.compress(Bitmap.CompressFormat.JPEG, 85, it) }
         token.throwIfCancelled()
         if (!temp.renameTo(file)) {
@@ -250,7 +296,13 @@ private suspend fun makeStrip(
         }
         trimPreviews(app.previewDir)
         val blocks = rangeSource?.stats()?.blocksFetched ?: 0
-        return Filmstrip(sheet, displaySize.first, displaySize.second, duration, blocks)
+        // Keep full detail on disk for SMART and larger cards. Only the visible dense wall
+        // needs the smaller texture. The original sheet has not been handed to Compose.
+        val texture = if (denseMotion) {
+            Bitmap.createScaledBitmap(sheet, maxOf(1, width / 2), maxOf(1, height / 2) * FRAMES, true)
+                .also { if (it !== sheet) sheet.recycle() }
+        } else sheet
+        return Filmstrip(texture, displaySize.first, displaySize.second, duration, blocks)
     } finally {
         rangeSource?.close()
         lease?.close()

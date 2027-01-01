@@ -221,8 +221,9 @@ internal fun Sql.candidates(limit: Int, rejected: Boolean): List<Candidate> {
                 FROM fingerprints p JOIN visible_files f ON f.id=p.file
                 WHERE p.type='$type' AND p.value<>''""", reason, if (type == "frames-v1") 50 else 70, type)
         }
-        visualCandidates(budget) { a, b, matches, count ->
-            add(a, b, "关键帧相似 $matches/$count", 60 + matches * 5, "frames-v2")
+        visualCandidates(budget) { a, b, matches, count, cropped ->
+            val reason = if (cropped) "中心裁剪后关键帧相似" else "关键帧相似"
+            add(a, b, "$reason $matches/$count", 60 + matches * 5, "frames-v2")
         }
         adjacent("""SELECT id a,lead(id) OVER(PARTITION BY account,bytes,duration ORDER BY id) b
             FROM visible_files WHERE bytes>0 AND duration>0""", "大小和时长相同", 20, "metadata-v1")
@@ -287,12 +288,16 @@ internal fun Sql.candidates(limit: Int, rejected: Boolean): List<Candidate> {
 
 // Compare a bounded neighbourhood per frame band. Only the complete positional
 // Hamming check can promote a visual hit, and it always remains a suggestion.
-private fun Sql.visualCandidates(limit: Int, match: (String, String, Int, Int) -> Unit) {
+private data class VisualSequence(val duration: Long, val full: Map<Int, Long>, val center: Map<Int, Long>)
+
+private fun Sql.visualCandidates(limit: Int, match: (String, String, Int, Int, Boolean) -> Unit) {
     val buckets = linkedMapOf<Pair<Int, Long>, ArrayDeque<String>>()
-    val recent = linkedMapOf<String, Map<Int, Long>>()
+    val recent = linkedMapOf<String, VisualSequence>()
     var account = ""
     var count = 0
-    scan("""SELECT f.account,p.file,p.value FROM fingerprints p JOIN visible_files f ON p.file=f.id
+    scan("""SELECT f.account,p.file,p.value,f.duration,coalesce(c.value,'')
+        FROM fingerprints p JOIN visible_files f ON p.file=f.id
+        LEFT JOIN fingerprints c ON c.file=p.file AND c.type='frames-center-v1'
         WHERE p.type='frames-v2' ORDER BY f.account,f.duration,f.id""") {
         if (account != getText(0)) {
             buckets.clear()
@@ -302,10 +307,12 @@ private fun Sql.visualCandidates(limit: Int, match: (String, String, Int, Int) -
         val file = getText(1)
         val frames = frameSignature(getText(2))
         if (frames.size < 2) return@scan true
+        val sequence = VisualSequence(getLong(3), frames, frameSignature(getText(4)))
         val nearby = mutableSetOf<String>()
-        for ((index, hash) in frames) for (band in 0..3) {
+        for ((index, hash) in frames.asSequence() + sequence.center.asSequence()) for (band in 0..3) {
             val key = (index * 4 + band) to ((hash ushr (band * 16)) and 65535L)
             val entries = buckets.getOrPut(key) { ArrayDeque() }
+            if (entries.lastOrNull() == file) continue
             nearby.addAll(entries)
             if (entries.size >= 4) entries.removeFirst()
             entries.add(file)
@@ -313,16 +320,28 @@ private fun Sql.visualCandidates(limit: Int, match: (String, String, Int, Int) -
         }
         for (other in nearby) {
             val previous = recent[other] ?: continue
-            val shared = frames.keys.intersect(previous.keys)
-            val matches = shared.count {
-                java.lang.Long.bitCount(frames.getValue(it) xor previous.getValue(it)) <= 12
+            // Previews cover only the opening. A matching intro is weak evidence for a compilation.
+            val shorter = minOf(sequence.duration, previous.duration)
+            if (shorter > 0 && maxOf(sequence.duration, previous.duration) - shorter > maxOf(1000L, shorter / 10)) continue
+            // Use one framing for the whole sequence. Two views of a single frame count once.
+            fun compare(left: Map<Int, Long>, right: Map<Int, Long>, cropped: Boolean): Boolean {
+                if (left.size < 2 || right.size < 2) return false
+                var shared = 0
+                var matches = 0
+                for ((index, hash) in left) {
+                    val peer = right[index] ?: continue
+                    shared++
+                    if (java.lang.Long.bitCount(hash xor peer) <= 12) matches++
+                }
+                if (matches < 2 || matches * 4 < shared * 3) return false
+                match(other, file, matches, shared, cropped)
+                return true
             }
-            if (matches >= 2 && matches * 4 >= shared.size * 3) {
-                match(other, file, matches, shared.size)
-                count++
-            }
+            if (compare(frames, previous.full, false) || compare(frames, previous.center, true) ||
+                compare(sequence.center, previous.full, true)) count++
+            if (count >= limit) break
         }
-        recent[file] = frames
+        recent[file] = sequence
         if (recent.size > 1024) recent.remove(recent.keys.first())
         count < limit
     }

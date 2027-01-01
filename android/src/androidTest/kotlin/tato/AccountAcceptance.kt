@@ -39,7 +39,7 @@ class AccountAcceptance : Instrumentation() {
         if (className != MainActivity::class.java.name || intent.action != "tato.ACCEPTANCE") {
             return super.newActivity(cl, className, intent)
         }
-        return object : Activity() {
+        return object : androidx.activity.ComponentActivity() {
             override fun onCreate(savedInstanceState: Bundle?) {
                 super.onCreate(savedInstanceState)
                 window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -64,6 +64,14 @@ class AccountAcceptance : Instrumentation() {
 
     override fun onStart() {
         try {
+            if (mode == "catalogBench" || mode == "mediaBench") {
+                stage = mode
+                check(foreground.await(25, java.util.concurrent.TimeUnit.SECONDS))
+                DeviceBench(host as androidx.activity.ComponentActivity, this).run(mode)
+                results.putString("passed", mode)
+                finish(Activity.RESULT_OK, results)
+                return
+            }
             if (mode == "capture") {
                 stage = "capture"
                 sendStatus(1, Bundle().apply { putString("host", "ready") })
