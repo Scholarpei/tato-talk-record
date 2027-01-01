@@ -61,7 +61,15 @@ Windows 真机部署时，连接已授权 USB 调试的 arm64 手机，在仓库
 ./tools/deploy-android.ps1
 ~~~
 
-默认清理 Android 构建目录，通过 Gradle 构建 Rust 原生库和 Debug APK，覆盖安装并启动映迹。脚本在安装前核对 APK 内的 Tato 原生库，安装后核对手机上的 APK SHA-256 和版本。同版本覆盖安装也能确认包内容一致。
+默认构建同一批次的两个 APK，只安装并启动橙色图标「映迹·调试」。调试版沿用原登录验收包的应用 ID，日常版「映迹」沿用原包名和本机签名。两者独立保存账号、目录、缓存和同步配对，下载和截图分别进入同名相册。调试版若主动配对同一 VPS，目录变更会跨端同步。
+
+实机验收通过后，执行以下命令更新日常版。
+
+~~~powershell
+./tools/deploy-android.ps1 -Promote
+~~~
+
+发布时读取 .work/android-candidate 中同批生成的日常 APK，核对手机调试版和日常候选包的 SHA-256 后原位安装。若重新构建候选包导致版本不匹配，请重新部署调试版并验收。加 -CheckOnly 可以只做校验。保留本机 Android debug 签名密钥，换电脑构建时需要同一密钥才能原位更新。
 
 日常增量构建加 `-NoClean`，只安装和校验加 `-NoLaunch`，连接多台设备时加 `-Serial 设备序列号`。参数可以组合使用。
 
@@ -70,7 +78,7 @@ Windows 真机部署时，连接已授权 USB 调试的 arm64 手机，在仓库
 需要边操作手机边观察问题时，用测试会话脚本代替手动拼接 ADB 命令。脚本只在本机运行，所有证据保存在仓库的 `.work/android-tests/<时间>/`，不会上传日志、视频、账号或会话文件。
 
 ```powershell
-# 构建、安装、启动常规 Debug 包，并持续记录 logcat
+# 构建、安装、启动「映迹·调试」，并持续记录 logcat
 ./tools/android-session.ps1 -Action Launch -Serial 10AG280YRH004QR
 
 # 不重新构建，直接启动手机上已经安装的包
@@ -84,11 +92,14 @@ Windows 真机部署时，连接已授权 USB 调试的 arm64 手机，在仓库
 
 # 不启动采集会话，直接拉取当前应用诊断日志并打印最近的同步/错误行
 ./tools/android-session.ps1 -Action PullDiagnostics -Serial 10AG280YRH004QR
+
+# 只读日常版日志
+./tools/android-session.ps1 -Action PullDiagnostics -Daily -Serial 10AG280YRH004QR
 ```
 
 启动命令返回后，`logcat.txt` 仍会持续写入，手机上复现问题时不需要重新运行测试。`app-diagnostics.txt` 是应用在 `noBackupFilesDir` 内写入的本机诊断文件，包含启动、来源读取、同步、收藏、导入、播放器和未捕获异常的阶段信息。日志会自动轮转，单个应用日志保留约 2 MiB。
 
-已有的设备验收入口也接入同一个会话目录。`history`、`offline`、`resume`、`play`、`seek` 和 `preview` 使用日用包，登录验收使用隔离包。`album` 需要额外传入群名。`preview` 用日用包里的真实 Tato 视频经本地读取桥取四分之一、一半和四分之三处的关键帧缩略图，记录耗时和帧宽度。
+所有设备验收入口均使用调试版。原有 -IsolatedAccount 参数仍可使用。album 需要额外传入群名。preview 使用调试版已授权的视频来源。
 
 ```powershell
 ./tools/android-session.ps1 -Action Instrument -Mode play -NoBuild -Serial 10AG280YRH004QR

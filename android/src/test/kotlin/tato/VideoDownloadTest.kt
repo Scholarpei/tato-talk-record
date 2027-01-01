@@ -255,7 +255,8 @@ class VideoDownloadTest {
             downloads.toggle(video, server.url)
             Thread.sleep(100)
             assertEquals(1, opens)
-            assertEquals("已在相册「映迹」中", notices.last())
+            val album = RuntimeEnvironment.getApplication().mediaAlbum
+            assertEquals("已在相册「$album」中", notices.last())
 
             saved = false
             downloads.toggle(video, server.url)

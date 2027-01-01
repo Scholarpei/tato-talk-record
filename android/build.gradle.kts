@@ -1,3 +1,5 @@
+import java.security.MessageDigest
+
 plugins {
     id("com.android.application")
     kotlin("android")
@@ -5,7 +7,6 @@ plugins {
 }
 
 val tatoJniDir = layout.buildDirectory.dir("generated/tatoSource/jniLibs")
-val isolatedAccount = providers.gradleProperty("isolatedAccount").isPresent
 
 android {
     namespace = "com.scholarpei.tatorecord"
@@ -14,13 +15,26 @@ android {
     ndkVersion = "27.0.12077973"
 
     defaultConfig {
-        applicationId = if (isolatedAccount) "com.scholarpei.tatorecord.acceptance" else "com.scholarpei.tatorecord"
-        manifestPlaceholders["accountTarget"] = requireNotNull(applicationId)
-        manifestPlaceholders["appLabel"] = if (isolatedAccount) "映迹·登录验收" else "映迹"
+        applicationId = "com.scholarpei.tatorecord"
+        manifestPlaceholders["appLabel"] = "映迹"
         minSdk = 26
         targetSdk = 35
         versionCode = 3
-        versionName = "0.1.2-debug"
+        versionName = "0.1.2"
+    }
+    buildTypes {
+        create("daily") {
+            // Match the signing identity of the original installed app for in-place updates.
+            signingConfig = signingConfigs.getByName("debug")
+            matchingFallbacks += "debug"
+            isDebuggable = true
+        }
+        getByName("debug") {
+            applicationIdSuffix = ".acceptance"
+            versionNameSuffix = "-debug"
+            manifestPlaceholders["appLabel"] = "映迹·调试"
+            manifestPlaceholders["accountTarget"] = "com.scholarpei.tatorecord.acceptance"
+        }
     }
     buildFeatures { compose = true }
     testOptions.unitTests.isIncludeAndroidResources = true
@@ -31,6 +45,40 @@ android {
     packaging.resources.excludes += setOf("META-INF/LICENSE*", "META-INF/NOTICE*")
     packaging.jniLibs.keepDebugSymbols += setOf("**/libsqliteJni.so", "**/libandroidx.graphics.path.so")
     sourceSets["main"].jniLibs.srcDir(tatoJniDir)
+}
+
+androidComponents.beforeVariants(androidComponents.selector().withBuildType("release")) {
+    it.enable = false
+}
+
+// Freeze both outputs together. Publishing must never rebuild a newer working tree.
+tasks.register("assembleCandidate") {
+    dependsOn("assembleDebug", "assembleDaily")
+    val apkRoot = layout.buildDirectory.dir("outputs/apk")
+    val candidate = rootProject.layout.projectDirectory.dir(".work/android-candidate")
+    doLast {
+        fun sha256(file: File): String {
+            val digest = MessageDigest.getInstance("SHA-256")
+            file.inputStream().buffered().use { stream ->
+                val buffer = ByteArray(65536)
+                while (true) {
+                    val count = stream.read(buffer)
+                    if (count < 0) break
+                    digest.update(buffer, 0, count)
+                }
+            }
+            return digest.digest().joinToString("") { "%02x".format(it) }
+        }
+        val root = apkRoot.get().asFile
+        val debugHash = sha256(root.resolve("debug/android-debug.apk"))
+        val daily = root.resolve("daily/android-daily.apk")
+        val dailyHash = sha256(daily)
+        val dir = candidate.asFile
+        dir.mkdirs()
+        daily.copyTo(dir.resolve(daily.name), overwrite = true)
+        root.resolve("daily/output-metadata.json").copyTo(dir.resolve("output-metadata.json"), overwrite = true)
+        dir.resolve("sha256.properties").writeText("debug=$debugHash\ndaily=$dailyHash\n")
+    }
 }
 
 kotlin {

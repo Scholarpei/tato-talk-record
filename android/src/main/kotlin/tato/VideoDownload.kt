@@ -73,7 +73,8 @@ internal interface DownloadSink {
     fun abandon()
 }
 
-private const val ALBUM = "映迹"
+internal val Context.mediaAlbum: String
+    get() = if (packageName.endsWith(".acceptance")) "映迹·调试" else "映迹"
 private const val DOWNLOAD_PREFS = "video-downloads"
 private const val DOWNLOAD_LANES = 32
 private const val DOWNLOAD_BUFFER = 64 * 1024
@@ -114,7 +115,7 @@ internal class VideoDownloads(
                     if (jobs[key]?.isActive == true) return@launch
                     if (savedChecker(video)) {
                         TatoDiagnostics.info("download", "exists file=${key.take(8)} action=alreadySaved")
-                        notify("已在相册「映迹」中")
+                        notify("已在相册「${context.mediaAlbum}」中")
                     } else if (jobs[key]?.isActive != true) {
                         start(video, address)
                     }
@@ -189,7 +190,7 @@ internal class VideoDownloads(
                 while (cursor.moveToNext()) {
                     val size = cursor.getLong(1)
                     val folder = cursor.getString(2).orEmpty().trimEnd('/')
-                    if (folder == "Movies/$ALBUM" && (video.size <= 0L || size == video.size)) {
+                    if (folder == "Movies/${context.mediaAlbum}" && (video.size <= 0L || size == video.size)) {
                         return@use ContentUris.withAppendedId(
                             MediaStore.Video.Media.EXTERNAL_CONTENT_URI, cursor.getLong(0)
                         )
@@ -396,12 +397,12 @@ internal class MediaStoreSink(private val context: Context, private val video: V
             put(MediaStore.Video.Media.DISPLAY_NAME, name)
             put(MediaStore.Video.Media.MIME_TYPE, mime)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/$ALBUM")
+                put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/${context.mediaAlbum}")
                 put(MediaStore.Video.Media.IS_PENDING, 1)
             } else {
                 @Suppress("DEPRECATION")
                 val directory = File(
-                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES), ALBUM
+                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES), context.mediaAlbum
                 )
                 if (!directory.isDirectory && !directory.mkdirs()) throw IOException("无法创建相册目录")
                 val target = uniqueFile(directory, name)

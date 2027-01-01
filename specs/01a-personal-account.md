@@ -91,9 +91,9 @@ vivo V2502A，Android 16，映迹 0.1.2-debug，使用已授权账号和已索�
 
 - 专用群复测使用 `adb shell am instrument -w -e mode album -e group "测试群名称" com.scholarpei.tatorecord.test/tato.AccountAcceptance`。仅匹配同名唯一群聊，测试数据须符合上表的两段视频各 4 次及动图组成。使用内存目录，输出匿名序号与统计值。
 
-- 使用 `-PandroidOnly -PisolatedAccount :android:assembleDebug :android:assembleDebugAndroidTest` 构建独立的「映迹·登录验收」。安装应用和对应测试 APK 后，在该应用内完成邮箱验证。
+- 使用 `-PandroidOnly :android:assembleCandidate :android:assembleDebugAndroidTest` 构建「映迹·调试」及配套测试包。安装调试应用和对应测试 APK 后，在该应用内完成邮箱验证。
 - 登录后执行 `adb shell am instrument -w -e mode seed com.scholarpei.tatorecord.acceptance.test/tato.AccountAcceptance`。仅限空白、未配对的独立验收库。该步骤读取群聊历史，保存一页、游标、已看与收藏。手动退出后把模式改成 `signedOut`，同一账号重新登录后改成 `relogin`。再次运行 `relogin` 会继续下一页，使用 `replay` 仅重放刚刚确认的一页。
-- 日用版采用默认包名构建，测试组件为 `com.scholarpei.tatorecord.test/tato.AccountAcceptance`。依次运行 `history`、断网下的 `offline`、恢复网络后的 `resume`。播放可分别运行 `play` 与 `seek`。最后用 `cleanup` 清理隔离测试库、游标和范围缓存。每次启动测试会重建应用进程，成功输出 `passed` 以及对应模式。
+- 所有模式统一使用 `com.scholarpei.tatorecord.acceptance.test/tato.AccountAcceptance`。依次运行 `history`、断网下的 `offline`、恢复网络后的 `resume`。播放可分别运行 `play` 与 `seek`。最后用 `cleanup` 清理隔离测试库、游标和范围缓存。每次启动测试会重建调试版应用进程，成功输出 `passed` 以及对应模式。
 
 ### 2026-12-24 · 跨群、编辑和撤回
 

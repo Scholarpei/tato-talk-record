@@ -1,3 +1,11 @@
+function Assert-AndroidPackage([string]$sdk, [string]$apk, [string]$expected) {
+    $aapt = "$sdk/build-tools/35.0.1/aapt.exe"
+    $badging = & $aapt dump badging $apk
+    if ($LASTEXITCODE -ne 0 -or !$badging[0].StartsWith("package: name='$expected' ")) {
+        throw "Expected $expected in $apk. Rebuild before installing."
+    }
+}
+
 function Confirm-AndroidInstallPrompt([string] $adb, [string] $device) {
     $remoteDump = '/sdcard/tatorecord-install-ui.xml'
     $dumpOutput = & $adb -s $device shell uiautomator dump $remoteDump 2>$null

@@ -94,10 +94,10 @@ internal class Capture(val width: Int, val height: Int, val frames: List<ByteArr
             put(Media.DISPLAY_NAME, name)
             put(Media.MIME_TYPE, mime)
             if (Build.VERSION.SDK_INT >= 29) {
-                put(Media.RELATIVE_PATH, "Pictures/映迹")
+                put(Media.RELATIVE_PATH, "Pictures/${context.mediaAlbum}")
                 put(Media.IS_PENDING, 1)
             } else {
-                val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES), "映迹")
+                val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES), context.mediaAlbum)
                 dir.mkdirs()
                 put(Media.DATA, File(dir, name).absolutePath)
             }
@@ -196,7 +196,7 @@ internal fun CaptureButton(surface: SurfaceView?, width: Int, height: Int, playi
     fun save() = runAction {
         withContext(Dispatchers.IO) { image.save(context) }
         shot = null
-        notice("已保存到 Pictures/映迹")
+        notice("已保存到 Pictures/${context.mediaAlbum}")
     }
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
         if (it) save() else notice("需要存储权限才能保存到相册")

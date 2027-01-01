@@ -9,7 +9,8 @@ param(
     [string] $Run,
     [switch] $NoBuild,
     [switch] $NoClean,
-    [switch] $IsolatedAccount
+    [switch] $IsolatedAccount,
+    [switch] $Daily
 )
 
 $ErrorActionPreference = 'Stop'
@@ -20,7 +21,10 @@ if (!(Test-Path -LiteralPath $installHelper)) { throw "Missing install helper: $
 . $installHelper
 $repoRoot = (Resolve-Path "$PSScriptRoot/..").Path
 $sessionRoot = "$repoRoot/.work/android-tests"
-$packageName = if ($IsolatedAccount) { 'com.scholarpei.tatorecord.acceptance' } else { 'com.scholarpei.tatorecord' }
+if ($Daily -and ($Action -ne 'PullDiagnostics' -or $IsolatedAccount)) {
+    throw '-Daily is only available for PullDiagnostics. All test sessions use the debug app.'
+}
+$packageName = if ($Daily) { 'com.scholarpei.tatorecord' } else { 'com.scholarpei.tatorecord.acceptance' }
 $testPackage = "$packageName.test"
 
 function Invoke-Checked([string] $FilePath, [string[]] $Arguments) {
@@ -258,15 +262,15 @@ try {
     }
 
     if ($Mode -eq 'album' -and !$Group) { throw '-Mode album requires -Group.' }
-    $gradleArgs = @('-PandroidOnly')
-    if ($IsolatedAccount) { $gradleArgs += '-PisolatedAccount' }
-    $gradleArgs += @(':android:assembleDebug', ':android:assembleDebugAndroidTest')
+    $gradleArgs = @('-PandroidOnly', ':android:assembleCandidate', ':android:assembleDebugAndroidTest')
     if (!$NoBuild) { Invoke-Gradle $session $gradleArgs $sdk }
 
     $apk = Get-Item -LiteralPath "$repoRoot/android/build/outputs/apk/debug/android-debug.apk" -ErrorAction Stop
     $testApk = Get-ChildItem -LiteralPath "$repoRoot/android/build/outputs/apk/androidTest/debug" -Filter '*.apk' |
         Sort-Object LastWriteTime -Descending | Select-Object -First 1
     if (!$testApk) { throw 'Android instrumentation APK not found.' }
+    Assert-AndroidPackage $sdk $apk.FullName $packageName
+    Assert-AndroidPackage $sdk $testApk.FullName $testPackage
     Install-AndroidApk $adb $device $apk.FullName "$session/install-app.txt" | Out-File -LiteralPath "$session/install-app.txt.result" -Encoding utf8
     Install-AndroidApk $adb $device $testApk.FullName "$session/install-test.txt" | Out-File -LiteralPath "$session/install-test.txt.result" -Encoding utf8
 
