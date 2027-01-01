@@ -9,8 +9,8 @@ use std::sync::Mutex;
 
 /// The journal is metadata, never media. A runaway or malicious device must not
 /// be able to fill the data volume and stall every other replica.
-const MAX_JOURNAL_BYTES: i64 = 512 * 1024 * 1024;
-const MAX_JOURNAL_RECORDS: i64 = 2_000_000;
+pub const MAX_JOURNAL_BYTES: i64 = 512 * 1024 * 1024;
+pub const MAX_JOURNAL_RECORDS: i64 = 2_000_000;
 /// A single paired device must not be able to consume the whole journal and
 /// stall every other replica. Restored records are not attributed to a device.
 pub const MAX_DEVICE_BYTES: i64 = 128 * 1024 * 1024;
@@ -85,7 +85,7 @@ const MIN_ENVELOPE_BYTES: usize = 12 + 16 + 1;
 /// Strictly decode a client envelope. The previous check only looked at the
 /// character class and length, so a 36-character "AAAA..." blob was stored even
 /// though it decodes to 27 bytes and can never pass AES-GCM.
-fn valid_envelope(item: &Envelope) -> bool {
+pub fn valid_envelope(item: &Envelope) -> bool {
     if item.id.is_empty()
         || item.id.len() > 96
         || !item.id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')

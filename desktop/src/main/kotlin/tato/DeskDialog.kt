@@ -1,6 +1,8 @@
 package tato
 
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -44,7 +46,8 @@ fun DeskDialog(vm: DesktopLibrary, frame: Frame) {
                     "mpv" -> Settings(vm, frame)
                     "bot" -> Bot(vm)
                     "filters" -> FilterDialog(vm)
-                    "sync" -> SyncPanel(vm)
+                    "sync" -> Column(Modifier.verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)) { SyncPanel(vm) }
                     "import" -> Sources(vm)
                     "lists" -> DeskLists(vm)
                     "sources" -> {
@@ -151,6 +154,15 @@ private fun Bot(vm: DesktopLibrary) {
 }
 
 @Composable
+private fun PairingHelp(addDevice: Boolean) {
+    var expanded by remember(addDevice) { mutableStateOf(false) }
+    TextButton(onClick = { expanded = !expanded }) {
+        Text(if (expanded) "收起说明" else if (addDevice) "如何添加设备？" else "如何生成一次性配对码？")
+    }
+    if (expanded) SelectionContainer { Text(pairingInstructions(addDevice)) }
+}
+
+@Composable
 private fun SyncPanel(vm: DesktopLibrary) {
     var paired by remember { mutableStateOf(vm.store.pairing()) }
     var base by remember { mutableStateOf("") }
@@ -162,10 +174,13 @@ private fun SyncPanel(vm: DesktopLibrary) {
         val client = remember(paired) { SyncClient(vm.library, paired!!) }
         var server by remember { mutableStateOf<ServerStatus?>(null) }
         var confirm by remember { mutableStateOf(false) }
-        LaunchedEffect(vm.status) {
+        var replacement by remember { mutableStateOf<Replacement?>(null) }
+        var refresh by remember { mutableStateOf(0) }
+        LaunchedEffect(vm.status, paired, refresh) {
             server = withContext(Dispatchers.IO) { runCatching { client.status() }.getOrNull() }
         }
         Text(paired!!.base)
+        PairingHelp(true)
         Text(
             if (server?.escrowed == true) "目录恢复密钥已托管到服务器备份"
             else if (server == null) "目录恢复密钥托管状态待确认"
@@ -173,7 +188,10 @@ private fun SyncPanel(vm: DesktopLibrary) {
             color = Muted
         )
         Text(server?.backupLabel ?: "等待服务器状态", color = Muted)
-        if (client.needsReconciliation()) {
+        val changed = server?.let { it.generation != paired!!.generation } == true
+        if (changed) {
+            Text("服务器已切换版本。请先保存需要保留的修改，再用服务器覆盖本机。")
+        } else if (client.needsReconciliation()) {
             Text("服务器恢复点 " + paired!!.restoredHead + "，校验后保存本机副本并补传本地变化。")
             Button(onClick = {
                 if (!confirm) confirm = true else vm.work("正在核对版本") {
@@ -182,7 +200,50 @@ private fun SyncPanel(vm: DesktopLibrary) {
                     "已同步至版本 " + version
                 }
             }) { Text(if (confirm) "确认并开始核对" else "核对恢复点") }
-        } else Button(onClick = { vm.synchronize(true) }) { Text("立即同步") }
+        } else {
+            Text("双向同步先拉取再上传。仅拉取保留本机修改，自动同步仍会上传。", color = Muted)
+            Row {
+                Button(onClick = { vm.synchronize(true) }) { Text("立即双向同步") }
+                TextButton(onClick = {
+                    vm.work("正在拉取") {
+                        val version = withContext(Dispatchers.IO) { client.download() }
+                        vm.load()
+                        "已拉取至版本 $version"
+                    }
+                }) { Text("仅拉取更新") }
+            }
+        }
+        TextButton(onClick = { refresh++ }) { Text("刷新服务器状态") }
+        server?.let {
+            val plan = client.plan(it)
+            Text("服务器版本 " + plan.head + " · 本机待上传 " + plan.pending)
+            if (plan.head > 0) TextButton(onClick = {
+                replacement = Replacement(ReplaceTarget.LOCAL, plan)
+            }) { Text(ReplaceTarget.LOCAL.label) }
+            if (paired!!.admin && !changed && !client.needsReconciliation() && plan.head > plan.cursor &&
+                plan.cursor + plan.pending > 0) TextButton(onClick = {
+                replacement = Replacement(ReplaceTarget.SERVER, plan)
+            }) { Text(ReplaceTarget.SERVER.label) }
+        }
+        replacement?.let { request ->
+            AlertDialog(onDismissRequest = { replacement = null }, title = { Text(request.target.label + "？") },
+                text = { Text(request.description) }, dismissButton = {
+                    TextButton(onClick = { replacement = null }) { Text("取消") }
+                }, confirmButton = {
+                    TextButton(onClick = {
+                        replacement = null
+                        vm.work("正在覆盖") {
+                            val version = withContext(Dispatchers.IO) {
+                                client.replace(request) { vm.store.connect(it) }
+                            }
+                            paired = vm.store.pairing()
+                            vm.load()
+                            "覆盖完成 · 版本 $version"
+                        }
+                    }) { Text("确认覆盖") }
+                })
+        }
+        Text("服务器备份只保存已上传的数据。如有本机修改，请先双向同步。", color = Muted)
         if (paired!!.admin) TextButton(onClick = {
             val credentials = paired ?: return@TextButton
             vm.work("正在提交") {
@@ -199,7 +260,9 @@ private fun SyncPanel(vm: DesktopLibrary) {
     OutlinedTextField(base, { base = it }, Modifier.fillMaxWidth(), singleLine = true, label = { Text("服务器 HTTPS 地址") })
     OutlinedTextField(code, { code = it }, Modifier.fillMaxWidth(), singleLine = true, label = { Text("一次性配对码") },
         visualTransformation = PasswordVisualTransformation())
-    OutlinedTextField(key, { key = it }, Modifier.fillMaxWidth(), singleLine = true, label = { Text("使用手机上的同一恢复密钥") },
+    Text("配对码由同步服务器生成，10 分钟内可用一次。", color = Muted)
+    PairingHelp(false)
+    OutlinedTextField(key, { key = it }, Modifier.fillMaxWidth(), singleLine = true, label = { Text("恢复密钥（加入已有库请使用原密钥）") },
         visualTransformation = PasswordVisualTransformation())
     Row {
         TextButton(onClick = { key = newLibraryKey(); show = true }) { Text("首次使用生成密钥") }

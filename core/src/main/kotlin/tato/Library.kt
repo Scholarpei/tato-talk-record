@@ -60,10 +60,7 @@ class Library(private val path: String) : AutoCloseable {
     internal fun adoptRestore(pair: Pairing, verified: Long) {
         check(generation().isNotBlank() && generation() == pair.restoredFrom)
         check(verified == minOf(cursor(), pair.restoredHead))
-        if (path != ":memory:") {
-            db.exec("VACUUM INTO ?", path + ".before-restore-" + newId())
-            pruneRestoreCopies()
-        }
+        saveRestoreCopy()
         db.transaction {
             db.exec("UPDATE log SET seq=NULL WHERE seq>?", verified)
             db.save("cursor", verified.toString())
@@ -71,7 +68,9 @@ class Library(private val path: String) : AutoCloseable {
         }
     }
 
-    private fun pruneRestoreCopies() {
+    private fun saveRestoreCopy() {
+        if (path == ":memory:") return
+        db.exec("VACUUM INTO ?", path + ".before-restore-" + newId())
         val database = File(path)
         val parent = database.parentFile ?: return
         val prefix = database.name + ".before-restore-"
@@ -81,12 +80,57 @@ class Library(private val path: String) : AutoCloseable {
     }
 
     @Synchronized
+    internal fun installSnapshot(snapshot: File, plan: SyncPlan) {
+        plan.checkLocal(this)
+        saveRestoreCopy()
+        db.exec("ATTACH DATABASE ? AS incoming", snapshot.absolutePath)
+        try {
+            db.transaction {
+                check(db.number("SELECT count(*) FROM incoming.log") == plan.head)
+                // Preserve device settings and local media locators. Scan checkpoints refer to the old catalog.
+                for (table in listOf("scan_tasks", "scan_offsets", "scan_coverage", "scan_review", "progress")) {
+                    db.exec("DELETE FROM main.$table")
+                }
+                for (table in listOf("clips", "dialogs", "folders", "files", "relations", "state", "shared",
+                    "log", "conflicts", "fingerprints", "quarantine", "lists", "saves", "identity_conflicts", "aliases")) {
+                    val columns = db.rows("PRAGMA main.table_info($table)") { getText(1) }.joinToString(",")
+                    db.exec("DELETE FROM main.$table")
+                    db.exec("INSERT INTO main.$table($columns) SELECT $columns FROM incoming.$table")
+                }
+                db.exec("DELETE FROM main.clip_search")
+                db.exec("INSERT INTO main.clip_search(rowid,terms) SELECT rowid,terms FROM incoming.clip_search")
+                db.exec("DELETE FROM main.addresses WHERE id NOT IN (SELECT id FROM main.clips)")
+                val projected = "key IN ('legacy_tato','scope_conflict','cursor','generation') OR key LIKE 'await-catalog:%'"
+                db.exec("DELETE FROM main.settings WHERE $projected OR key LIKE 'sealed:%'")
+                db.exec("INSERT INTO main.settings SELECT * FROM incoming.settings WHERE $projected")
+                set("recoveryRequired", "0")
+            }
+        } finally {
+            db.exec("DETACH DATABASE incoming")
+        }
+    }
+
+    @Synchronized
     fun backlog() = db.number("SELECT COUNT(*) FROM log WHERE seq IS NULL")
 
     @Synchronized
-    fun pending(limit: Int = 64): List<Change> = db.rows(
-        "SELECT id,device,serial,known,type,data FROM log WHERE seq IS NULL ORDER BY local_id LIMIT ?", limit
+    fun pending(limit: Int = 64, offset: Long = 0): List<Change> = db.rows(
+        "SELECT id,device,serial,known,type,data FROM log WHERE seq IS NULL ORDER BY local_id LIMIT ? OFFSET ?", limit, offset
     ) { Change(getText(0), getText(1), getLong(2), getLong(3), getText(4), getText(5)) }
+
+    @Synchronized
+    internal fun uploadBatch(limit: Int, cipher: LibraryCipher) = db.transaction {
+        val batch = mutableListOf<Pair<Change, Envelope>>()
+        var bytes = 0
+        for (change in pending(limit)) {
+            val envelope = sealed(change, cipher)
+            // Bound upload time on mobile links, allowing a single larger catalog operation.
+            if (bytes > 0 && bytes + envelope.blob.length > 512 * 1024) break
+            bytes += envelope.blob.length
+            batch.add(change to envelope)
+        }
+        batch
+    }
 
     @Synchronized
     internal fun sealed(change: Change, cipher: LibraryCipher): Envelope {
@@ -911,13 +955,31 @@ class Library(private val path: String) : AutoCloseable {
         regroup
     }
 
-    /** A receipt never advances the pull cursor. Only contiguous server records may do so. */
+    /** Only a complete, contiguous echo of the outbox prefix can replace a pull. */
+    @Synchronized
+    internal fun acceptUpload(generation: String, sent: List<Change>, receipts: List<Receipt>): Boolean {
+        val before = cursor()
+        if (sent.isEmpty() || receipts.size != sent.size) return false
+        if (receipts.indices.any { receipts[it].seq != before + it + 1 || receipts[it].id != sent[it].id }) {
+            return false
+        }
+        if (pending(sent.size) != sent) return false
+        val records = sent.mapIndexed { index, change -> Confirmed(receipts[index].seq, change) }
+        applyRecords(generation, records, emptyList(), null, localPrefix = true)
+        return true
+    }
+
     @Synchronized
     fun accept(
         generation: String,
         records: List<Confirmed>,
         skipped: List<SkippedRecord> = emptyList(),
         through: Long? = null
+    ) = applyRecords(generation, records, skipped, through, localPrefix = false)
+
+    private fun applyRecords(
+        generation: String, records: List<Confirmed>, skipped: List<SkippedRecord>,
+        through: Long?, localPrefix: Boolean
     ) = db.transaction {
         require(generation.isNotBlank())
         check(generation() in setOf("", generation)) { "服务器已恢复，请先对账本地备份" }
@@ -979,7 +1041,8 @@ class Library(private val path: String) : AutoCloseable {
                 "link" -> regroup = true
                 "folder" -> updateFolder(entity)
                 "list" -> replayList(entity)
-                "fingerprint" -> proofs.add(entity)
+                // Local proofs are already projected. Confirming the prefix preserves replay order.
+                "fingerprint" -> if (!localPrefix) proofs.add(entity)
             }
             last = seq
         }

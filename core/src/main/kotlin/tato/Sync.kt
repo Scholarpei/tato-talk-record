@@ -1,10 +1,10 @@
 package tato
 
+import java.io.File
 import java.io.IOException
 import java.security.GeneralSecurityException
 import java.security.SecureRandom
 import java.util.Base64
-import java.util.concurrent.CancellationException
 import java.util.concurrent.TimeUnit
 import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
@@ -36,7 +36,16 @@ internal data class Envelope(
 )
 
 @Serializable
-internal data class SyncPage(val generation: String, val head: Long, val records: List<Envelope>)
+internal data class Receipt(val id: String, val seq: Long)
+
+@Serializable
+private data class UploadResponse(val receipts: List<Receipt> = emptyList())
+
+@Serializable
+internal data class SyncPage(
+    val generation: String, val head: Long, val records: List<Envelope>,
+    val escrowRequested: Boolean = false
+)
 
 @Serializable
 data class Device(val id: String, val name: String, val admin: Boolean)
@@ -44,12 +53,15 @@ data class Device(val id: String, val name: String, val admin: Boolean)
 @Serializable
 data class ServerStatus(
     val generation: String, val head: Long, val last_backup: String, val backup_status: String,
-    val escrowed: Boolean = false
+    val escrowed: Boolean = false, val last_local: String = ""
 ) {
     val backupLabel: String get() = when (backup_status) {
+        "local" -> "VPS 本地快照已保存（北京时间 $last_local）· 未启用异地备份"
+        "exported" -> "加密备份已保存到 VPS · 未上传 GitHub " + last_backup.take(15)
         "verified" -> "最近校验通过 " + last_backup.take(15)
         "uploaded" -> "最近备份已上传（未做恢复演练） " + last_backup.take(15)
-        "failed" -> "最近备份失败，请检查服务器配置"
+        "failed" -> if (last_local.isBlank()) "最近备份失败，请检查服务器配置"
+            else "最近备份任务失败。上次 VPS 本地快照：北京时间 $last_local"
         "running" -> "备份正在进行"
         else -> "尚无已校验的备份"
     }
@@ -59,9 +71,18 @@ private val encoder = Base64.getUrlEncoder().withoutPadding()
 private val decoder = Base64.getUrlDecoder()
 private val rng = SecureRandom()
 private const val MAX_SYNC_BODY = 8L * 1024 * 1024
-private const val MAX_SYNC_PAGES = 256
 
 fun newLibraryKey(): String = encoder.encodeToString(ByteArray(32).also(rng::nextBytes))
+
+fun pairingInstructions(addDevice: Boolean): String {
+    val option = if (addDevice) "" else " --admin"
+    return "用 SSH 登录同步服务器，以 root 身份按部署方式运行一条命令。\n\n" +
+        "systemd（默认目录）\nrunuser -u tato-sync -- /usr/local/bin/tato-sync --data /var/lib/tato-sync pair$option\n\n" +
+        "Docker Compose（在 server 目录）\ndocker compose exec sync tato-sync pair$option\n\n" +
+        "将终端输出的配对码填到新设备，10 分钟内有效，只能使用一次。过期后重新运行命令。\n" +
+        if (addDevice) "新设备填写相同的服务地址和原来的恢复密钥。"
+        else "首次建库用 --admin 授予管理员权限。加入已有库时去掉 --admin，并使用原来的恢复密钥。"
+}
 
 internal class LibraryCipher(key: String) {
     private val aes = SecretKeySpec(decoder.decode(key).also { require(it.size == 32) }, "AES")
@@ -96,16 +117,38 @@ internal class LibraryCipher(key: String) {
         } catch (failure: GeneralSecurityException) {
             throw IOException("同步记录认证失败", failure)
         }
+        val plain = clear.decodeToString()
         val change = try {
-            format.decodeFromString<Change>(clear.decodeToString())
-        } catch (failure: Exception) {
-            throw IOException("同步记录格式无效", failure)
+            format.decodeFromString<Change>(plain)
+        } catch (failure: IllegalArgumentException) {
+            throw IllegalStateException("无法读取同步记录，请升级客户端", failure)
         }
+        check(change.schema == 1) { "同步记录版本不兼容，请升级客户端" }
         if (change.id != item.id) throw IOException("同步记录标识不符")
-        if (item.digest.isNotBlank() && digest(format.encodeToString(change)) != item.digest) {
+        if (item.digest.isNotBlank() && digest(plain) != item.digest) {
             throw IOException("同步记录摘要不符")
         }
         return Confirmed(item.seq, change)
+    }
+}
+
+data class SyncPlan(val generation: String, val head: Long, val cursor: Long, val pending: Long) {
+    internal fun checkLocal(library: Library) {
+        check(cursor == library.cursor() && pending == library.backlog()) { "本机数据已变化，请刷新后重新确认" }
+    }
+}
+
+enum class ReplaceTarget(val label: String) {
+    LOCAL("用服务器覆盖本机"), SERVER("用本机覆盖服务器")
+}
+
+data class Replacement(val target: ReplaceTarget, val plan: SyncPlan) {
+    val description: String get() = when (target) {
+        ReplaceTarget.LOCAL -> "先保存本机副本，再用服务器版本 "+ plan.head +
+            " 重建本机目录和观看记录。本机待上传的 " + plan.pending + " 条操作将从当前库移除。"
+        ReplaceTarget.SERVER -> "先保存服务器快照，再移除服务器上本机尚未接收的 " +
+            (plan.head - plan.cursor) + " 条操作，写入本机待上传的 " + plan.pending +
+            " 条操作。其他设备需用服务器覆盖本机后才能继续同步。"
     }
 }
 
@@ -114,7 +157,8 @@ class SyncClient(private val library: Library, private val credentials: Pairing)
     private var escrowAttempted = false
 
     companion object {
-        private val transport = network.newBuilder().followRedirects(false).callTimeout(60, TimeUnit.SECONDS).build()
+        private val transport = network.newBuilder().followRedirects(false)
+            .writeTimeout(25, TimeUnit.SECONDS).callTimeout(60, TimeUnit.SECONDS).build()
 
         private fun call(base: String, route: String, token: String = "", payload: String? = null, delete: Boolean = false): String {
             val root = base.trimEnd('/').toHttpUrl()
@@ -152,18 +196,18 @@ class SyncClient(private val library: Library, private val credentials: Pairing)
             val previous = data["restoredFrom"]?.jsonPrimitive?.content.orEmpty()
             check(library.generation() in setOf("", generation, previous)) { "本地目录属于其他同步世代，请先对账" }
             val token = data.getValue("token").jsonPrimitive.content
-            // Best effort: let the server escrow the library key under its age
-            // recipient so a GitHub backup can be restored onto a fresh device.
-            // Older servers or servers without a backup recipient simply decline.
-            val escrowed = try {
-                call(base, "library-key", token, buildJsonObject { put("key", key) }.toString())
-                true
-            } catch (_: Exception) {
-                false
-            }
+            val escrowed = data["escrowRequested"]?.jsonPrimitive?.booleanOrNull == true &&
+                escrow(base, token, key)
             return Pairing(base, token, key, generation,
                 data.getValue("admin").jsonPrimitive.boolean, previous,
                 data["restoredHead"]?.jsonPrimitive?.long ?: 0L, escrowed)
+        }
+
+        private fun escrow(base: String, token: String, key: String): Boolean = try {
+            call(base, "library-key", token, buildJsonObject { put("key", key) }.toString())
+            true
+        } catch (_: IOException) {
+            false
         }
     }
 
@@ -175,9 +219,7 @@ class SyncClient(private val library: Library, private val credentials: Pairing)
     private fun ensureEscrow() {
         if (credentials.escrowed || escrowAttempted) return
         escrowAttempted = true
-        runCatching {
-            api("library-key", buildJsonObject { put("key", credentials.libraryKey) }.toString())
-        }
+        escrow(credentials.base, credentials.token, credentials.libraryKey)
     }
 
     fun status(): ServerStatus = format.decodeFromString(api("status"))
@@ -187,6 +229,93 @@ class SyncClient(private val library: Library, private val credentials: Pairing)
         api("devices/$id", delete = true)
     }
     fun backup() { api("backups", "{}") }
+
+    fun plan(server: ServerStatus) = synchronized(library) {
+        SyncPlan(server.generation, server.head, library.cursor(), library.backlog())
+    }
+
+    fun download(): Long = synchronized(library.syncLock) {
+        check(!needsReconciliation()) { "请先核对恢复点" }
+        pull()
+    }
+
+    fun replace(request: Replacement, save: (Pairing) -> Unit): Long = synchronized(library.syncLock) {
+        val updated = when (request.target) {
+            ReplaceTarget.LOCAL -> replaceLocal(request.plan)
+            ReplaceTarget.SERVER -> replaceServer(request.plan)
+        }
+        save(updated)
+        if (request.target == ReplaceTarget.SERVER) SyncClient(library, updated).download() else library.cursor()
+    }
+
+    fun replaceLocal(expected: SyncPlan): Pairing = synchronized(library.syncLock) {
+        check(expected.head > 0 && expected.generation.matches(Regex("[a-zA-Z0-9_-]+")))
+        check(plan(status()) == expected) { "数据已变化，请刷新后重新确认" }
+        val file = File.createTempFile("tato-restore-", ".sqlite")
+        try {
+            Library(file.absolutePath).use { target ->
+                while (target.cursor() < expected.head) {
+                    val before = target.cursor()
+                    val route = "snapshot?generation=" + expected.generation + "&after=$before&through=" + expected.head
+                    val page = format.decodeFromString<SyncPage>(api("$route&limit=128"))
+                    check(page.generation == expected.generation && page.head == expected.head && page.records.isNotEmpty())
+                    val records = page.records.mapIndexed { index, item ->
+                        check(item.seq == before + index + 1 && item.seq <= expected.head)
+                        cipher.open(item)
+                    }
+                    target.accept(expected.generation, records)
+                }
+            }
+            check(plan(status()) == expected) { "数据已变化，请刷新后重新确认" }
+            library.installSnapshot(file, expected)
+            credentials.copy(generation = expected.generation, restoredFrom = "", restoredHead = 0)
+        } finally {
+            file.delete()
+            File(file.path + "-wal").delete()
+            File(file.path + "-shm").delete()
+        }
+    }
+
+    /** Keep the shared prefix and replace the unseen server tail with this device's outbox. */
+    fun replaceServer(expected: SyncPlan): Pairing = synchronized(library.syncLock) {
+        check(credentials.admin && !needsReconciliation() && expected.generation == credentials.generation)
+        check(expected.head > expected.cursor && expected.cursor + expected.pending > 0 && library.quarantined().isEmpty())
+        check(plan(status()) == expected) { "数据已变化，请刷新后重新确认" }
+        val prefixId = synchronized(library) {
+            library.db.string("SELECT id FROM log WHERE seq=?", expected.cursor).orEmpty()
+        }
+        val batch = newId()
+        var offset = 0L
+        var generation: String
+        do {
+            val records = mutableListOf<Envelope>()
+            var bytes = 0
+            for (change in library.pending(minOf(128L, expected.pending - offset).toInt(), offset)) {
+                val item = cipher.seal(change)
+                if (bytes > 0 && bytes + item.blob.length > 512 * 1024) break
+                records.add(item)
+                bytes += item.blob.length
+            }
+            check(records.isNotEmpty() || expected.pending == 0L)
+            val request = buildJsonObject {
+                put("generation", expected.generation)
+                put("head", expected.head)
+                put("prefix", expected.cursor)
+                put("prefix_id", prefixId)
+                put("batch", batch)
+                put("offset", offset)
+                put("total", expected.pending)
+                put("records", format.encodeToJsonElement(records))
+            }
+            val response = format.parseToJsonElement(api("replace", request.toString())).jsonObject
+            offset += records.size
+            check(response.getValue("received").jsonPrimitive.long == offset)
+            generation = response["generation"]?.jsonPrimitive?.content.orEmpty()
+        } while (offset < expected.pending)
+        check(generation.isNotBlank() && generation != expected.generation)
+        synchronized(library) { library.db.save("generation", generation) }
+        credentials.copy(generation = generation, restoredFrom = "", restoredHead = 0)
+    }
 
     fun needsReconciliation() = library.setting("recoveryRequired") == "1" ||
         library.generation().let { it.isNotBlank() && it != credentials.generation }
@@ -219,9 +348,7 @@ class SyncClient(private val library: Library, private val credentials: Pairing)
 
     private fun pull(): Long {
         var target: Long? = null
-        var pages = 0
         while (true) {
-            if (++pages > MAX_SYNC_PAGES) throw IOException("同步分页过多")
             val before = library.cursor()
             val generation = credentials.generation
             require(generation.matches(Regex("[a-zA-Z0-9_-]+")))
@@ -234,15 +361,17 @@ class SyncClient(private val library: Library, private val credentials: Pairing)
                 library.set("recoveryRequired", "1")
                 throw IOException("服务器已回滚到较早状态，请从备份恢复或重新配对")
             }
+            // Pin the first head and require progress on each page, even for large restores.
             if (target == null) target = page.head
+            check(page.head == target) { "同步分页版本发生变化" }
+            if (page.escrowRequested) ensureEscrow()
             val records = mutableListOf<Confirmed>()
             val skipped = mutableListOf<SkippedRecord>()
-            for (envelope in page.records) {
+            for ((index, envelope) in page.records.withIndex()) {
+                check(envelope.seq == before + index + 1 && envelope.seq <= page.head) { "同步分页序号异常" }
                 try {
                     records += cipher.open(envelope)
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (failure: Exception) {
+                } catch (failure: IOException) {
                     // A malformed or foreign record must not stall every replica
                     // forever. Persist it, advance past its sequence and keep
                     // applying the rest of the page.
@@ -260,27 +389,21 @@ class SyncClient(private val library: Library, private val credentials: Pairing)
     /** Limit one round to items present at start. New local actions stay in the next outbox batch. */
     fun sync(): Long = synchronized(library.syncLock) {
         check(!needsReconciliation()) { "请核对恢复点再继续同步" }
-        ensureEscrow()
         pull()
         var pending = library.backlog()
         while (pending > 0) {
-            val page = library.pending(minOf(32L, pending).toInt())
-            if (page.isEmpty()) break
-            val envelopes = mutableListOf<Envelope>()
-            var bytes = 0
-            for (change in page) {
-                val envelope = library.sealed(change, cipher)
-                if (bytes > 0 && bytes + envelope.blob.length > 3_000_000) break
-                bytes += envelope.blob.length
-                envelopes.add(envelope)
-            }
+            val batch = library.uploadBatch(minOf(128L, pending).toInt(), cipher)
+            if (batch.isEmpty()) break
+            val (changes, envelopes) = batch.unzip()
             val body = buildJsonObject {
                 put("generation", credentials.generation)
                 put("records", format.encodeToJsonElement(envelopes))
             }
-            api("operations", body.toString())
-            pull()
-            check(library.pending(1).firstOrNull()?.id != envelopes.first().id) { "同步确认尚未到达" }
+            val response = format.decodeFromString<UploadResponse>(api("operations", body.toString()))
+            if (!library.acceptUpload(credentials.generation, changes, response.receipts)) {
+                pull()
+                check(library.pending(1).firstOrNull()?.id != envelopes.first().id) { "同步确认尚未到达" }
+            }
             pending -= envelopes.size
         }
         library.cursor()

@@ -454,13 +454,17 @@ pub fn restore(target: &Path, folder: &Path, identity: &Path) -> Result<(), Fail
 }
 
 fn local_snapshot(store: &Store) -> Result<(), Failure> {
+    snapshot(store, clock().format("%Y%m%d-%H").to_string())
+}
+
+pub fn before_replace(store: &Store) -> Result<(), Failure> {
+    snapshot(store, clock().format("%Y%m%d-%H%M%S%f-before-replace").to_string())
+}
+
+fn snapshot(store: &Store, stamp: String) -> Result<(), Failure> {
     let root = store.dir.join("local");
     fs::create_dir_all(&root)?;
-    let stamp = clock().format("%Y%m%d-%H").to_string();
     let path = root.join(format!("{stamp}.sqlite"));
-    if path.exists() {
-        return Ok(());
-    }
     let scratch = root.join(format!("{stamp}-{}.part", nonce()));
     let result = (|| -> Result<(), Failure> {
         {
@@ -470,9 +474,15 @@ fn local_snapshot(store: &Store) -> Result<(), Failure> {
             db.execute_batch(
                 "DELETE FROM devices; DELETE FROM codes; DELETE FROM leases; VACUUM;",
             )?;
+            let check: String = db.query_row("PRAGMA quick_check", [], |row| row.get(0))?;
+            if check != "ok" {
+                return Err("local snapshot validation failed".into());
+            }
         }
-        fs::File::open(&scratch)?.sync_all()?;
+        fs::OpenOptions::new().write(true).open(&scratch)?.sync_all()?;
         fs::rename(&scratch, &path)?;
+        let db = store.database.lock().map_err(|_| "storage unavailable")?;
+        put(&db, "last_local", &clock().format("%Y-%m-%d %H:%M").to_string())?;
         Ok(())
     })();
     if result.is_err() {
@@ -520,33 +530,29 @@ pub fn retained(list: &[Manifest]) -> BTreeSet<String> {
     result
 }
 
-fn perform(store: &Store, full: bool) -> Result<(), Failure> {
-    let _guard = store
-        .backup_lock
-        .try_lock()
-        .map_err(|_| "backup already running")?;
-    {
-        let db = store.database.lock().map_err(|_| "storage unavailable")?;
-        put(&db, "backup_status", "running")?;
-    }
-    let lock = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(store.dir.join("backup.lock"))?;
-    lock.try_lock()?;
+fn perform(store: &Store, full: bool) -> Result<&'static str, Failure> {
     local_snapshot(store)?;
+    let pending = {
+        let db = store.database.lock().map_err(|_| "storage unavailable")?;
+        value(&db, "pending_upload")?
+    };
+    if pending.is_empty()
+        && env::var_os("TATO_BACKUP_RECIPIENT").is_none()
+        && env::var_os("TATO_GITHUB_REPO").is_none()
+        && env::var_os("TATO_GITHUB_TOKEN_FILE").is_none()
+    {
+        return Ok("local");
+    }
     let key = env::var("TATO_BACKUP_RECIPIENT")
         .map_err(|_| "set TATO_BACKUP_RECIPIENT for encrypted exports")?
         .parse::<x25519::Recipient>()
         .map_err(|_| "invalid backup recipient")?;
     let now = clock();
     let full = full || now.day() == 1 || now.weekday().number_from_monday() == 7;
-    let pending = {
-        let db = store.database.lock().map_err(|_| "storage unavailable")?;
-        value(&db, "pending_upload")?
-    };
     let repo = env::var("TATO_GITHUB_REPO").ok();
+    if repo.is_none() && env::var_os("TATO_GITHUB_TOKEN_FILE").is_some() {
+        return Err("missing backup repository".into());
+    }
     let (dir, m) = if valid_id(&pending) {
         let path = store.dir.join("backups").join(&pending);
         let pending_manifest = manifest(&path)?;
@@ -564,12 +570,12 @@ fn perform(store: &Store, full: bool) -> Result<(), Failure> {
     } else {
         export(store, &key, full)?
     };
-    if let Some(repo) = repo {
+    if let Some(ref repo) = repo {
         {
             let db = store.database.lock().map_err(|_| "storage unavailable")?;
             put(&db, "pending_upload", &m.id)?;
         }
-        crate::github::publish(&repo, &dir, &m)?;
+        crate::github::publish(repo, &dir, &m)?;
     } else if !pending.is_empty() {
         return Err("a remote backup is waiting for its repository".into());
     }
@@ -616,23 +622,27 @@ fn perform(store: &Store, full: bool) -> Result<(), Failure> {
         let _ = fs::remove_file(root.join("manifest.json"));
         let _ = fs::remove_dir(root);
     }
-    Ok(())
+    Ok(if repo.is_some() { "uploaded" } else { "exported" })
 }
 
 pub fn run(store: &Store, full: bool) -> Result<(), String> {
-    let result = perform(store, full);
-    if result
-        .as_ref()
-        .err()
-        .is_some_and(|error| error.to_string().contains("already running"))
+    let _guard = store.backup_lock.try_lock().map_err(|_| "backup already running")?;
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(store.dir.join("backup.lock"))
+        .map_err(|e| e.to_string())?;
+    lock.try_lock().map_err(|e| e.to_string())?;
     {
-        return result.map_err(|error| error.to_string());
+        let db = store.database.lock().map_err(|_| "storage unavailable")?;
+        put(&db, "backup_status", "running").map_err(|e| e.to_string())?;
     }
-    if let Ok(db) = store.database.lock() {
-        let state = if result.is_ok() { "uploaded" } else { "failed" };
-        let _ = put(&db, "backup_status", state);
-    }
-    result.map_err(|e| e.to_string())
+    let result = perform(store, full);
+    let db = store.database.lock().map_err(|_| "storage unavailable")?;
+    let state = result.as_ref().copied().unwrap_or("failed");
+    put(&db, "backup_status", state).map_err(|e| e.to_string())?;
+    result.map(|_| ()).map_err(|e| e.to_string())
 }
 
 pub fn schedule(store: Store) {
@@ -646,14 +656,20 @@ pub fn schedule(store: Store) {
                     .lock()
                     .ok()
                     .and_then(|db| value(&db, "daily").ok());
-                if now.hour().is_multiple_of(6) {
-                    let _ = local_snapshot(&current);
-                }
                 if env::var_os("TATO_BACKUP_RECIPIENT").is_some()
                     && now.hour() >= 4
                     && last.as_deref() != Some(now.date_naive().to_string().as_str())
                 {
                     let _ = run(&current, false);
+                } else if now.hour().is_multiple_of(6) {
+                    let path = current.dir.join("local").join(now.format("%Y%m%d-%H.sqlite").to_string());
+                    if !path.exists() {
+                        if env::var_os("TATO_BACKUP_RECIPIENT").is_none() {
+                            let _ = run(&current, false);
+                        } else if let Ok(_guard) = current.backup_lock.try_lock() {
+                            let _ = local_snapshot(&current);
+                        }
+                    }
                 }
             })
             .await;

@@ -581,7 +581,7 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun sync(base: String = "", code: String = "", key: String = "", backup: Boolean = false,
-             reconcile: Boolean = false) {
+             reconcile: Boolean = false, downloadOnly: Boolean = false, replacement: Replacement? = null) {
         launchTask(if (backup) "正在提交备份" else "正在同步") {
             val result = withContext(Dispatchers.IO) {
                 val credentials = if (base.isNotBlank()) {
@@ -595,13 +595,21 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
                 if (backup) {
                     client.backup()
                     "备份请求已提交"
+                } else if (replacement != null) {
+                    val version = client.replace(replacement, app::connect)
+                    library.set("syncError", "")
+                    replacement.target.label + "完成 · 版本 " + version
                 } else if (client.needsReconciliation() && !reconcile) {
                     "检测到服务器恢复，请进入数据与同步核对"
                 } else {
-                    val version = if (reconcile) client.reconcile() else client.sync()
+                    val version = when {
+                        reconcile -> client.reconcile()
+                        downloadOnly -> client.download()
+                        else -> client.sync()
+                    }
                     library.set("lastSync", System.currentTimeMillis().toString())
                     library.set("syncError", "")
-                    "已同步至版本 " + version
+                    if (downloadOnly) "已拉取至版本 $version · 待上传 " + library.backlog() else "已同步至版本 $version"
                 }
             }
             status = result

@@ -558,6 +558,15 @@ fun AppearanceSettings(vm: LibraryViewModel, close: () -> Unit) {
 }
 
 @Composable
+private fun PairingHelp(addDevice: Boolean) {
+    var expanded by remember(addDevice) { mutableStateOf(false) }
+    TextButton(onClick = { expanded = !expanded }) {
+        Text(if (expanded) "收起说明" else if (addDevice) "如何添加设备？" else "如何生成一次性配对码？")
+    }
+    if (expanded) SelectionContainer { Text(pairingInstructions(addDevice), color = Ink, fontSize = 14.sp) }
+}
+
+@Composable
 fun SyncSheet(vm: LibraryViewModel, close: () -> Unit) {
     var base by remember { mutableStateOf("") }
     var code by remember { mutableStateOf("") }
@@ -575,7 +584,8 @@ fun SyncSheet(vm: LibraryViewModel, close: () -> Unit) {
     }
     var revoke by remember { mutableStateOf<Device?>(null) }
     var restore by remember { mutableStateOf(false) }
-    val info by backgroundValue("", vm.paired, vm.status) {
+    var replacement by remember { mutableStateOf<Replacement?>(null) }
+    val info by backgroundValue("", vm.paired, vm.status, refresh) {
         val quarantined = vm.library.quarantined()
         val scopeConflict = vm.library.setting("scope_conflict")
         "本地版本 " + vm.library.cursor() + " · 待同步 " + vm.library.backlog() +
@@ -597,17 +607,49 @@ fun SyncSheet(vm: LibraryViewModel, close: () -> Unit) {
                     else "目录恢复密钥未托管：服务器尚未配置备份公钥",
                     color = Hint
                 )
-                if (client.needsReconciliation()) {
+                val server = online?.first
+                val changed = server != null && server.generation != credentials.generation
+                if (changed) {
+                    Description("服务器已切换版本。请先保存需要保留的本机更改，再用服务器覆盖本机。")
+                } else if (client.needsReconciliation()) {
                     Text("服务器已从版本 " + credentials.restoredHead + " 恢复")
                     Button(onClick = { restore = true }) { Text("核对恢复点") }
                 } else {
-                    Button(onClick = { close(); vm.sync() }) { Text("立即同步") }
+                    Description("双向同步先拉取服务器更新，再上传本机修改。收藏、观看和进度分别合并。")
+                    Row {
+                        Button(onClick = { close(); vm.sync() }) { Text("立即双向同步") }
+                        TextButton(onClick = { close(); vm.sync(downloadOnly = true) }) { Text("仅拉取更新") }
+                    }
+                    Description("仅拉取会保留本机修改，后续自动同步仍会上传。")
                 }
+                server?.let {
+                    val plan = client.plan(it)
+                    Description("服务器版本 " + plan.head + " · 本机待上传 " + plan.pending)
+                    if (plan.head > 0) TextButton(onClick = {
+                        replacement = Replacement(ReplaceTarget.LOCAL, plan)
+                    }) { Text(ReplaceTarget.LOCAL.label) }
+                    if (credentials.admin && !changed && !client.needsReconciliation() && plan.head > plan.cursor &&
+                        plan.cursor + plan.pending > 0) TextButton(onClick = {
+                        replacement = Replacement(ReplaceTarget.SERVER, plan)
+                    }) { Text(ReplaceTarget.SERVER.label) }
+                }
+                replacement?.let { request ->
+                    AlertDialog(onDismissRequest = { replacement = null }, containerColor = Layer,
+                        title = { Text(request.target.label + "？") }, text = { Text(request.description) },
+                        confirmButton = { TextButton(onClick = {
+                            replacement = null
+                            close()
+                            vm.sync(replacement = request)
+                        }) { Text("确认覆盖") } },
+                        dismissButton = { TextButton(onClick = { replacement = null }) { Text("取消") } })
+                }
+                Description("服务器备份只保存已上传的数据。如有本机修改，请先双向同步。")
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(online?.first?.backupLabel ?: "等待服务器状态", Modifier.weight(1f), color = Hint)
                     Tool(Icons.Outlined.Refresh, "刷新状态") { refresh++ }
                 }
                 if (credentials.admin) TextButton(onClick = { close(); vm.sync(backup = true) }) { Text("请求服务器备份") }
+                PairingHelp(true)
                 for (device in online?.second.orEmpty()) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         val own = vm.library.device == device.id
@@ -640,7 +682,9 @@ fun SyncSheet(vm: LibraryViewModel, close: () -> Unit) {
             OutlinedTextField(base, { base = it }, Modifier.fillMaxWidth(), label = { Text("服务器 HTTPS 地址") }, singleLine = true)
             OutlinedTextField(code, { code = it }, Modifier.fillMaxWidth(), label = { Text("一次性配对码") },
                 singleLine = true, visualTransformation = PasswordVisualTransformation())
-            Description("首台设备生成恢复密钥并另行保管。其他设备填写同一密钥。")
+            Description("配对码由同步服务器生成，10 分钟内可用一次。")
+            PairingHelp(false)
+            Description("恢复密钥用于解密目录。首次建库时生成并保存，加入已有库请填写原密钥。")
             OutlinedTextField(key, { key = it }, Modifier.fillMaxWidth(), label = { Text("恢复密钥") },
                 visualTransformation = PasswordVisualTransformation(), singleLine = true)
             Row {

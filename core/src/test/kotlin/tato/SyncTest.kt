@@ -10,6 +10,23 @@ import kotlin.test.*
 import org.junit.Assume.assumeTrue
 
 class SyncTest {
+    @Test fun onlyExactContiguousReceiptsConfirmThePendingPrefix() = Library(":memory:").use { db ->
+        val video = Video("user", "a", "标题", "1", 3)
+        db.ingest(listOf(Item(video, "")))
+        db.act(listOf(video.fileId), Action.WATCH)
+        val sent = db.pending()
+        val receipts = sent.mapIndexed { index, change -> Receipt(change.id, index + 1L) }
+        assertFalse(db.acceptUpload("g", sent, receipts.dropLast(1)))
+        assertFalse(db.acceptUpload("g", sent, receipts.map { it.copy(seq = it.seq + 1) }))
+        assertFalse(db.acceptUpload("g", sent, receipts.map { it.copy(id = "other") }))
+        assertEquals(0L, db.cursor())
+        assertEquals(sent, db.pending())
+        assertTrue(db.acceptUpload("g", sent, receipts))
+        assertFalse(db.acceptUpload("g", sent, receipts))
+        assertEquals(0L, db.backlog())
+        assertTrue(db.watched(video.fileId))
+    }
+
     @Test fun encryptedPayloadIsBoundToOperationAndKey() {
         Library(":memory:").use { library ->
             library.ingest(listOf(Item(Video("user", "a", "敏感标题", "1", 3), "https://invalid.local/?local-only")))
@@ -19,12 +36,50 @@ class SyncTest {
             assertEquals(envelope, library.sealed(change, cipher))
             assertFalse(envelope.blob.contains("敏感标题"))
             assertEquals(change, cipher.open(envelope).change)
+            assertFailsWith<IllegalStateException> { cipher.open(cipher.seal(change.copy(schema = 2))) }
             assertFails { cipher.open(envelope.copy(kind = "user")) }
             assertFails { LibraryCipher(newLibraryKey()).open(envelope) }
         }
     }
 
-    @Test fun twoRealClientsAndServer() {
+    @Test fun overwriteUsesConfirmedVersionsAndKeepsDeviceSettings() = withServer { endpoint, key, code ->
+        Library(":memory:").use { a ->
+            Library(":memory:").use { b ->
+                val phone = SyncClient(a, SyncClient.pair(a, endpoint, code(), key, "phone"))
+                val win = SyncClient(b, SyncClient.pair(b, endpoint, code(), key, "desktop"))
+                val video = Video("personal", "A", "test", "1", 1)
+                a.ingest(listOf(Item(video, "https://example.invalid/local")))
+                phone.sync()
+                win.download()
+                b.act(listOf(video.fileId), Action.WATCH)
+                win.sync()
+                repeat(130) { a.act(listOf(video.fileId), Action.LATER, it % 2 == 0) }
+                val stale = phone.plan(phone.status())
+                b.act(listOf(video.fileId), Action.FAVORITE)
+                win.sync()
+                assertFails { phone.replaceServer(stale) }
+                val updated = phone.replaceServer(phone.plan(phone.status()))
+                val current = SyncClient(a, updated)
+                current.download()
+                assertEquals(0L, a.backlog())
+                assertFails { win.sync() }
+                b.set("volume", "42")
+                val restored = SyncClient(b, win.replaceLocal(win.plan(win.status())))
+                assertEquals("42", b.setting("volume"))
+                assertFalse(b.watched(video.fileId))
+                assertEquals(a.cursor(), restored.sync())
+                a.act(listOf(video.fileId), Action.WATCH)
+                current.download()
+                assertEquals(1L, a.backlog())
+                current.replaceLocal(current.plan(current.status()))
+                assertEquals(0L, a.backlog())
+                assertFalse(a.watched(video.fileId))
+                assertTrue(a.page().items.single().playable)
+            }
+        }
+    }
+
+    private fun withServer(run: (String, String, () -> String) -> Unit) {
         val ext = if (System.getProperty("os.name").startsWith("Windows")) ".exe" else ""
         val exe = File("../server/target/debug/tato-sync$ext").absoluteFile
         assumeTrue("Build server first", exe.isFile)
@@ -46,8 +101,15 @@ class SyncTest {
         val server = start("serve", "--bind", host)
         try {
             check(server.inputStream.bufferedReader().readLine().contains("Listening"))
-            val key = newLibraryKey()
-            val endpoint = "http://$host"
+            run("http://$host", newLibraryKey(), ::code)
+        } finally {
+            server.destroyForcibly()
+            server.waitFor(5, TimeUnit.SECONDS)
+            base.deleteRecursively()
+        }
+    }
+
+    @Test fun twoRealClientsAndServer() = withServer { endpoint, key, code ->
             Library(":memory:").use { a ->
                 Library(":memory:").use { b ->
                     val phonePairing = SyncClient.pair(a, endpoint, code(), key, "Android")
@@ -62,6 +124,16 @@ class SyncTest {
                     repeat(140) { i -> a.act(listOf(items[i].video.fileId), Action.WATCH) }
                     assertEquals(143L, phone.sync())
                     assertEquals(143L, win.sync())
+                    phone.backup()
+                    val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+                    var status = phone.status()
+                    while (status.backup_status in setOf("", "running") && System.nanoTime() < deadline) {
+                        Thread.sleep(50)
+                        status = phone.status()
+                    }
+                    assertEquals("local", status.backup_status)
+                    assertTrue(status.last_local.isNotBlank())
+                    assertContains(status.backupLabel, "未启用异地备份")
                     val night = a.saveList("Night", include = listOf(items.first().video.fileId))
                     val travel = b.saveList("Travel", include = listOf(items.first().video.fileId))
                     phone.sync()
@@ -161,15 +233,5 @@ class SyncTest {
                     assertEquals(0L, a.backlog())
                 }
             }
-        } finally {
-            server.destroyForcibly()
-            server.waitFor(5, TimeUnit.SECONDS)
-            for (file in listOf("directory.sqlite", "directory.sqlite-shm", "directory.sqlite-wal")) {
-                base.resolve(file).delete()
-            }
-            base.resolve("local").listFiles().orEmpty().forEach { it.delete() }
-            base.resolve("local").delete()
-            base.delete()
-        }
     }
 }
