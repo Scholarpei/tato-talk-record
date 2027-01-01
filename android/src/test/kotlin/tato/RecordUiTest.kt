@@ -682,6 +682,62 @@ class RecordUiTest {
     }
 
     @Test
+    fun sleepTimerReplacementSurvivesOriginalDeadlineAndExpiresOnce() {
+        loadCatalog()
+        visible("海岸").performTouchInput { click() }
+        visible("此设备缺少该视频的播放来源")
+        fun options() = ui.onNodeWithContentDescription("播放选项").performClick()
+        options()
+        choose("定时关闭")
+        choose("15 分钟")
+        options()
+        choose("定时关闭 · 剩余 15 分钟")
+        choose("60 分钟")
+        ui.waitForIdle()
+        shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMinutes(15))
+        ui.mainClock.advanceTimeBy(15 * 60_000L + 1000)
+        options()
+        ui.onNodeWithText("定时关闭 · 剩余", substring = true).assertIsDisplayed()
+        shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMinutes(45))
+        ui.mainClock.advanceTimeBy(45 * 60_000L)
+        ui.onNodeWithText("定时关闭").assertIsDisplayed()
+        ui.onNodeWithText("定时关闭 · 剩余", substring = true).assertDoesNotExist()
+    }
+
+    @Test
+    fun playbackOptionsRememberBackgroundAndExposeAccessibleQueueControls() {
+        loadCatalog()
+        visible("海岸").performTouchInput { click() }
+        visible("此设备缺少该视频的播放来源")
+        fun options() = ui.onNodeWithContentDescription("播放选项").performClick()
+        options()
+        choose("后台音频播放")
+        assertTrue(PlaybackOptions(app).background)
+        choose("定时关闭")
+        listOf(15, 30, 60).forEach { visible("$it 分钟") }
+        choose("播完本条")
+        options()
+        choose("定时关闭 · 播完本条")
+        choose("取消定时")
+        options()
+        choose("定时关闭")
+        choose("30 分钟")
+        options()
+        choose("定时关闭 · 剩余 30 分钟")
+        choose("取消定时")
+        options()
+        choose("手势说明")
+        visible("播放手势")
+        visible("知道了").performClick()
+        ui.waitForIdle()
+        assertTrue(!PlaybackOptions(app).firstUse)
+        val actions = ui.onNodeWithContentDescription("视频画面").fetchSemanticsNode()
+            .config[SemanticsActions.CustomActions]
+        ui.runOnIdle { actions.single { it.label == "下一条" }.action() }
+        visible("2 / 3")
+    }
+
+    @Test
     fun horizontalSwipeUsesScreenSpanWithCornerCancelWhilePortraitVerticalSwipeAdvances() {
         loadCatalog()
         visible("海岸").performTouchInput { click() }

@@ -13,6 +13,7 @@ import android.view.SurfaceView
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.ui.input.pointer.PointerEvent
 import androidx.media3.ui.AspectRatioFrameLayout
+import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.compose.BackHandler
@@ -43,12 +44,16 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalAccessibilityManager
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalViewConfiguration
+import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -64,6 +69,7 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.Tracks
@@ -75,6 +81,7 @@ import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.collectLatest
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -97,6 +104,7 @@ internal fun RecordApp.createPlayer(): ExoPlayer {
         .setAudioAttributes(AudioAttributes.Builder()
             .setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(), true)
         .setHandleAudioBecomingNoisy(true)
+        .setWakeMode(C.WAKE_MODE_NETWORK)
         .setLoadControl(buffer)
         .build()
 }
@@ -167,7 +175,9 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
     val activity = context as? Activity
     val owner = LocalLifecycleOwner.current
     val media = vm.app.media
-    val player = remember { vm.app.createPlayer() }
+    val options = remember { PlaybackOptions(context) }
+    var stopped by remember { mutableStateOf(false) }
+    var sleepExpired by remember { mutableStateOf(false) }
     var index by remember { mutableIntStateOf(queue.index) }
     var attempt by remember { mutableIntStateOf(0) }
     var help by remember { mutableStateOf<String?>(null) }
@@ -235,17 +245,18 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
         LaunchedEffect(Unit) { vm.leavePlayer() }
         return
     }
-    var selectedVersion by remember(card.video.rowId) { mutableStateOf<Video?>(null) }
+    val player = remember { vm.app.createPlayer() }
+    var selectedVersion by remember { mutableStateOf<Video?>(null) }
     val video = selectedVersion ?: card.video
     var zoom by remember(video.rowId, fullscreen, aspect) { mutableFloatStateOf(1f) }
-    var compatibility by remember(video.rowId, attempt) { mutableStateOf<PlatformPlayback?>(null) }
+    var compatibility by remember { mutableStateOf<PlatformPlayback?>(null) }
     fun seekPlayer(position: Long) {
         compatibility?.restart(position) ?: player.seekTo(position)
     }
     LaunchedEffect(video.rowId) { vm.downloads.refreshExisting(video) }
-    val failedSources = remember(video.rowId) { mutableSetOf<String>() }
-    var retryAt by remember(video.rowId) { mutableStateOf<Long?>(null) }
-    var downloadTarget by remember(video.rowId) { mutableStateOf<Pair<Video, String>?>(null) }
+    val failedSources = remember { mutableSetOf<String>() }
+    var retryAt by remember { mutableStateOf<Long?>(null) }
+    var downloadTarget by remember { mutableStateOf<Pair<Video, String>?>(null) }
     fun startDownload() {
         val target = downloadTarget
         TatoDiagnostics.info(
@@ -262,13 +273,8 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
         } else vm.downloads.toggle(target.first, target.second)
     }
     // Keyed per video so the first drag on the next clip cannot show the previous clip's picture.
-    var previewFrame by remember(video.rowId) { mutableStateOf<Pair<Long, Bitmap>?>(null) }
-    val preview = remember(video.rowId, attempt) {
-        FramePreview(context.applicationContext).also { created ->
-            created.onFrame = { bucket, bitmap -> previewFrame = bucket to bitmap }
-        }
-    }
-    DisposableEffect(preview) { onDispose { preview.close() } }
+    var previewFrame by remember { mutableStateOf<Pair<Long, Bitmap>?>(null) }
+    var preview by remember { mutableStateOf<FramePreview?>(null) }
 
     fun save(end: Boolean = false) {
         current?.checkpoint(end)?.let(vm::progress)
@@ -286,7 +292,7 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
         while (target in cards.indices && skipDisliked && cards[target].disliked && target != index) target += direction
         if (target !in cards.indices || target == index) {
             vm.notice(if (direction > 0) "已到末尾" else "已是第一条")
-            if (direction > 0 && card.disliked) leave()
+            if (direction > 0 && cards.getOrNull(index)?.disliked == true) leave()
             return
         }
         changing = true
@@ -295,7 +301,10 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
         player.stop()
         lease?.close()
         media.prioritizePlayback()
+        if (!automatic) sleepExpired = false
         explicitPlay = !automatic
+        selectedVersion = null
+        if (options.stopAtEnd) options.timer()
         index = target
     }
     LaunchedEffect(Unit) {
@@ -324,8 +333,8 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
         applyDirection()
         activity?.let { setSystemBarsHidden(it, true) }
     }
-    LaunchedEffect(direction, videoWidth, videoHeight, video.rowId) {
-        if (fullscreen) applyDirection()
+    LaunchedEffect(direction, videoWidth, videoHeight, video.rowId, options.pip) {
+        if (fullscreen && !options.pip) applyDirection()
     }
     fun exitFullscreen() {
         if (!fullscreen) return
@@ -336,19 +345,62 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
         activity?.let { setSystemBarsHidden(it, false) }
     }
 
+    fun enterPip(): Boolean {
+        if (player.currentMediaItem == null || player.playbackState == Player.STATE_IDLE) return false
+        return activity?.enterPlayerPip(videoWidth, videoHeight) == true
+    }
+    PlayerPip(activity as? ComponentActivity, options) {
+        if (player.isPlaying && !capturing && !expanded && !options.guide) enterPip()
+    }
+    fun back() {
+        if (options.autoPip && player.isPlaying && enterPip()) return
+        leave()
+    }
+    fun stopForSleep() {
+        options.timer()
+        sleepExpired = true
+        player.pause()
+        save()
+        chrome = true
+        countdown = null
+        TatoDiagnostics.info("player", "sleep expired posMs=${player.currentPosition}")
+    }
+    LaunchedEffect(player) {
+        // A deadline survives clip changes. Recalculate on return from deep sleep,
+        // where Handler delays use uptime but the timer uses elapsed realtime.
+        snapshotFlow { options.deadline to stopped }.collectLatest { (deadline, _) ->
+            if (deadline > 0) {
+                delay((deadline - SystemClock.elapsedRealtime()).coerceAtLeast(0))
+                if (options.deadline == deadline) stopForSleep()
+            }
+        }
+    }
     DisposableEffect(player, owner) {
+        val connection = PlaybackConnection(vm.app, player, { step ->
+            TatoDiagnostics.info("player", "media skip=$step index=$index")
+            advance(step, skipDisliked = step > 0)
+        }, ::seekPlayer)
         // A previous fullscreen session left the wall locked to portrait; let this one follow the device.
         activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_PAUSE) {
-                player.pause()
-                media.prioritizePlayback()
-                save()
+            when (event) {
+                Lifecycle.Event.ON_PAUSE -> save()
+                Lifecycle.Event.ON_STOP -> {
+                    stopped = true
+                    if (!options.background || options.pip) player.pause()
+                    media.prioritizePlayback()
+                    save()
+                    TatoDiagnostics.info("player", "background playing=${player.isPlaying} posMs=${player.currentPosition}")
+                }
+                Lifecycle.Event.ON_START -> stopped = false
+                else -> Unit
             }
         }
         owner.lifecycle.addObserver(observer)
         onDispose {
             owner.lifecycle.removeObserver(observer)
+            connection.close()
+            preview?.close()
             player.release()
             lease?.close()
             media.prioritizePlayback()
@@ -367,7 +419,7 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
         hud = null
         TatoDiagnostics.info("player", "locked=$value")
     }
-    AutoFullscreen(autoEnter || autoExit) { horizontal ->
+    AutoFullscreen(!options.pip && (autoEnter || autoExit)) { horizontal ->
         if (!locked && !capturing) {
             if (horizontal && autoEnter) enterFullscreen()
             if (!horizontal && autoExit) exitFullscreen()
@@ -377,18 +429,19 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
         when {
             locked -> setLock(false)
             fullscreen -> exitFullscreen()
-            else -> leave()
+            else -> back()
         }
     }
 
     var speedMenu by remember { mutableStateOf(false) }
-    val holdControls = displayMenu || speedMenu || capturing || locked
+    val accessibility = LocalAccessibilityManager.current
+    val holdControls = options.menu || options.guide || displayMenu || speedMenu || capturing || locked
     LaunchedEffect(chrome, playing, seek, waiting, expanded, subtitleMenu, holdControls) {
         if (holdControls) return@LaunchedEffect
         // Bilibili-style: controls fade while the video plays in either orientation, and stay
         // while paused, buffering, scrubbing or with a sheet open.
         if (chrome && playing && seek == null && !waiting && !expanded && !subtitleMenu) {
-            delay(4000)
+            delay(accessibility?.calculateRecommendedTimeoutMillis(4000, containsControls = true) ?: 4000)
             chrome = false
         }
     }
@@ -415,7 +468,10 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
         }
     }
 
-    LaunchedEffect(video.rowId, attempt) {
+    suspend fun CoroutineScope.playClip(card: Card, video: Video) {
+        compatibility = null
+        preview?.close()
+        preview = null
         if (queue.review == null) vm.playingWallCard(card)
         changing = false
         cancelAdvance = false
@@ -431,6 +487,7 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
         peakLanes = 0
         throughput = "0.0"
         player.stop()
+        playing = false
         subtitles = emptyList()
         subtitleMenu = false
         player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
@@ -470,6 +527,7 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
             runCatching { media.locate(video, excluded, allowRetained = retained) }.getOrNull()
         }
         if (target == null) {
+            player.clearMediaItems()
             waiting = false
             help = when {
                 excluded.isNotEmpty() -> "同一文件的可用来源均读取失败"
@@ -477,7 +535,7 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
                 video.unavailable -> "原消息已失效，当前无法读取文件。本地记录已保留。"
                 else -> "此设备缺少该视频的播放来源"
             }
-            return@LaunchedEffect
+            return
         }
         val (source, address) = target
         downloadTarget = source to address
@@ -492,12 +550,25 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
             val startup = vm.app.startupLanes(source)
             vm.app.bridge.lease(source, address, startupLanes = startup).also { lease = it }.url
         }
-        preview.open(playable, source.size)
+        val frames = FramePreview(context.applicationContext)
+        preview = frames
+        frames.onFrame = { bucket, bitmap -> if (preview === frames) previewFrame = bucket to bitmap }
+        var previewOpened = false
+        fun warmPreview(position: Long) {
+            if (previewOpened || stopped) return
+            previewOpened = true
+            frames.open(playable, source.size)
+            frames.durationMs = duration
+            frames.request(position)
+        }
         val (watch, resume) = withContext(Dispatchers.IO) {
             vm.library.session(source, vm.seconds * 1000L) to vm.library.playhead(source.fileId)
         }
         current = watch
-        val item = MediaItem.fromUri(playable)
+        val metadata = MediaMetadata.Builder()
+            .setTitle(video.caption.ifBlank { video.fileName.ifBlank { "映迹" } })
+            .setArtist(video.chatName).build()
+        val item = MediaItem.Builder().setUri(playable).setMediaId(video.fileId).setMediaMetadata(metadata).build()
         val namedMkv = source.fileName.endsWith(".mkv", true) || video.fileName.endsWith(".mkv", true)
         var platformVideo = false
         var initialSubtitles = true
@@ -542,7 +613,10 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 if (watch !== current) return
                 playing = isPlaying
+                if (isPlaying) sleepExpired = false
+                TatoDiagnostics.info("player", "playing=$isPlaying index=$index posMs=${player.currentPosition} background=$stopped")
                 watch.sample(SystemClock.elapsedRealtime(), player.currentPosition, isPlaying, player.duration, player.playbackParameters.speed)
+                if (!isPlaying && stopped) save()
             }
             override fun onVideoSizeChanged(videoSize: VideoSize) {
                 if (watch !== current) return
@@ -558,17 +632,18 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
                 if (watch !== current) return
                 TatoDiagnostics.info("player", "first frame file=${source.fileId.take(8)} platform=$platformVideo " +
                     "posMs=${player.currentPosition} mime=${player.videoFormat?.sampleMimeType}")
-                preview.playbackSettled()
+                frames.playbackSettled()
             }
             override fun onPlaybackStateChanged(state: Int) {
                 if (watch !== current) return
                 waiting = state == Player.STATE_BUFFERING
                 if (waiting) media.prioritizePlayback()
-                if (state == Player.STATE_READY || state == Player.STATE_ENDED) preview.playbackSettled()
+                if (state == Player.STATE_READY || state == Player.STATE_ENDED) frames.playbackSettled()
                 if (state == Player.STATE_ENDED && !changing) {
                     save(true)
                     when {
-                        cancelAdvance -> Unit
+                        options.stopAtEnd -> stopForSleep()
+                        sleepExpired || cancelAdvance -> Unit
                         order == PlayRepeat.SINGLE -> seekPlayer(0)
                         order.advances -> advance(1, automatic = true, wrap = order == PlayRepeat.LOOP)
                     }
@@ -578,7 +653,7 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
                 if (watch !== current) return
                 TatoDiagnostics.error("player", "media3 playback error code=${error.errorCode}", generateSequence<Throwable>(error) { it.cause }.last())
                 media.prioritizePlayback()
-                preview.playbackSettled()
+                frames.playbackSettled()
                 if (error.errorCode in 2000..2999 && card.sources > 1 && failedSources.add(source.rowId)) {
                     retryAt = player.currentPosition.coerceAtLeast(0)
                     save()
@@ -602,31 +677,33 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
             player.setMediaItem(item, start)
             player.prepare()
             player.setPlaybackSpeed(speed)
-            player.playWhenReady = true
+            player.playWhenReady = !sleepExpired && (!stopped || options.background)
             // Warm the frame at the opening position so the first drag has something to show while
             // the requested keyframe is still being decoded.
-            preview.durationMs = duration
-            preview.request(start)
+            warmPreview(start)
             var lastWrite = 0L
             var lastCacheScan = 0L
             var marked = card.watched
             while (isActive && current === watch) {
-                if (!owner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
-                    // Backgrounded playback keeps the listener and the player,
-                    // but stops disk scans, database writes and speculative
-                    // downloads until the screen is visible again.
-                    delay(500)
-                    continue
-                }
-                delay(250)
+                delay(if (stopped) 1000 else 250)
                 if (current !== watch) break
-                compatibility?.checkFrames()
+                if (options.deadline > 0 && SystemClock.elapsedRealtime() >= options.deadline) stopForSleep()
+                if (stopped && !player.isPlaying) continue
                 time = player.currentPosition
                 bufferedUntil = player.bufferedPosition
                 if (player.duration > 0) duration = player.duration
                 reportObservedMedia()
-                preview.durationMs = duration
-                countdown = if (!cancelAdvance && order.advances && player.isPlaying && seek == null && duration > 0)
+                watch.sample(SystemClock.elapsedRealtime(), time, player.isPlaying && seek == null, duration, player.playbackParameters.speed)
+                if (watch.elapsed - lastWrite >= 5000 || (!marked && watch.reached)) {
+                    lastWrite = watch.elapsed
+                    save()
+                    if (watch.reached) marked = true
+                }
+                if (stopped) continue
+                warmPreview(time)
+                compatibility?.checkFrames()
+                frames.durationMs = duration
+                countdown = if (!options.stopAtEnd && !cancelAdvance && order.advances && player.isPlaying && seek == null && duration > 0)
                     ((duration - time + 999) / 1000).toInt().takeIf { it in 1..5 } else null
                 val clock = SystemClock.elapsedRealtime()
                 if (ticket != null) {
@@ -652,12 +729,6 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
                     lastCacheScan = clock
                     cachedSpans = withContext(Dispatchers.IO) { vm.app.media.cache.cachedSpans(source) }
                 }
-                watch.sample(SystemClock.elapsedRealtime(), time, player.isPlaying && seek == null, duration, player.playbackParameters.speed)
-                if (watch.elapsed - lastWrite >= 5000 || (!marked && watch.reached)) {
-                    lastWrite = watch.elapsed
-                    save()
-                    if (watch.reached) marked = true
-                }
                 val plan = PlaybackBudget.next(player.bufferedPosition - time, player.isPlaying,
                     seek != null, duration > 0 && player.bufferedPosition >= duration, vm.app.metered)
                 val upcoming = cards.asSequence().drop(index + 1).filterNot { it.disliked }
@@ -670,7 +741,25 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
         }
     }
 
+    // A stopped Activity has no Compose frames. React to queue mutations directly
+    // so headset skips, automatic advance and source retries also work screen-off.
+    LaunchedEffect(player) {
+        var lastRow: String? = null
+        snapshotFlow { Triple(index, selectedVersion?.rowId, attempt) }.collectLatest { (position) ->
+            val next = cards.getOrNull(position) ?: return@collectLatest
+            val selected = selectedVersion ?: next.video
+            if (lastRow != selected.rowId) {
+                failedSources.clear()
+                retryAt = null
+                lastRow = selected.rowId
+            }
+            // Source lookup suspends on IO. Resume all player access on its application thread.
+            withContext(Dispatchers.Main.immediate) { playClip(next, selected) }
+        }
+    }
+
     fun toggle() {
+        sleepExpired = false
         if (player.isPlaying) {
             player.pause()
             save()
@@ -730,7 +819,7 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
         if (seekCancel) return
         val span = if (vm.seekSpan == SEEK_SPAN_WHOLE) duration else vm.seekSpan * 1000L
         seek = (seekOrigin + totalX / width * span).coerceIn(0f, duration.toFloat())
-        preview.request(seek!!.toLong())
+        preview?.request(seek!!.toLong())
     }
     fun seekEnd() {
         hud = null
@@ -822,7 +911,7 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
             modifier = Modifier.weight(1f),
             onValueChange = {
                 if (seek == null) seekOrigin = time
-                seek = it; media.prioritizePlayback(); preview.request(it.toLong())
+                seek = it; media.prioritizePlayback(); preview?.request(it.toLong())
             },
             onValueChangeFinished = {
                 seek?.toLong()?.let { target ->
@@ -845,8 +934,10 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
             keepScreenOn = playing
         } }, update = {
             it.keepScreenOn = playing
-            it.subtitleView?.let { view -> subtitleStyle.applyTo(view, chrome && landscape) }
-        }, modifier = Modifier.videoBounds(aspect, videoWidth, videoHeight, zoom))
+            it.subtitleView?.let { view -> subtitleStyle.applyTo(view, !options.pip && chrome && landscape) }
+        }, modifier = if (options.pip) Modifier.videoBounds(VideoAspect.FIT, videoWidth, videoHeight, 1f)
+            else Modifier.videoBounds(aspect, videoWidth, videoHeight, zoom))
+        if (options.pip) return@Box
         if (locked) {
             Box(Modifier.align(Alignment.CenterStart).padding(16.dp).background(Color.Black.copy(alpha = .6f), CircleShape)) {
                 Tool(Icons.Outlined.Lock, "解锁") { setLock(false) }
@@ -856,7 +947,19 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
         // One recognizer owns the picture so a tap never waits for the double-tap timeout and
         // drags are classified once by direction and zone: portrait swipes switch clips, landscape
         // side swipes adjust brightness and volume, the middle toggles fullscreen.
-        Box(Modifier.fillMaxSize().pointerInput(video.rowId, attempt, landscape, fullscreen, aspect) {
+        Box(Modifier.fillMaxSize().semantics {
+            contentDescription = "视频画面"
+            onClick(if (chrome) "隐藏控制栏" else "显示控制栏") { chrome = !chrome; true }
+            customActions = listOf(
+                CustomAccessibilityAction(if (playing) "暂停" else "播放") { toggle(); true },
+                CustomAccessibilityAction("快退 10 秒") { skip(false); true },
+                CustomAccessibilityAction("快进 10 秒") { skip(true); true },
+                CustomAccessibilityAction("上一条") { advance(-1, false); true },
+                CustomAccessibilityAction("下一条") { advance(1); true },
+                CustomAccessibilityAction(if (fullscreen) "退出全屏" else "全屏") { toggleFullscreen(); true },
+                CustomAccessibilityAction("手势说明") { options.guide = true; true }
+            )
+        }.pointerInput(video.rowId, attempt, landscape, fullscreen, aspect) {
             fun pinch(event: PointerEvent): Boolean {
                 if (!fullscreen || event.changes.size < 2) return false
                 lastTap = null
@@ -1027,7 +1130,7 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
             Column(Modifier.fillMaxSize()) {
                 Column(Modifier.fillMaxWidth().background(TopScrim).statusBarsPadding()) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Tool(Icons.AutoMirrored.Outlined.ArrowBack, "返回") { leave() }
+                        Tool(Icons.AutoMirrored.Outlined.ArrowBack, "返回") { back() }
                         Text("${index + 1} / ${cards.size}", color = Ink)
                         if (landscape) Text(
                             listOf(video.chatName, video.caption.ifBlank { video.fileName }).filter { it.isNotBlank() }.joinToString(" · "),
@@ -1089,8 +1192,12 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
                             onDownload = ::startDownload,
                             onCancel = { vm.downloads.cancel(video.fileId) }
                         )
+                        PlaybackOptionsButton(options) {
+                            if (!enterPip()) vm.notice("无法进入画中画，请检查播放状态和系统权限")
+                        }
                         Tool(Icons.Outlined.MoreVert, "更多") { expanded = true }
                     }
+                    if (fullscreen) FullscreenStatus()
                     if (lease != null && vm.diagnostics) {
                         val ahead = (bufferedUntil - time).coerceAtLeast(0) / 1000
                         Text("实际 $activeLanes/${vm.app.bridge.parallelism} 路 · 峰值 $peakLanes 路 · $throughput MB/s · 缓冲 ${ahead}s",
@@ -1165,7 +1272,7 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
                 else if (videoWidth > 0 && videoHeight > 0) videoWidth.toFloat() / videoHeight else 16f / 9f
             val height = minOf(vm.previewSize.heightDp.dp, maxHeight, maxWidth / aspect)
             val width = height * aspect
-            val ready = previewFrame?.first == preview.bucket(target)
+            val ready = previewFrame?.first == preview?.bucket(target)
             // The last frame stays at full brightness while the next one decodes. Dimming it on
             // every bucket made fast scrubs flicker, so only a slow frame gets the corner spinner.
             var slowFrame by remember { mutableStateOf(false) }
@@ -1205,6 +1312,10 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
         }
     }
 
+    LaunchedEffect(playing, options.pip) {
+        if (options.firstUse && playing && !options.pip) options.guide = true
+    }
+    if (options.guide && !options.pip) GestureGuide(options, vm.slideFullscreen)
     if (expanded) CardActions(vm, card.copy(video = video), { expanded = false }, choose = null,
         playVersion = { target ->
             save()
@@ -1217,6 +1328,7 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
                 failedSources.clear()
                 attempt++
             }
+            sleepExpired = false
             selectedVersion = target
         })
 }
