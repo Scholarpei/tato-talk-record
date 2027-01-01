@@ -9,6 +9,10 @@ import android.content.res.Configuration
 import android.os.SystemClock
 import android.provider.Settings
 import android.view.WindowManager
+import android.view.SurfaceView
+import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.ui.input.pointer.PointerEvent
+import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.compose.BackHandler
@@ -192,6 +196,15 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
     var speed by remember { mutableFloatStateOf(vm.speed) }
     var fullscreen by remember { mutableStateOf(false) }
     var chrome by remember { mutableStateOf(true) }
+    val display = remember { context.getSharedPreferences("player-display", 0) }
+    var aspect by remember { mutableStateOf(VideoAspect.entries.firstOrNull { it.name == display.getString("aspect", null) } ?: VideoAspect.FIT) }
+    var direction by remember { mutableStateOf(FullDirection.entries.firstOrNull { it.name == display.getString("direction", null) } ?: FullDirection.VIDEO) }
+    var autoEnter by remember { mutableStateOf(display.getBoolean("enter", false)) }
+    var autoExit by remember { mutableStateOf(display.getBoolean("exit", false)) }
+    var locked by remember { mutableStateOf(false) }
+    var displayMenu by remember { mutableStateOf(false) }
+    var capturing by remember { mutableStateOf(false) }
+    var surface by remember { mutableStateOf<SurfaceView?>(null) }
     var videoWidth by remember { mutableIntStateOf(0) }
     var videoHeight by remember { mutableIntStateOf(0) }
     var seekOrigin by remember { mutableLongStateOf(0) }
@@ -224,6 +237,7 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
     }
     var selectedVersion by remember(card.video.rowId) { mutableStateOf<Video?>(null) }
     val video = selectedVersion ?: card.video
+    var zoom by remember(video.rowId, fullscreen, aspect) { mutableFloatStateOf(1f) }
     var compatibility by remember(video.rowId, attempt) { mutableStateOf<PlatformPlayback?>(null) }
     fun seekPlayer(position: Long) {
         compatibility?.restart(position) ?: player.seekTo(position)
@@ -293,21 +307,30 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
 
     // The centre button owns play and pause, the bottom button owns fullscreen. Tapping the picture
     // only shows or hides the controls, so a paused video stays paused whatever the user taps.
-    fun enterFullscreen() {
-        if (fullscreen) return
-        fullscreen = true
+    fun applyDirection() {
         val portraitVideo = when {
             videoWidth > 0 && videoHeight > 0 -> videoHeight > videoWidth
             video.width > 0 && video.height > 0 -> video.height > video.width
             else -> false
         }
-        activity?.requestedOrientation = if (portraitVideo) ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
-            else ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        val requested = direction.orientation(portraitVideo)
+        if (activity?.requestedOrientation == requested) return
+        activity?.requestedOrientation = requested
+        TatoDiagnostics.info("player", "fullscreen direction=$direction portrait=$portraitVideo")
+    }
+    fun enterFullscreen() {
+        if (fullscreen) return
+        fullscreen = true
+        applyDirection()
         activity?.let { setSystemBarsHidden(it, true) }
+    }
+    LaunchedEffect(direction, videoWidth, videoHeight, video.rowId) {
+        if (fullscreen) applyDirection()
     }
     fun exitFullscreen() {
         if (!fullscreen) return
         fullscreen = false
+        displayMenu = false
         chrome = true
         activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
         activity?.let { setSystemBarsHidden(it, false) }
@@ -335,9 +358,33 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
             activity?.let { setSystemBarsHidden(it, false) }
         }
     }
-    BackHandler { if (fullscreen) exitFullscreen() else leave() }
+    fun setLock(value: Boolean) {
+        locked = value
+        chrome = true
+        lastTap = null
+        skipHint = null
+        seek = null
+        hud = null
+        TatoDiagnostics.info("player", "locked=$value")
+    }
+    AutoFullscreen(autoEnter || autoExit) { horizontal ->
+        if (!locked && !capturing) {
+            if (horizontal && autoEnter) enterFullscreen()
+            if (!horizontal && autoExit) exitFullscreen()
+        }
+    }
+    BackHandler {
+        when {
+            locked -> setLock(false)
+            fullscreen -> exitFullscreen()
+            else -> leave()
+        }
+    }
 
-    LaunchedEffect(chrome, playing, seek, waiting, expanded, subtitleMenu) {
+    var speedMenu by remember { mutableStateOf(false) }
+    val holdControls = displayMenu || speedMenu || capturing || locked
+    LaunchedEffect(chrome, playing, seek, waiting, expanded, subtitleMenu, holdControls) {
+        if (holdControls) return@LaunchedEffect
         // Bilibili-style: controls fade while the video plays in either orientation, and stay
         // while paused, buffering, scrubbing or with a sheet open.
         if (chrome && playing && seek == null && !waiting && !expanded && !subtitleMenu) {
@@ -740,7 +787,6 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
         Tool(if (playing) Icons.Outlined.Pause else Icons.Outlined.PlayArrow, "播放或暂停") { toggle() }
         Tool(Icons.Outlined.SkipNext, "下一条") { advance(1) }
     }
-    var speedMenu by remember { mutableStateOf(false) }
     val speedButton: @Composable () -> Unit = {
         Box {
             TextButton(onClick = { speedMenu = true }, modifier = Modifier.semantics { contentDescription = "倍速" }) {
@@ -792,20 +838,39 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
     Box(Modifier.fillMaxSize().background(Color.Black)) {
         AndroidView(factory = { PlayerView(it).apply {
             useController = false
+            resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FILL
+            surface = videoSurfaceView as? SurfaceView
             subtitleView?.setApplyEmbeddedStyles(false)
             this.player = player
             keepScreenOn = playing
         } }, update = {
             it.keepScreenOn = playing
             it.subtitleView?.let { view -> subtitleStyle.applyTo(view, chrome && landscape) }
-        }, modifier = Modifier.fillMaxSize())
+        }, modifier = Modifier.videoBounds(aspect, videoWidth, videoHeight, zoom))
+        if (locked) {
+            Box(Modifier.align(Alignment.CenterStart).padding(16.dp).background(Color.Black.copy(alpha = .6f), CircleShape)) {
+                Tool(Icons.Outlined.Lock, "解锁") { setLock(false) }
+            }
+            return@Box
+        }
         // One recognizer owns the picture so a tap never waits for the double-tap timeout and
         // drags are classified once by direction and zone: portrait swipes switch clips, landscape
         // side swipes adjust brightness and volume, the middle toggles fullscreen.
-        Box(Modifier.fillMaxSize().pointerInput(card, landscape) {
+        Box(Modifier.fillMaxSize().pointerInput(video.rowId, attempt, landscape, fullscreen, aspect) {
+            fun pinch(event: PointerEvent): Boolean {
+                if (!fullscreen || event.changes.size < 2) return false
+                lastTap = null
+                seek = null
+                hud = null
+                zoom = (zoom * event.calculateZoom()).coerceIn(.5f, 4f)
+                event.changes.forEach { it.consume() }
+                chrome = true
+                return true
+            }
             awaitEachGesture {
                 // Controls sit above this layer; a press they already consumed is theirs alone.
                 val down = awaitFirstDown()
+                if (capturing) return@awaitEachGesture
                 down.consume()
                 val width = size.width.toFloat()
                 val height = size.height.toFloat()
@@ -813,7 +878,9 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
                 // single tap never waits for the double-tap timeout.
                 val touch = withTimeoutOrNull(viewConfiguration.longPressTimeoutMillis) {
                     while (true) {
-                        val change = awaitPointerEvent().changes.firstOrNull { it.id == down.id }
+                        val event = awaitPointerEvent()
+                        if (pinch(event)) return@withTimeoutOrNull Cancelled
+                        val change = event.changes.firstOrNull { it.id == down.id }
                             ?: return@withTimeoutOrNull Cancelled
                         if (change.isConsumed) return@withTimeoutOrNull Cancelled
                         if (!change.pressed) return@withTimeoutOrNull TapUp(change.position, change.uptimeMillis)
@@ -858,7 +925,9 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
                         // The slop-crossing event already carries distance; count it too.
                         apply(touch.position)
                         while (true) {
-                            val change = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
+                            val event = awaitPointerEvent()
+                            if (pinch(event)) break
+                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
                             if (!change.pressed) {
                                 when (mode) {
                                     DragMode.SEEK -> seekEnd()
@@ -875,13 +944,17 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
                     // Fingertip held still: boost until it lifts.
                     null -> {
                         longPressStart()
-                        while (true) {
-                            val change = awaitPointerEvent().changes.firstOrNull { it.id == down.id }
-                            if (change == null || !change.pressed) break
+                        try {
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                if (pinch(event) || event.changes.none { it.id == down.id && it.pressed }) break
+                            }
+                        } finally {
+                            longPressEnd()
                         }
-                        longPressEnd()
                     }
                 }
+                while (currentEvent.changes.count { it.pressed } >= 2) pinch(awaitPointerEvent())
             }
         })
         AnimatedVisibility(visible = skipHint != null, enter = fadeIn(), exit = fadeOut(),
@@ -1034,6 +1107,8 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
                             transport()
                             speedButton()
                             fullscreenButton()
+                            Tool(Icons.Outlined.Replay10, "快退10秒") { skip(false) }
+                            Tool(Icons.Outlined.Forward10, "快进10秒") { skip(true) }
                             Spacer(Modifier.weight(1f))
                             bookmark()
                             dislike()
@@ -1058,6 +1133,24 @@ fun PlayerScreen(vm: LibraryViewModel, queue: QueueState) {
                         }
                     }
                 }
+            }
+        }
+        if (fullscreen && chrome && seek == null) {
+            Box(Modifier.align(Alignment.CenterStart).padding(16.dp).background(Color.Black.copy(alpha = .6f), CircleShape)) {
+                if (!capturing) Tool(Icons.Outlined.LockOpen, "锁定") { setLock(true) }
+            }
+            Column(Modifier.align(Alignment.CenterEnd).padding(16.dp)
+                .background(Color.Black.copy(alpha = .6f), RoundedCornerShape(24.dp)),
+                horizontalAlignment = Alignment.CenterHorizontally) {
+                DisplayMenu(displayMenu, { displayMenu = it },
+                    aspect, { aspect = it; display.edit().putString("aspect", it.name).apply() },
+                    direction, { direction = it; display.edit().putString("direction", it.name).apply() },
+                    autoEnter, { autoEnter = it; display.edit().putBoolean("enter", it).apply() },
+                    autoExit, { autoExit = it; display.edit().putBoolean("exit", it).apply() })
+                key(video.rowId) {
+                    CaptureButton(surface, videoWidth, videoHeight, playing, { capturing = it }, vm::notice)
+                }
+                if (zoom != 1f) TextButton(onClick = { zoom = 1f }) { Text("还原") }
             }
         }
         // PiliPlus-style: the preview sits in the middle of the picture, its height follows the

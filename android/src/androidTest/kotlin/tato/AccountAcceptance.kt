@@ -19,6 +19,7 @@ import kotlinx.coroutines.cancel
 /** Explicit device-only runs. Report counts, never dialog contents, identifiers or native errors. */
 class AccountAcceptance : Instrumentation() {
     private lateinit var mode: String
+    private var seekLanes: Int? = null
     private var group = ""
     private var otherGroup = ""
     private val app get() = targetContext.applicationContext as RecordApp
@@ -55,6 +56,7 @@ class AccountAcceptance : Instrumentation() {
 
     override fun onCreate(arguments: Bundle?) {
         mode = arguments?.getString("mode").orEmpty()
+        seekLanes = arguments?.getString("lanes")?.toIntOrNull()
         group = arguments?.getString("group").orEmpty()
         otherGroup = arguments?.getString("other").orEmpty()
         start()
@@ -62,6 +64,14 @@ class AccountAcceptance : Instrumentation() {
 
     override fun onStart() {
         try {
+            if (mode == "capture") {
+                stage = "capture"
+                sendStatus(1, Bundle().apply { putString("host", "ready") })
+                check(foreground.await(25, java.util.concurrent.TimeUnit.SECONDS))
+                verifyCapture()
+                finish(Activity.RESULT_OK, results)
+                return
+            }
             if (mode == "mkv") {
                 stage = "mkv"
                 sendStatus(1, Bundle().apply { putString("host", "ready") })
@@ -139,6 +149,53 @@ class AccountAcceptance : Instrumentation() {
     }
 
     @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+    // Fixture: a moving 960x540 test pattern of at least 8 seconds in cache/verify-player-b.mp4.
+    private fun verifyCapture() = kotlinx.coroutines.runBlocking {
+        val fixture = File(app.cacheDir, "verify-player-b.mp4")
+        check(fixture.isFile && android.os.Build.VERSION.SDK_INT >= 29)
+        lateinit var player: ExoPlayer
+        lateinit var surface: android.view.SurfaceView
+        val ready = java.util.concurrent.CountDownLatch(1)
+        runOnMainSync {
+            val view = androidx.media3.ui.PlayerView(host)
+            host.setContentView(view)
+            surface = view.videoSurfaceView as android.view.SurfaceView
+            player = app.createPlayer()
+            view.player = player
+            player.addListener(object : androidx.media3.common.Player.Listener {
+                override fun onRenderedFirstFrame() = ready.countDown()
+            })
+            player.setMediaItem(MediaItem.fromUri(android.net.Uri.fromFile(fixture)))
+            player.prepare()
+            player.play()
+        }
+        try {
+            check(ready.await(10, java.util.concurrent.TimeUnit.SECONDS))
+            for (animated in listOf(false, true)) {
+                stage = if (animated) "webp" else "png"
+                val shot = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                    copyFrames(surface, 960, 540, animated)
+                }
+                if (animated) check(!shot.frames.first().contentEquals(shot.frames.last()))
+                if (animated) results.putString("firstChunk", String(shot.frames.first(), 12, 4, Charsets.US_ASCII))
+                val uri = shot.save(app)
+                try {
+                    val source = android.graphics.ImageDecoder.createSource(app.contentResolver, uri)
+                    val drawable = android.graphics.ImageDecoder.decodeDrawable(source)
+                    check((drawable is android.graphics.drawable.AnimatedImageDrawable) == animated)
+                    check(drawable.intrinsicWidth == shot.width && drawable.intrinsicHeight == shot.height)
+                    results.putInt(stage + "Frames", shot.frames.size)
+                    check(shot.share(app).action == Intent.ACTION_CHOOSER)
+                } finally {
+                    app.contentResolver.delete(uri, null, null)
+                    File(app.cacheDir, "captures/" + shot.name).delete()
+                }
+            }
+        } finally {
+            runOnMainSync { player.release() }
+        }
+    }
+
     private fun verifyMkv(activity: Activity, address: String) {
         require(address.startsWith("content://"))
         val descriptor = app.contentResolver.openAssetFileDescriptor(android.net.Uri.parse(address), "r")!!
@@ -1042,7 +1099,10 @@ class AccountAcceptance : Instrumentation() {
             Bridge(media.cache) { video, _, offset, amount, ticket ->
                 app.tatoMedia.readBlock(video, offset, amount, ticket)
             }.use { bridge ->
-                bridge.parallelism = if (mode == "seek") 8 else app.bridge.parallelism
+                val lanes = seekLanes ?: 8
+                require(lanes in setOf(8, 32, 64))
+                bridge.parallelism = if (mode == "seek") lanes else app.bridge.parallelism
+                results.putInt("lanes", bridge.parallelism)
                 media.prioritizePlayback()
                 bridge.lease(current, media.locate(current)!!.second, startupLanes = app.startupLanes(current)).use {
                     stream(it, media, upcoming)
@@ -1117,42 +1177,7 @@ class AccountAcceptance : Instrumentation() {
             var buffered = 0L
             var ready = false
             var failed = false
-            while (SystemClock.elapsedRealtime() - start < 60000) {
-                SystemClock.sleep(250)
-                runOnMainSync {
-                    position = player.currentPosition
-                    buffered = player.bufferedPosition
-                    ready = player.isPlaying
-                    failed = player.playerError != null
-                }
-                check(!failed)
-                val plan = PlaybackBudget.next(buffered - position, ready, metered = app.metered)
-                if (plan.isEmpty() && position == 0L) {
-                    check(media.cache.cached(upcoming.first(), 0) == null)
-                }
-                media.preload(upcoming, plan)
-                if (position >= 3000 && media.cache.cached(upcoming.first(), 0) != null) break
-            }
-            results.putLong("positionMs", position)
-            results.putLong("bufferedMs", buffered)
-            results.putLong("totalBytes", lease.video.size)
-            results.putLong("currentBytes", lease.ticket.networkBytes)
-            results.putInt("peak", lease.ticket.peakLanes)
-            check(position >= 3000 && lease.ticket.networkBytes in 1 until lease.video.size)
-            stage = "preload"
-            val spans = media.cache.cachedSpans(upcoming.first())
-            check(spans == listOf(CachedSpan(0, PERSONAL_BLOCK.toLong())))
-            check(upcoming.drop(1).all { media.cache.cachedSpans(it).isEmpty() })
-            results.putLong("nextBytes", spans.single().end)
-            val next = upcoming.first()
-            check(app.tatoMedia.poster(next) != null)
-            val address = media.locate(next)!!.second
-            val cached = media.cache.readDirect(next, address, 0) { _, _, _ ->
-                error("Expected cache hit")
-            }
-            check(cached.bytes.size == PERSONAL_BLOCK)
-            results.putBoolean("reused", true)
-            if (mode == "seek") {
+            fun seekToMiddle() {
                 stage = "seek"
                 media.prioritizePlayback()
                 val target = lease.video.duration / 2
@@ -1172,6 +1197,49 @@ class AccountAcceptance : Instrumentation() {
                 results.putLong("seekPositionMs", position)
                 results.putInt("currentSpans", media.cache.cachedSpans(lease.video).size)
                 check(media.cache.cachedSpans(lease.video).size > 1)
+                results.putLong("seekMs", SystemClock.elapsedRealtime() - seekStart)
+            }
+            val measureSeek = mode == "seek" && seekLanes != null
+            while (SystemClock.elapsedRealtime() - start < 60000) {
+                SystemClock.sleep(250)
+                runOnMainSync {
+                    position = player.currentPosition
+                    buffered = player.bufferedPosition
+                    ready = player.isPlaying
+                    failed = player.playerError != null
+                }
+                check(!failed)
+                if (measureSeek && ready && position >= 3000) break
+                val plan = PlaybackBudget.next(buffered - position, ready, metered = app.metered)
+                if (plan.isEmpty() && position == 0L) {
+                    check(media.cache.cached(upcoming.first(), 0) == null)
+                }
+                media.preload(upcoming, plan)
+                if (position >= 3000 && media.cache.cached(upcoming.first(), 0) != null) break
+            }
+            results.putLong("positionMs", position)
+            results.putLong("bufferedMs", buffered)
+            results.putLong("totalBytes", lease.video.size)
+            results.putLong("currentBytes", lease.ticket.networkBytes)
+            results.putInt("peak", lease.ticket.peakLanes)
+            check(position >= 3000 && lease.ticket.networkBytes in 1 until lease.video.size)
+            // Explicit lane runs exercise a user seek even when the network is too slow to preload.
+            if (measureSeek) return seekToMiddle()
+            stage = "preload"
+            val spans = media.cache.cachedSpans(upcoming.first())
+            check(spans == listOf(CachedSpan(0, PERSONAL_BLOCK.toLong())))
+            check(upcoming.drop(1).all { media.cache.cachedSpans(it).isEmpty() })
+            results.putLong("nextBytes", spans.single().end)
+            val next = upcoming.first()
+            check(app.tatoMedia.poster(next) != null)
+            val address = media.locate(next)!!.second
+            val cached = media.cache.readDirect(next, address, 0) { _, _, _ ->
+                error("Expected cache hit")
+            }
+            check(cached.bytes.size == PERSONAL_BLOCK)
+            results.putBoolean("reused", true)
+            if (mode == "seek") {
+                seekToMiddle()
                 check(media.cache.cachedSpans(next) == spans)
             }
         } finally {

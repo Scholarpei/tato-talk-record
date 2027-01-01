@@ -533,6 +533,43 @@ class RecordUiTest {
 
     @Test
     @Config(qualifiers = "w891dp-h411dp-land")
+    fun fullscreenPinchResetsAndLockBlocksGesturesUntilBack() {
+        loadCatalog()
+        visible("海岸").performTouchInput { click() }
+        visible("此设备缺少该视频的播放来源")
+        ui.onNodeWithContentDescription("全屏").performClick()
+        ui.onNodeWithContentDescription("截图").assertIsDisplayed()
+        ui.onNodeWithContentDescription("快进10秒").performClick()
+        ui.onNodeWithText("快进 10 秒").assertExists()
+        ui.onRoot().performTouchInput {
+            val y = height * .28f
+            down(0, Offset(width * .35f, y))
+            down(1, Offset(width * .65f, y))
+            moveTo(1, Offset(width * .8f, y))
+            up(1)
+            up(0)
+        }
+        visible("还原").performClick()
+        ui.onNodeWithText("还原").assertDoesNotExist()
+        ui.onNodeWithContentDescription("锁定").performClick()
+        repeat(20) { i ->
+            ui.onRoot().performTouchInput {
+                swipe(Offset(width * .2f, height * .3f), Offset(width * .8f, height * (.1f + i * .04f)))
+            }
+        }
+        ui.onNodeWithContentDescription("关键帧预览").assertDoesNotExist()
+        ui.onNodeWithContentDescription("退出全屏").assertDoesNotExist()
+        ui.onNodeWithContentDescription("解锁").assertIsDisplayed()
+        ui.activityRule.scenario.onActivity { it.onBackPressedDispatcher.onBackPressed() }
+        ui.onNodeWithContentDescription("退出全屏").assertIsDisplayed()
+        ui.onNodeWithContentDescription("画面与方向").performClick()
+        choose("强制竖屏")
+        ui.waitForIdle()
+        assertEquals(ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT, ui.activity.requestedOrientation)
+    }
+
+    @Test
+    @Config(qualifiers = "w891dp-h411dp-land")
     fun landscapePlayerKeepsTransportTogetherAndShowsEverySheetActionWithoutScrolling() {
         loadCatalog()
         visible("海岸").performTouchInput { click() }

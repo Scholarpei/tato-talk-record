@@ -358,17 +358,38 @@ internal class FramePreview(private val context: Context) : Closeable {
         return positionMs / step * step
     }
 
+    private var requested: Long? = null
+    private var neighbour: Long? = null
+    private val warmNeighbour = Runnable {
+        val next = neighbour ?: return@Runnable
+        if (!busy && pending == null && !closed && !synchronized(frames) { next in frames }) {
+            drain(next)
+        }
+    }
+
     fun request(positionMs: Long) {
         val target = bucket(positionMs)
-        synchronized(frames) { frames[target] }?.let { onFrame?.invoke(target, it); return }
+        val previous = requested
+        if (target != previous) {
+            main.removeCallbacks(warmNeighbour)
+            neighbour = previous?.let { target + if (target > it) step else -step }
+                ?.takeIf { it in 0 until durationMs }
+            requested = target
+        }
+        synchronized(frames) { frames[target] }?.let {
+            pending = null
+            onFrame?.invoke(target, it)
+            if (target != previous && neighbour != null) main.postDelayed(warmNeighbour, 150)
+            return
+        }
         pending = target
         attempts = 0
         drain()
     }
 
-    private fun drain() {
+    private fun drain(prefetch: Long? = null) {
         if (busy || closed) return
-        val target = pending ?: return
+        val target = prefetch ?: pending ?: return
         if (address == null) return
         pending = null
         busy = true
@@ -390,6 +411,11 @@ internal class FramePreview(private val context: Context) : Closeable {
             main.post {
                 busy = false
                 if (gen != generation) return@post
+                if (requested != target || (prefetch != null && pending == null)) {
+                    drain()
+                    return@post
+                }
+                if (pending == target) pending = null
                 if (bitmap != null) {
                     if (!firstFrame || elapsed >= SLOW_FRAME_MS) {
                         TatoDiagnostics.info("preview",
@@ -397,6 +423,7 @@ internal class FramePreview(private val context: Context) : Closeable {
                     }
                     firstFrame = true
                     onFrame?.invoke(target, bitmap)
+                    if (neighbour != null) main.postDelayed(warmNeighbour, 150)
                 }
                 // A failed open or decode gets a few backing-off retries instead of leaving the
                 // popup empty until the finger moves again.
