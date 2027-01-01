@@ -490,6 +490,14 @@ class Library(private val path: String) : AutoCloseable {
     ) { Dialog(getText(0), getText(1), getInt(2), getInt(3), getInt(4), getLong(5)) }
 
     @Synchronized
+    fun speedTestVideos(account: String, minBytes: Long): List<Video> = db.rows(
+        """SELECT c.video FROM clips c JOIN files f ON f.id=c.file
+           WHERE f.account=? AND c.active=1 AND c.unavailable=0 AND c.size>=?
+           AND f.media_id LIKE 'tato-doc-%' ORDER BY c.sent DESC LIMIT 5""",
+        account, minBytes
+    ) { format.decodeFromString(getText(0)) }
+
+    @Synchronized
     fun activeTato(chat: String, account: String = "tato", limit: Int = -1): List<Video> = db.rows(
         """SELECT video FROM clips c JOIN visible_files f ON f.id=c.file
            WHERE c.active=1 AND c.unavailable=0 AND c.dialog=? ORDER BY c.sent DESC,c.id DESC LIMIT ?""",

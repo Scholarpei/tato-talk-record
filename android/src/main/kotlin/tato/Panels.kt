@@ -426,6 +426,7 @@ fun SettingsScreen(vm: LibraryViewModel, browse: (Browse) -> Unit, open: (String
         Spacer(Modifier.height(12.dp))
         Option(Icons.Outlined.AddCircleOutline, "添加来源", "目录导入、设备视频和机器人") { open("source") }
         Option(Icons.Outlined.AccountCircle, "Tato 账号", "使用邮箱登录并读取个人对话") { open("tato-login") }
+        Option(Icons.Outlined.Speed, "Tato 线路", "自动优选、手动切换和测速") { open("tato-routes") }
         Option(Icons.Outlined.CloudSync, "数据与同步", if (vm.paired) vm.status.ifBlank { "已配对" } else "连接个人服务器") {
             open("sync")
         }
@@ -450,6 +451,109 @@ fun SettingsScreen(vm: LibraryViewModel, browse: (Browse) -> Unit, open: (String
             }
             revision++
         } }) { Text("清除临时缓存") }
+    }
+}
+
+@Composable
+internal fun TatoRoutes(app: RecordApp, close: () -> Unit) {
+    var selected by remember { mutableStateOf(NativeTatoSource.endpoint) }
+    var active by remember { mutableStateOf("") }
+    var results by remember { mutableStateOf(emptyList<Pair<String, Long>>()) }
+    var speeds by remember { mutableStateOf(emptyMap<String, Double?>()) }
+    var testing by remember { mutableStateOf("") }
+    var missingSample by remember { mutableStateOf(false) }
+    var round by remember { mutableIntStateOf(0) }
+    var busy by remember { mutableStateOf(true) }
+    var error by remember { mutableStateOf(false) }
+    LaunchedEffect(round) {
+        busy = true
+        error = false
+        try {
+            speeds = emptyMap()
+            missingSample = false
+            val native = NativeTatoSource()
+            val info = withContext(Dispatchers.IO) { native.routes(round > 0) }
+            active = if (info.isNull("active")) "" else info.getString("active")
+            val addresses = info.getJSONArray("addresses")
+            val times = info.getJSONArray("times")
+            results = List(addresses.length()) { addresses.getString(it) to times.optLong(it, -1L) }
+                .sortedBy { (_, ms) -> if (ms < 0) Long.MAX_VALUE else ms }
+            val reachable = results.filter { it.second >= 0 }
+            if (reachable.isEmpty()) return@LaunchedEffect
+            val sample = withContext(Dispatchers.IO) { app.tatoMedia.speedSample() }
+            if (sample == null) {
+                missingSample = true
+                return@LaunchedEffect
+            }
+            for ((address, _) in reachable) {
+                testing = address
+                val speed = app.tatoMedia.downloadSpeed(sample, address)
+                speeds = speeds + (address to speed)
+            }
+            results = results.sortedByDescending { speeds[it.first] ?: -1.0 }
+            val best = results.first().first
+            if (selected == "auto" && speeds[best] != null) {
+                withContext(Dispatchers.IO) { native.preferRoute(best) }
+                active = best
+                TatoDiagnostics.info("routes", "selected=$best")
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            error = true
+        } catch (_: UnsatisfiedLinkError) {
+            error = true
+        } finally {
+            testing = ""
+            busy = false
+        }
+    }
+    fun choose(address: String) {
+        if (busy) return
+        NativeTatoSource.selectRoute(app, address)
+        selected = address
+        if (address == "auto") round++
+    }
+    Panel("Tato 线路", close) {
+        Option(Icons.Outlined.Speed, "自动优选", "测速后优先用下载最快的线路，首次连接和断线时按握手响应选线",
+            selected == "auto") { choose("auto") }
+        val current = if (selected == "auto") active else selected
+        if (current.isNotEmpty()) Text("当前线路  $current", color = Aqua)
+        Button(onClick = { round++ }, enabled = !busy) {
+            Text(when {
+                testing.isNotEmpty() -> "下载测速中…"
+                busy -> "检测中…"
+                else -> "全部测速"
+            })
+        }
+        Description(when {
+            error -> "线路检测失败，请重试"
+            missingSample -> "仅测得延迟。请登录 Tato 并添加至少一个 3 MiB 以上的视频后重试。"
+            !busy && round > 0 && results.none { it.second >= 0 } -> "所有线路均未响应，请检查网络后重试"
+            else -> "每条可用线路下载同一视频的 3 MiB，预热后测量四路并发速度。点选地址可固定线路。"
+        })
+        results.forEach { (address, ms) ->
+            Row(Modifier.fillMaxWidth().clickable(enabled = !busy) { choose(address) }
+                .heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
+                RadioButton(selected == address, onClick = null, enabled = !busy)
+                Spacer(Modifier.width(12.dp))
+                Text(address, Modifier.weight(1f), color = Ink)
+                val speed = speeds[address]
+                Column(horizontalAlignment = Alignment.End) {
+                    Text(when {
+                        speed != null -> java.lang.String.format(java.util.Locale.ROOT, "%.2f MB/s", speed)
+                        address in speeds -> "下载失败"
+                        address == testing -> "下载中…"
+                        busy && testing.isEmpty() -> "检测中"
+                        round == 0 -> "未测速"
+                        ms < 0 -> "未响应"
+                        busy -> "等待中"
+                        else -> "仅延迟"
+                    }, color = if (speed != null) Aqua else Hint)
+                    if (ms >= 0) Description("$ms ms")
+                }
+            }
+        }
     }
 }
 

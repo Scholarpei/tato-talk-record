@@ -1,5 +1,6 @@
 mod authentication;
 mod identity;
+mod routes;
 
 use identity::{account_scope, require_scope};
 
@@ -63,7 +64,7 @@ static DIALOGS: Lazy<Mutex<HashMap<String, CachedDialog>>> =
 #[derive(Default)]
 struct MediaPool {
     idle: Vec<(Instant, PotatoConnection)>,
-    session: Option<(PathBuf, String, SystemTime, String)>,
+    session: Option<(PathBuf, SystemTime, String)>,
     registry: Option<HashMap<String, StoredMedia>>,
     registry_dirty: bool,
     registry_flushed: Option<Instant>,
@@ -371,7 +372,7 @@ pub fn establish_session(config_dir: &Path, endpoint: &str) -> String {
 
 fn establish_session_inner(config_dir: &Path, endpoint: &str) -> Result<(), String> {
     fs::create_dir_all(config_dir).map_err(|e| format!("CONFIG_IO:{e}"))?;
-    let auth_key = create_auth_key(endpoint)?;
+    let auth_key = routes::open(endpoint, create_auth_key)?;
     // Never attach a previous account's private media registry to a new key.
     for name in ["account.id", "account.key", "media.json"] {
         let path = config_dir.join(name);
@@ -384,36 +385,44 @@ fn establish_session_inner(config_dir: &Path, endpoint: &str) -> Result<(), Stri
     write_private_file(&config_dir.join("authkey.bin"), &auth_key)
 }
 
-fn create_auth_key(endpoint: &str) -> Result<[u8; 256], String> {
+fn start_handshake(endpoint: &str, timeout: Duration) -> Result<(TcpStream, Obfuscated<Abridged>, Plain, authentication::Step1, grammers_tl_types::enums::ResPq), String> {
     let address = endpoint
         .to_socket_addrs()
         .map_err(|e| format!("NETWORK:{e}"))?
         .next()
         .ok_or("NETWORK:invalid endpoint")?;
-    let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(15))
+    let mut stream = TcpStream::connect_timeout(&address, timeout)
         .map_err(|e| format!("NETWORK:{e}"))?;
     stream
         .set_read_timeout(Some(DEFAULT_TIMEOUT))
         .map_err(|e| format!("NETWORK:{e}"))?;
     stream
-        .set_write_timeout(Some(DEFAULT_TIMEOUT))
+        .set_write_timeout(Some(timeout))
         .map_err(|e| format!("NETWORK:{e}"))?;
 
     let mut transport = Obfuscated::new(Abridged::new());
     let mut plain = Plain::new();
 
     let (request, step1) = authentication::step1().map_err(|e| e.to_string())?;
-    let response = exchange(&mut stream, &mut transport, &mut plain, &request.to_bytes())?;
+    let response = exchange(&mut stream, &mut transport, &mut plain, &request.to_bytes(), timeout)?;
     let response = grammers_tl_types::enums::ResPq::from_bytes(&response)
         .map_err(|e| format!("RES_PQ:{e:?}"))?;
+    let grammers_tl_types::enums::ResPq::Pq(ref pq) = response;
+    if pq.nonce != request.nonce {
+        return Err("NETWORK:unexpected response".into());
+    }
+    Ok((stream, transport, plain, step1, response))
+}
 
+fn create_auth_key(endpoint: &str, timeout: Duration) -> Result<[u8; 256], String> {
+    let (mut stream, mut transport, mut plain, step1, response) = start_handshake(endpoint, timeout)?;
     let (request, step2) = authentication::step2(step1, response).map_err(|e| e.to_string())?;
-    let response = exchange(&mut stream, &mut transport, &mut plain, &request.to_bytes())?;
+    let response = exchange(&mut stream, &mut transport, &mut plain, &request.to_bytes(), timeout)?;
     let response = grammers_tl_types::enums::ServerDhParams::from_bytes(&response)
         .map_err(|e| format!("DH_PARAMS:{e:?}"))?;
 
     let (request, step3) = authentication::step3(step2, response).map_err(|e| e.to_string())?;
-    let response = exchange(&mut stream, &mut transport, &mut plain, &request.to_bytes())?;
+    let response = exchange(&mut stream, &mut transport, &mut plain, &request.to_bytes(), timeout)?;
     let response = grammers_tl_types::enums::SetClientDhParamsAnswer::from_bytes(&response)
         .map_err(|e| format!("DH_FINISH:{e:?}"))?;
 
@@ -427,9 +436,9 @@ fn exchange(
     transport: &mut Obfuscated<Abridged>,
     mtp: &mut Plain,
     body: &[u8],
+    timeout: Duration,
 ) -> Result<Vec<u8>, String> {
     const MAX_HANDSHAKE_BYTES: usize = 1024 * 1024;
-    const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
     let started = Instant::now();
     let mut outgoing = DequeBuffer::with_capacity(body.len() + 128, 0);
     mtp.push(&mut outgoing, body);
@@ -445,11 +454,11 @@ fn exchange(
             return Err("NETWORK:handshake response too large".into());
         }
         let elapsed = started.elapsed();
-        if elapsed >= HANDSHAKE_TIMEOUT {
+        if elapsed >= timeout {
             return Err("NETWORK:handshake timed out".into());
         }
         stream
-            .set_read_timeout(Some(HANDSHAKE_TIMEOUT - elapsed))
+            .set_read_timeout(Some(timeout - elapsed))
             .map_err(|e| format!("NETWORK:{e}"))?;
         let mut chunk = [0u8; 4096];
         let read = stream
@@ -904,7 +913,8 @@ fn history_session(config_dir: &Path, endpoint: &str) -> Result<HistorySession, 
 fn take_history_link(session: &HistorySession) -> Option<PotatoConnection> {
     let mut slot = HISTORY_LINK.lock().unwrap_or_else(|e| e.into_inner());
     match slot.take() {
-        Some((cached, at, connection)) if cached == *session && at.elapsed() < HISTORY_IDLE => {
+        Some((cached, at, connection)) if cached == *session && at.elapsed() < HISTORY_IDLE
+            && routes::matches(&session.1, &connection) => {
             Some(connection)
         }
         _ => None,
@@ -1537,7 +1547,7 @@ fn fetch_photo(
             pool.session = Some(session.clone());
         }
         pool.idle
-            .retain(|(time, _)| time.elapsed() < Duration::from_secs(25));
+            .retain(|(time, conn)| time.elapsed() < Duration::from_secs(25) && routes::matches(endpoint, conn));
         pool.idle.pop()
     };
     let mut reused = idle.is_some();
@@ -1673,7 +1683,6 @@ fn read_media_range(
         .map_err(|_| "SESSION_MISSING".to_string())?;
     let session = (
         config_dir.to_owned(),
-        endpoint.to_owned(),
         modified,
         reference.account.to_owned(),
     );
@@ -1691,9 +1700,11 @@ fn read_media_range(
             .lookup(registry)
             .cloned()
             .ok_or_else(|| "MEDIA_NOT_INDEXED".to_string())?;
-        pool.idle
-            .retain(|(time, _)| time.elapsed() < Duration::from_secs(25));
-        (media, pool.idle.pop())
+        // A speed test borrows only connections to the requested address.
+        // Keep other lanes warm for normal playback.
+        pool.idle.retain(|(time, _)| time.elapsed() < Duration::from_secs(25));
+        let index = pool.idle.iter().rposition(|(_, conn)| routes::matches(endpoint, conn));
+        (media, index.map(|i| pool.idle.swap_remove(i)))
     };
     let mut reused = idle.is_some();
     let mut connection = match idle {
@@ -2038,7 +2049,12 @@ fn connect(config_dir: &Path, endpoint: &str) -> Result<PotatoConnection, String
         return Err("SESSION_MISSING".into());
     }
     HOME_INIT.call_once(|| std::env::set_var("TATOTALK_HOME", config_dir));
-    PotatoConnection::new_at(None, DEFAULT_TIMEOUT.as_secs(), Some(endpoint)).map_err(map_rpc_error)
+    routes::open(endpoint, |address, timeout| {
+        let connection = PotatoConnection::new_at(None, timeout.as_secs(), Some(address))
+            .map_err(map_rpc_error)?;
+        connection.set_io_timeout(DEFAULT_TIMEOUT).map_err(|_| "NETWORK_OR_PROTOCOL".to_string())?;
+        Ok(connection)
+    })
 }
 
 fn map_rpc_error(error: String) -> String {

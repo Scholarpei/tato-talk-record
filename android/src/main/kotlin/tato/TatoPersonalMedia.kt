@@ -11,6 +11,11 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 
 data class PosterFrame(val path: String, val width: Int, val height: Int, val duration: Long)
@@ -111,6 +116,40 @@ class TatoPersonalMedia(context: Context) {
         if (!video.account.isTatoAccount || video.mediaId.isBlank() || video.unavailable) return null
         if (ensureAccount() != video.account) return null
         return if (native.resolve(configDir, video)) "tato:${video.mediaId}" else null
+    }
+
+    internal fun speedSample(): Video? {
+        val account = ensureAccount() ?: return null
+        return application.library.speedTestVideos(account, 3L * 1024 * 1024)
+            .firstOrNull { source(it) != null }
+    }
+
+    internal suspend fun downloadSpeed(video: Video, address: String): Double? {
+        val block = 256 * 1024
+        // Four playback lanes, first MiB for connection setup, then two timed MiB.
+        suspend fun download(first: Int, perLane: Int) = coroutineScope {
+            (0 until 4).map { lane ->
+                async(Dispatchers.IO) {
+                    var received = 0
+                    for (part in 0 until perLane) {
+                        currentCoroutineContext().ensureActive()
+                        val offset = (first + lane + part * 4).toLong() * block
+                        val bytes = native.range(configDir, video, offset, block, address) ?: break
+                        application.library.traffic.record(TrafficKind.DOWNLOAD, bytes.size.toLong())
+                        received += bytes.size
+                        if (bytes.size != block) break
+                    }
+                    received
+                }
+            }.awaitAll().sum()
+        }
+        if (download(0, 1) != 4 * block) return null
+        val start = System.nanoTime()
+        val bytes = download(4, 2)
+        val elapsed = System.nanoTime() - start
+        TatoDiagnostics.info("routes", "address=$address bytes=$bytes elapsedMs=${elapsed / 1_000_000}")
+        if (bytes != 8 * block || elapsed <= 0) return null
+        return bytes * 1000.0 / elapsed
     }
 
     private fun thumbnailFile(video: Video): File =

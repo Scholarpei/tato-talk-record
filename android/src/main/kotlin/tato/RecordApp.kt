@@ -76,6 +76,7 @@ open class RecordApp : Application(), ImageLoaderFactory {
     override fun onCreate() {
         super.onCreate()
         TatoDiagnostics.install(this)
+        NativeTatoSource.restoreRoute(this)
     }
 
     val library by lazy { Library(File(noBackupFilesDir, "library.sqlite").path) }

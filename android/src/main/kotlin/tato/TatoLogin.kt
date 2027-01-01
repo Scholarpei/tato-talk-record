@@ -55,6 +55,13 @@ internal class NativeTatoSource {
     private external fun accountScope(configDir: String, endpoint: String): String
     private external fun establishSession(configDir: String, endpoint: String): String
     private external fun resetMediaPool()
+    private external fun routeInfo(measure: Boolean, auto: Boolean): String
+    external fun preferRoute(address: String)
+
+    fun routes(measure: Boolean): JSONObject {
+        loaded
+        return JSONObject(routeInfo(measure, endpoint == "auto"))
+    }
     private external fun resolveMedia(
         configDir: String, endpoint: String, chat: String, message: Long,
         account: String, origin: String, referenceVersion: Int, mediaId: String, version: Long, size: Long
@@ -123,13 +130,13 @@ internal class NativeTatoSource {
     ): ByteArray?
 
     fun establish(configDir: File) = call {
-        establishSession(configDir.path, ENDPOINT)
+        establishSession(configDir.path, endpoint)
     }
 
     fun sendCode(configDir: File, email: String) = call {
         sendEmailCode(
             configDir.path,
-            ENDPOINT,
+            endpoint,
             email,
             cliDeviceModel,
             cliSystemVersion,
@@ -146,7 +153,7 @@ internal class NativeTatoSource {
 
     fun scope(configDir: File): String {
         loaded
-        return accountScope(configDir.path, ENDPOINT).also {
+        return accountScope(configDir.path, endpoint).also {
             check(it.matches(Regex("tato:[0-9a-f]{64}"))) {
                 if (it in setOf("SELF_VECTOR", "SELF_CONSTRUCTOR", "SELF_FLAGS", "SESSION_MISSING", "NETWORK_OR_PROTOCOL"))
                     it else "SELF_UNAVAILABLE"
@@ -156,18 +163,18 @@ internal class NativeTatoSource {
 
     fun dialogs(configDir: File): String {
         loaded
-        return listDialogs(configDir.path, ENDPOINT)
+        return listDialogs(configDir.path, endpoint)
     }
 
     fun messageStatus(configDir: File, video: Video): String {
         loaded
         val id = video.message.toLongOrNull() ?: return "unknown"
-        return messageState(configDir.path, ENDPOINT, video.account, video.chat, id)
+        return messageState(configDir.path, endpoint, video.account, video.chat, id)
     }
 
     fun history(configDir: File, dialog: TatoDialog, offsetId: Long, limit: Int, fast: Boolean): String {
         loaded
-        return history(configDir.path, ENDPOINT, dialog.account, dialog.peerType, dialog.peerId, offsetId, limit, fast)
+        return history(configDir.path, endpoint, dialog.account, dialog.peerType, dialog.peerId, offsetId, limit, fast)
     }
 
     fun fastHistory(enabled: Boolean) {
@@ -182,22 +189,22 @@ internal class NativeTatoSource {
 
 
     fun avatar(configDir: File, account: String, peerType: String, peerId: Long, output: File) = call {
-        fetchAvatar(configDir.path, ENDPOINT, account, peerType, peerId, output.path)
+        fetchAvatar(configDir.path, endpoint, account, peerType, peerId, output.path)
     }
 
     fun thumbnail(configDir: File, video: Video, output: File) = call {
-        fetchThumbnail(configDir.path, ENDPOINT, video.account, video.attachment, video.referenceVersion,
+        fetchThumbnail(configDir.path, endpoint, video.account, video.attachment, video.referenceVersion,
             video.mediaId, video.version, video.size, output.path)
     }
 
     fun probe(configDir: File, video: Video) = call {
-        probeMedia(configDir.path, ENDPOINT, video.account, video.attachment, video.referenceVersion,
+        probeMedia(configDir.path, endpoint, video.account, video.attachment, video.referenceVersion,
             video.mediaId, video.version, video.size)
     }
 
-    fun range(configDir: File, video: Video, offset: Long, length: Int): ByteArray? {
+    fun range(configDir: File, video: Video, offset: Long, length: Int, address: String = endpoint): ByteArray? {
         loaded
-        return readRange(configDir.path, ENDPOINT, video.account, video.attachment, video.referenceVersion,
+        return readRange(configDir.path, address, video.account, video.attachment, video.referenceVersion,
             video.mediaId, video.version, video.size, offset, length)
     }
 
@@ -209,7 +216,7 @@ internal class NativeTatoSource {
     fun resolve(configDir: File, video: Video): Boolean {
         loaded
         val message = video.message.toLongOrNull() ?: return false
-        return resolveMedia(configDir.path, ENDPOINT, video.chat, message,
+        return resolveMedia(configDir.path, endpoint, video.chat, message,
             video.account, video.attachment, video.referenceVersion, video.mediaId, video.version, video.size)
     }
 
@@ -219,7 +226,17 @@ internal class NativeTatoSource {
     }
 
     companion object {
-        private const val ENDPOINT = "15.197.203.98:20335"
+        @Volatile var endpoint = "auto"
+            private set
+
+        fun restoreRoute(app: Application) {
+            endpoint = app.getSharedPreferences("tato-routes", 0).getString("endpoint", null) ?: "auto"
+        }
+
+        fun selectRoute(app: Application, address: String) {
+            endpoint = address
+            app.getSharedPreferences("tato-routes", 0).edit().putString("endpoint", address).apply()
+        }
         private val cliDeviceModel: String
             get() = "${Build.MANUFACTURER} ${Build.MODEL}".trim().ifBlank { "Android unknown" }
         private val cliSystemVersion: String

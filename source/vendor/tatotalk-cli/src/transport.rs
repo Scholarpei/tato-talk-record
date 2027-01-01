@@ -529,6 +529,11 @@ impl PotatoConnection {
         self.handshake()
     }
 
+    pub fn set_io_timeout(&self, timeout: Duration) -> std::io::Result<()> {
+        self.stream.set_read_timeout(Some(timeout))?;
+        self.stream.set_write_timeout(Some(timeout))
+    }
+
     fn handshake(&mut self) -> Result<(), String> {
         if debug_enabled() {
             eprintln!(
@@ -556,7 +561,7 @@ impl PotatoConnection {
                         eprintln!("[handshake] recv_raw failed on attempt {}: {}", attempt + 1, e);
                     }
                     last_err = Some(e);
-                    continue;
+                    break;
                 }
             };
             let items = unpack_msg_container(&body).unwrap_or_else(|| vec![(rmid, body)]);

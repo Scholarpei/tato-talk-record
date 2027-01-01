@@ -208,6 +208,7 @@ fun RecordRoot(vm: LibraryViewModel) {
         "tato-source" -> TatoSourceSheet(vm) { sheet = "" }
         "sync" -> SyncSheet(vm) { sheet = "" }
         "settings" -> PlaybackSettings(vm) { sheet = "" }
+        "tato-routes" -> TatoRoutes(vm.app) { sheet = "" }
         "appearance" -> AppearanceSettings(vm) { sheet = "" }
         "tags" -> TagManager(vm, { sheet = "" }) { tag ->
             sheet = ""
